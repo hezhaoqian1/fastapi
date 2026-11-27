@@ -1,5 +1,7 @@
 import re
+import threading
 import warnings
+from collections import OrderedDict
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, is_dataclass
@@ -18,7 +20,7 @@ from typing import (
 from fastapi._compat import lenient_issubclass, shared
 from fastapi.openapi.constants import REF_TEMPLATE
 from fastapi.types import IncEx, ModelNameMap, UnionType
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, create_model
+from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, create_model
 from pydantic import PydanticSchemaGenerationError as PydanticSchemaGenerationError
 from pydantic import PydanticUndefinedAnnotation as PydanticUndefinedAnnotation
 from pydantic import ValidationError as ValidationError
@@ -110,6 +112,62 @@ def asdict(field_info: FieldInfo) -> dict[str, Any]:
     }
 
 
+_BARE_TYPE_ADAPTER_CACHE_MAXSIZE = 2048
+_bare_model_type_adapter_cache: OrderedDict[
+    type[BaseModel], tuple[dict[str, Any], TypeAdapter[Any]]
+] = OrderedDict()
+_bare_model_type_adapter_lock = threading.Lock()
+
+
+_ADAPTER_IGNORED_FIELD_ATTRS = frozenset(
+    {"alias", "alias_priority", "validation_alias", "serialization_alias"}
+)
+
+
+def _is_bare_field_attributes(attributes: dict[str, Any]) -> bool:
+    for attr, value in attributes.items():
+        if attr == "default":
+            return False
+        if attr == "alias_priority":
+            if value is not None and type(value) is not int:
+                return False
+            continue
+        if attr in ("alias", "validation_alias", "serialization_alias"):
+            if value is not None and type(value) is not str:
+                return False
+            continue
+        if value is not _Attrs.get(attr):
+            return False
+    return True
+
+
+def _get_cacheable_base_model(
+    *,
+    config: ConfigDict | None,
+    field_dict: dict[str, Any],
+) -> tuple[type[BaseModel], dict[str, Any]] | None:
+    if config is not None or field_dict["metadata"]:
+        return None
+    annotation = field_dict["annotation"]
+    if (
+        not lenient_issubclass(annotation, BaseModel)
+        or annotation is BaseModel
+        or annotation is RootModel
+    ):
+        return None
+    generic_meta = getattr(annotation, "__pydantic_generic_metadata__", None)
+    if generic_meta and generic_meta.get("parameters"):
+        return None
+    if getattr(annotation, "__pydantic_complete__", False) is not True:
+        return None
+    current_schema = getattr(annotation, "__pydantic_core_schema__", None)
+    if not isinstance(current_schema, dict):
+        return None
+    if not _is_bare_field_attributes(field_dict["attributes"]):
+        return None
+    return annotation, current_schema
+
+
 @dataclass
 class ModelField:
     field_info: FieldInfo
@@ -139,6 +197,21 @@ class ModelField:
         return self.get_default()
 
     def __post_init__(self) -> None:
+        # TODO: remove after setting the min Pydantic to v2.12.3
+        # that adds asdict(), and use self.field_info.asdict() instead
+        field_dict = asdict(self.field_info)
+        cacheable = _get_cacheable_base_model(
+            config=self.config,
+            field_dict=field_dict,
+        )
+        if cacheable is not None:
+            model_cls, current_schema = cacheable
+            with _bare_model_type_adapter_lock:
+                cached = _bare_model_type_adapter_cache.get(model_cls)
+                if cached is not None and cached[0] is current_schema:
+                    _bare_model_type_adapter_cache.move_to_end(model_cls)
+                    self._type_adapter: TypeAdapter[Any] = cached[1]
+                    return
         with warnings.catch_warnings():
             # Pydantic >= 2.12.0 warns about field specific metadata that is unused
             # (e.g. `TypeAdapter(Annotated[int, Field(alias='b')])`). In some cases, we
@@ -150,20 +223,38 @@ class ModelField:
                 warnings.simplefilter(
                     "ignore", category=UnsupportedFieldAttributeWarning
                 )
-            # TODO: remove after setting the min Pydantic to v2.12.3
-            # that adds asdict(), and use self.field_info.asdict() instead
-            field_dict = asdict(self.field_info)
-            annotated_args = (
-                field_dict["annotation"],
-                *field_dict["metadata"],
-                # this FieldInfo needs to be created again so that it doesn't include
-                # the old field info metadata and only the rest of the attributes
-                Field(**field_dict["attributes"]),
-            )
-            self._type_adapter: TypeAdapter[Any] = TypeAdapter(
-                cast(Any, Annotated[annotated_args]),  # ty: ignore[invalid-type-form]
-                config=self.config,
-            )
+            if cacheable is not None:
+                self._type_adapter = TypeAdapter(cacheable[0])
+            else:
+                adapter_attrs = {
+                    k: v
+                    for k, v in field_dict["attributes"].items()
+                    if k not in _ADAPTER_IGNORED_FIELD_ATTRS
+                }
+                annotated_args = (
+                    field_dict["annotation"],
+                    *field_dict["metadata"],
+                    # this FieldInfo needs to be created again so that it doesn't include
+                    # the old field info metadata and only the rest of the attributes
+                    Field(**adapter_attrs),
+                )
+                self._type_adapter = TypeAdapter(
+                    cast(Any, Annotated[annotated_args]),  # ty: ignore[invalid-type-form]
+                    config=self.config,
+                )
+        if cacheable is not None:
+            model_cls, current_schema = cacheable
+            with _bare_model_type_adapter_lock:
+                _bare_model_type_adapter_cache[model_cls] = (
+                    current_schema,
+                    self._type_adapter,
+                )
+                _bare_model_type_adapter_cache.move_to_end(model_cls)
+                if (
+                    len(_bare_model_type_adapter_cache)
+                    > _BARE_TYPE_ADAPTER_CACHE_MAXSIZE
+                ):
+                    _bare_model_type_adapter_cache.popitem(last=False)
 
     def get_default(self) -> Any:
         if self.field_info.is_required():

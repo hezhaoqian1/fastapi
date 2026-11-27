@@ -6,7 +6,8 @@ import json
 import sys
 import types
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
-from typing import Annotated, Any
+from pathlib import Path
+from typing import Annotated, Any, Generic, TypeVar
 
 import anyio
 import httpx
@@ -32,11 +33,11 @@ from fastapi.openapi.utils import (
     get_fields_from_routes,
     get_openapi_path,
 )
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import EventSourceResponse, PlainTextResponse, Response
 from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.security import SecurityScopes
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, RootModel
 from starlette.routing import Mount
 
 from benchmarks.lab.bench_large_app_startup import (
@@ -1302,3 +1303,332 @@ def test_same_router_included_three_ways_across_nesting_depths_zero_cross_prefix
         assert r3_post.status_code == 200
         assert r3_post.json() == {"org_id": "acme", "title": "t3", "qty": 4}
         assert dep_trace == ["org_guard:acme", "v3_role:admin"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Extra PR #4B Isolation, Streaming Override, TypeAdapter & 500-Route Locks
+# ---------------------------------------------------------------------------
+
+
+class StreamTick(BaseModel):
+    seq: int
+    label: str
+
+
+def test_include_router_default_response_class_event_source_two_prefixes() -> None:
+    stream_router = APIRouter()
+
+    @stream_router.get("/ticks")
+    async def stream_ticks() -> AsyncIterator[StreamTick]:
+        yield StreamTick(seq=1, label="first")
+        yield StreamTick(seq=2, label="second")
+
+    app = FastAPI()
+    # First inclusion keeps default JSONResponse -> JSONL streaming
+    app.include_router(stream_router, prefix="/jsonl")
+    # Second inclusion overrides default_response_class -> SSE streaming
+    app.include_router(
+        stream_router,
+        prefix="/sse",
+        default_response_class=EventSourceResponse,
+    )
+
+    schema = app.openapi()
+    assert_valid_openapi_31(schema)
+
+    jsonl_op = schema["paths"]["/jsonl/ticks"]["get"]
+    sse_op = schema["paths"]["/sse/ticks"]["get"]
+    assert jsonl_op["operationId"] != sse_op["operationId"]
+    assert "application/jsonl" in jsonl_op["responses"]["200"]["content"]
+    assert "text/event-stream" not in jsonl_op["responses"]["200"]["content"]
+    assert "text/event-stream" in sse_op["responses"]["200"]["content"]
+    assert "application/jsonl" not in sse_op["responses"]["200"]["content"]
+
+    with TestClient(app) as client:
+        r_jsonl = client.get("/jsonl/ticks")
+        assert r_jsonl.status_code == 200
+        assert r_jsonl.headers["content-type"].startswith("application/jsonl")
+        jsonl_items = [
+            json.loads(line) for line in r_jsonl.text.splitlines() if line.strip()
+        ]
+        assert jsonl_items == [
+            {"seq": 1, "label": "first"},
+            {"seq": 2, "label": "second"},
+        ]
+
+        r_sse = client.get("/sse/ticks")
+        assert r_sse.status_code == 200
+        assert r_sse.headers["content-type"].startswith("text/event-stream")
+        sse_data = [
+            json.loads(line.removeprefix("data: ").strip())
+            for line in r_sse.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert sse_data == [
+            {"seq": 1, "label": "first"},
+            {"seq": 2, "label": "second"},
+        ]
+
+
+class BodyPartA(BaseModel):
+    a: str
+
+
+class BodyPartB(BaseModel):
+    b: int
+
+
+def test_multi_body_and_form_route_included_under_two_prefixes_distinct_body_schemas() -> (
+    None
+):
+    shared = APIRouter()
+
+    @shared.post("/multi")
+    async def multi_body(part_a: BodyPartA, part_b: BodyPartB) -> dict[str, Any]:
+        return {"a": part_a.a, "b": part_b.b}
+
+    @shared.post("/form")
+    async def form_ep(
+        name: Annotated[str, Form()],
+        count: Annotated[int, Form()],
+    ) -> dict[str, Any]:
+        return {"name": name, "count": count}
+
+    app = FastAPI()
+    app.include_router(shared, prefix="/v1")
+    app.include_router(shared, prefix="/v2")
+
+    schema = app.openapi()
+    assert_valid_openapi_31(schema)
+    comp_schemas = schema["components"]["schemas"]
+
+    v1_multi_ref = schema["paths"]["/v1/multi"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["$ref"]
+    v2_multi_ref = schema["paths"]["/v2/multi"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]["$ref"]
+    assert v1_multi_ref != v2_multi_ref
+    v1_multi_name = v1_multi_ref.removeprefix("#/components/schemas/")
+    v2_multi_name = v2_multi_ref.removeprefix("#/components/schemas/")
+    assert v1_multi_name.startswith("Body_") and v1_multi_name in comp_schemas
+    assert v2_multi_name.startswith("Body_") and v2_multi_name in comp_schemas
+
+    v1_form_ref = schema["paths"]["/v1/form"]["post"]["requestBody"]["content"][
+        "application/x-www-form-urlencoded"
+    ]["schema"]["$ref"]
+    v2_form_ref = schema["paths"]["/v2/form"]["post"]["requestBody"]["content"][
+        "application/x-www-form-urlencoded"
+    ]["schema"]["$ref"]
+    assert v1_form_ref != v2_form_ref
+    v1_form_name = v1_form_ref.removeprefix("#/components/schemas/")
+    v2_form_name = v2_form_ref.removeprefix("#/components/schemas/")
+    assert v1_form_name.startswith("Body_") and v1_form_name in comp_schemas
+    assert v2_form_name.startswith("Body_") and v2_form_name in comp_schemas
+
+    with TestClient(app) as client:
+        for prefix in ("/v1", "/v2"):
+            rm = client.post(
+                f"{prefix}/multi",
+                json={"part_a": {"a": "hi"}, "part_b": {"b": 7}},
+            )
+            assert rm.status_code == 200
+            assert rm.json() == {"a": "hi", "b": 7}
+
+            rf = client.post(f"{prefix}/form", data={"name": "alice", "count": "3"})
+            assert rf.status_code == 200
+            assert rf.json() == {"name": "alice", "count": 3}
+
+
+class Unused204Model(BaseModel):
+    msg: str
+
+
+def test_include_router_responses_204_with_model_raises_assertion_error() -> None:
+    for prefix in ("", "/v1"):
+        leaf = APIRouter()
+
+        @leaf.get("/items")
+        async def list_items() -> dict[str, bool]:
+            return {"ok": True}
+
+        app = FastAPI()
+        with pytest.raises(
+            AssertionError, match="Status code 204 must not have a response body"
+        ):
+            app.include_router(
+                leaf,
+                prefix=prefix,
+                responses={204: {"model": Unused204Model}},
+            )
+            app.openapi()
+
+    # Also verify 2-level nested include_router rejects 204 with a model
+    leaf2 = APIRouter()
+
+    @leaf2.get("/nested")
+    async def nested_items() -> dict[str, bool]:
+        return {"ok": True}
+
+    mid = APIRouter(prefix="/mid")
+    app_nested = FastAPI()
+    with pytest.raises(
+        AssertionError, match="Status code 204 must not have a response body"
+    ):
+        mid.include_router(leaf2, responses={204: {"model": Unused204Model}})
+        app_nested.include_router(mid)
+        app_nested.openapi()
+
+
+TBox = TypeVar("TBox")
+
+
+class DeferredBuildModel(BaseModel):
+    model_config = ConfigDict(defer_build=True)
+
+    name: str
+    score: int
+
+
+class GenericBox(BaseModel, Generic[TBox]):
+    item: TBox
+
+
+class IntListRoot(RootModel[list[int]]):
+    pass
+
+
+class StrDictRoot(RootModel[dict[str, str]]):
+    pass
+
+
+def test_type_adapter_cache_defer_build_generic_rootmodel_and_repeated_rebuild() -> (
+    None
+):
+    app = FastAPI()
+
+    @app.post("/deferred", response_model=DeferredBuildModel)
+    async def ep_deferred(body: DeferredBuildModel) -> DeferredBuildModel:
+        return body
+
+    @app.post("/box-int", response_model=GenericBox[int])
+    async def ep_box_int(body: GenericBox[int]) -> GenericBox[int]:
+        return body
+
+    @app.post("/box-str", response_model=GenericBox[str])
+    async def ep_box_str(body: GenericBox[str]) -> GenericBox[str]:
+        return body
+
+    @app.post("/box-unparam", response_model=GenericBox[Any])
+    async def ep_box_unparam(body: GenericBox) -> GenericBox[Any]:
+        return body
+
+    @app.post("/root-list", response_model=IntListRoot)
+    async def ep_root_list(body: IntListRoot) -> IntListRoot:
+        return body
+
+    @app.post("/root-dict", response_model=StrDictRoot)
+    async def ep_root_dict(body: StrDictRoot) -> StrDictRoot:
+        return body
+
+    schema = app.openapi()
+    assert_valid_openapi_31(schema)
+
+    with TestClient(app) as client:
+        assert client.post("/deferred", json={"name": "d", "score": 9}).json() == {
+            "name": "d",
+            "score": 9,
+        }
+        assert client.post("/box-int", json={"item": 42}).json() == {"item": 42}
+        assert client.post("/box-int", json={"item": "not-an-int"}).status_code == 422
+        assert client.post("/box-str", json={"item": "hello"}).json() == {
+            "item": "hello"
+        }
+        assert client.post("/box-unparam", json={"item": [1, "x"]}).json() == {
+            "item": [1, "x"]
+        }
+        assert client.post("/root-list", json=[1, 2, 3]).json() == [1, 2, 3]
+        assert client.post("/root-dict", json={"k": "v"}).json() == {"k": "v"}
+
+    # Repeated model_rebuild(force=True) across 3 versions (v1 -> v2 -> v3)
+    mod_name = "_lab_repeated_rebuild_3_versions_mod"
+    source = """
+from pydantic import BaseModel
+
+class V1Child(BaseModel):
+    v1_int: int
+
+class V2Child(BaseModel):
+    v2_str: str
+
+class V3Child(BaseModel):
+    v3_flag: bool
+
+class EvolvingEnvelope(BaseModel):
+    payload: "CurrentChild"
+"""
+    mod = types.ModuleType(mod_name)
+    sys.modules[mod_name] = mod
+    try:
+        exec(compile(source, f"<{mod_name}>", "exec"), mod.__dict__)
+        env_cls: Any = mod.EvolvingEnvelope
+
+        versions: list[tuple[str, Any, dict[str, Any]]] = [
+            ("V1Child", mod.V1Child, {"v1_int": 11}),
+            ("V2Child", mod.V2Child, {"v2_str": "two"}),
+            ("V3Child", mod.V3Child, {"v3_flag": True}),
+        ]
+        for idx, (child_name, child_cls, sample_payload) in enumerate(versions):
+            if idx == 0:
+                env_cls.model_rebuild(_types_namespace={"CurrentChild": child_cls})
+            else:
+                env_cls.model_fields["payload"].annotation = child_cls
+                env_cls.model_rebuild(force=True)
+
+            ver_app = FastAPI()
+
+            async def _ep(body: Any) -> Any:
+                return body
+
+            _ep.__annotations__["body"] = env_cls
+            _ep.__annotations__["return"] = env_cls
+            ver_app.add_api_route("/e", _ep, methods=["POST"], response_model=env_cls)
+
+            ver_schema = ver_app.openapi()
+            assert_valid_openapi_31(ver_schema)
+            assert child_name in ver_schema["components"]["schemas"]
+            for other_name, _, _ in versions:
+                if other_name != child_name:
+                    assert other_name not in ver_schema["components"]["schemas"]
+
+            with TestClient(ver_app) as ver_client:
+                resp = ver_client.post("/e", json={"payload": sample_payload})
+                assert resp.status_code == 200
+                assert resp.json() == {"payload": sample_payload}
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_500_route_large_app_openapi_exact_sha256_against_baseline() -> None:
+    baseline_path = (
+        Path(__file__).resolve().parents[2]
+        / "benchmarks"
+        / "lab"
+        / "large_app_baseline.json"
+    )
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    expected_sha256: str = baseline["by_routes"]["500"]["openapi_sha256"]
+
+    registry = build_domain_model_registry(num_domains=20)
+    app = build_large_app(num_routes=500, registry=registry)
+    schema = app.openapi()
+    assert_valid_openapi_31(schema)
+
+    raw = json.dumps(
+        schema,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    actual_sha256 = hashlib.sha256(raw).hexdigest()
+    assert actual_sha256 == expected_sha256

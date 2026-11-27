@@ -103,6 +103,7 @@ from fastapi.types import DecoratedCallable, IncEx
 from fastapi.utils import (
     create_model_field,
     generate_unique_id,
+    get_path_param_names,
     get_value_or_default,
     is_body_allowed_for_status_code,
 )
@@ -1444,9 +1445,23 @@ class _APIRouteLike(Protocol):
     response_fields: dict[int | str, ModelField]
     dependant: Dependant
     _embed_body_fields: bool
+    _body_field_depends_on_unique_id: bool
     body_field: ModelField | None
     is_sse_stream: bool
     is_json_stream: bool
+
+
+def _resolve_unique_id(
+    route: _APIRouteLike,
+    generate_unique_id_function: Callable[[Any], str] | DefaultPlaceholder,
+) -> str:
+    if isinstance(generate_unique_id_function, DefaultPlaceholder):
+        current_generate_unique_id: Callable[[Any], str] = (
+            generate_unique_id_function.value
+        )
+    else:
+        current_generate_unique_id = generate_unique_id_function
+    return route.operation_id or current_generate_unique_id(route)
 
 
 def _populate_api_route_state(
@@ -1562,6 +1577,9 @@ def _populate_api_route_state(
         name=route.unique_id,
         embed_body_fields=route._embed_body_fields,
     )
+    route._body_field_depends_on_unique_id = route.body_field is not None and (
+        not body_params or route.body_field is not body_params[0]
+    )
     # Detect generator endpoints that should stream as JSONL or SSE
     is_generator = _is_async_gen_callable(route.dependant.call) or _is_gen_callable(
         route.dependant.call
@@ -1649,6 +1667,7 @@ class APIRoute(routing.Route):
     response_fields: dict[int | str, ModelField]
     dependant: Dependant
     _embed_body_fields: bool
+    _body_field_depends_on_unique_id: bool
     body_field: ModelField | None
     is_sse_stream: bool
     is_json_stream: bool
@@ -1779,6 +1798,16 @@ class APIRoute(routing.Route):
         await super().handle(scope, receive, send)
 
 
+_DEFAULT_API_ROUTE_GET_ROUTE_HANDLER = APIRoute.get_route_handler
+_effective_app_build_lock = threading.RLock()
+
+
+def _clone_model_field_with_name(field: ModelField, name: str) -> ModelField:
+    cloned = copy.copy(field)
+    cloned.name = name
+    return cloned
+
+
 @dataclass
 class _RouterIncludeContext:
     included_router: "APIRouter"
@@ -1891,7 +1920,7 @@ class _RouterIncludeContext:
 class _EffectiveRouteContext:
     original_route: BaseRoute
     starlette_route: BaseRoute | None = None
-    app: ASGIApp | None = field(default=None, repr=False, compare=False)
+    _app: ASGIApp | None = field(default=None, repr=False, compare=False)
     frontend_prefix: str = ""
     path: str = ""
     endpoint: Callable[..., Any] | None = None
@@ -1937,9 +1966,36 @@ class _EffectiveRouteContext:
     response_fields: dict[int | str, ModelField] = field(default_factory=dict)
     dependant: Dependant | None = None
     _embed_body_fields: bool = False
+    _body_field_depends_on_unique_id: bool = False
     body_field: ModelField | None = None
     is_sse_stream: bool = False
     is_json_stream: bool = False
+
+    @property
+    def app(self) -> ASGIApp | None:
+        if self._app is not None:
+            return self._app
+        if not isinstance(self.original_route, APIRoute):
+            return None
+        with _effective_app_build_lock:
+            if self._app is not None:
+                return self._app
+            # Build once per inclusion context, just as APIRoute does for direct routes.
+            # Integrations may wrap dependant.call while constructing the handler.
+            token = _effective_route_context_var.set(self)
+            try:
+                built_app = wrap_app_with_body_limit(
+                    request_response(self.original_route.get_route_handler()),
+                    self.max_body_size,
+                )
+            finally:
+                _effective_route_context_var.reset(token)
+            self._app = built_app
+            return built_app
+
+    @app.setter
+    def app(self, value: ASGIApp | None) -> None:
+        self._app = value
 
     @classmethod
     def from_api_route(
@@ -1947,66 +2003,355 @@ class _EffectiveRouteContext:
         *,
         original_route: APIRoute,
         include_context: _RouterIncludeContext,
+        _router_dep_cache: dict[tuple[int, frozenset[str]], tuple[Dependant, bool]]
+        | None = None,
+        _router_response_fields: dict[int | str, tuple[Any, ModelField]] | None = None,
     ) -> "_EffectiveRouteContext":
         route = cast(_APIRouteLike, original_route)
         context = cls(original_route=original_route)
-        _populate_api_route_state(
-            cast(_APIRouteLike, context),
-            include_context.path_for(original_route),
-            route.endpoint,
-            response_model=route.response_model,
-            status_code=route.status_code,
-            tags=[*include_context.tags, *route.tags],
-            dependencies=[*include_context.dependencies, *route.dependencies],
-            summary=route.summary,
-            description=route.description,
-            response_description=route.response_description,
-            responses={**include_context.responses, **route.responses},
-            deprecated=route.deprecated or include_context.deprecated,
-            methods=route.methods,
-            operation_id=route.operation_id,
-            response_model_include=route.response_model_include,
-            response_model_exclude=route.response_model_exclude,
-            response_model_by_alias=route.response_model_by_alias,
-            response_model_exclude_unset=route.response_model_exclude_unset,
-            response_model_exclude_defaults=route.response_model_exclude_defaults,
-            response_model_exclude_none=route.response_model_exclude_none,
-            include_in_schema=route.include_in_schema
-            and include_context.include_in_schema,
-            response_class=get_value_or_default(
-                route.response_class,
-                include_context.included_router.default_response_class,
-                include_context.default_response_class,
-            ),
-            name=route.name,
-            dependency_overrides_provider=include_context.dependency_overrides_provider,
-            callbacks=[*include_context.callbacks, *(route.callbacks or [])],
-            openapi_extra=route.openapi_extra,
-            generate_unique_id_function=get_value_or_default(
-                route.generate_unique_id_function,
-                include_context.included_router.generate_unique_id_function,
-                include_context.generate_unique_id_function,
-            ),
-            strict_content_type=get_value_or_default(
-                route.strict_content_type,
-                include_context.included_router.strict_content_type,
-                include_context.strict_content_type,
-            ),
-            stream_item_type=route.stream_item_type,
-            max_body_size=get_body_size_limit(
-                route.max_body_size, include_context.max_body_size
-            ),
+        effective_path = include_context.path_for(original_route)
+        effective_response_class = get_value_or_default(
+            route.response_class,
+            include_context.included_router.default_response_class,
+            include_context.default_response_class,
         )
-        # Build once per inclusion context, just as APIRoute does for direct routes.
-        # Integrations may wrap dependant.call while constructing the handler.
-        token = _effective_route_context_var.set(context)
-        try:
-            context.app = wrap_app_with_body_limit(
-                request_response(original_route.get_route_handler()),
-                context.max_body_size,
+        effective_generate_unique_id_function = get_value_or_default(
+            route.generate_unique_id_function,
+            include_context.included_router.generate_unique_id_function,
+            include_context.generate_unique_id_function,
+        )
+        effective_strict_content_type = get_value_or_default(
+            route.strict_content_type,
+            include_context.included_router.strict_content_type,
+            include_context.strict_content_type,
+        )
+        effective_max_body_size = get_body_size_limit(
+            route.max_body_size, include_context.max_body_size
+        )
+        effective_tags = [*include_context.tags, *route.tags]
+        effective_dependencies = [*include_context.dependencies, *route.dependencies]
+        effective_responses = {**include_context.responses, **route.responses}
+        effective_callbacks = [*include_context.callbacks, *(route.callbacks or [])]
+        effective_deprecated = route.deprecated or include_context.deprecated
+        effective_include_in_schema = (
+            route.include_in_schema and include_context.include_in_schema
+        )
+
+        # Strict subclass guard: custom APIRoute subclasses may customize state
+        # or validate/wrap during handler construction, so fall back cleanly.
+        if type(original_route) is not APIRoute or isinstance(
+            route.response_model, DefaultPlaceholder
+        ):
+            _populate_api_route_state(
+                cast(_APIRouteLike, context),
+                effective_path,
+                route.endpoint,
+                response_model=route.response_model,
+                status_code=route.status_code,
+                tags=effective_tags,
+                dependencies=effective_dependencies,
+                summary=route.summary,
+                description=route.description,
+                response_description=route.response_description,
+                responses=effective_responses,
+                deprecated=effective_deprecated,
+                methods=route.methods,
+                operation_id=route.operation_id,
+                response_model_include=route.response_model_include,
+                response_model_exclude=route.response_model_exclude,
+                response_model_by_alias=route.response_model_by_alias,
+                response_model_exclude_unset=route.response_model_exclude_unset,
+                response_model_exclude_defaults=route.response_model_exclude_defaults,
+                response_model_exclude_none=route.response_model_exclude_none,
+                include_in_schema=effective_include_in_schema,
+                response_class=effective_response_class,
+                name=route.name,
+                dependency_overrides_provider=include_context.dependency_overrides_provider,
+                callbacks=effective_callbacks,
+                openapi_extra=route.openapi_extra,
+                generate_unique_id_function=effective_generate_unique_id_function,
+                strict_content_type=effective_strict_content_type,
+                stream_item_type=route.stream_item_type,
+                max_body_size=effective_max_body_size,
             )
-        finally:
-            _effective_route_context_var.reset(token)
+            _ = context.app
+            return context
+
+        # Fast path for plain APIRoute: safely reuse validated state while keeping
+        # fresh mutable collections and distinct ModelField identities per context.
+        context.path = effective_path
+        context.endpoint = route.endpoint
+        context.stream_item_type = route.stream_item_type
+        context.summary = route.summary
+        context.response_description = route.response_description
+        context.deprecated = effective_deprecated
+        context.operation_id = route.operation_id
+        context.response_model_include = route.response_model_include
+        context.response_model_exclude = route.response_model_exclude
+        context.response_model_by_alias = route.response_model_by_alias
+        context.response_model_exclude_unset = route.response_model_exclude_unset
+        context.response_model_exclude_defaults = route.response_model_exclude_defaults
+        context.response_model_exclude_none = route.response_model_exclude_none
+        context.include_in_schema = effective_include_in_schema
+        context.response_class = effective_response_class
+        context.dependency_overrides_provider = (
+            include_context.dependency_overrides_provider
+        )
+        context.callbacks = effective_callbacks
+        context.openapi_extra = route.openapi_extra
+        context.generate_unique_id_function = effective_generate_unique_id_function
+        context.strict_content_type = effective_strict_content_type
+        validate_max_body_size(effective_max_body_size)
+        context.max_body_size = effective_max_body_size
+        context.tags = effective_tags
+        context.responses = effective_responses
+        context.name = get_name(route.endpoint) if route.name is None else route.name
+        if not include_context.prefix:
+            context.path_regex = route.path_regex
+            context.path_format = route.path_format
+            context.param_convertors = dict(route.param_convertors)
+        else:
+            (
+                context.path_regex,
+                context.path_format,
+                context.param_convertors,
+            ) = compile_path(effective_path)
+        context.methods = (
+            {method.upper() for method in route.methods}
+            if route.methods is not None
+            else {"GET"}
+        )
+        context.unique_id = _resolve_unique_id(
+            cast(_APIRouteLike, context), effective_generate_unique_id_function
+        )
+        status_code = route.status_code
+        if isinstance(status_code, IntEnum):
+            status_code = int(status_code)
+        context.status_code = status_code
+        context.dependencies = effective_dependencies
+        if route.description:
+            context.description = route.description.split("\f")[0].strip()
+        else:
+            context.description = (
+                inspect.cleandoc(route.endpoint.__doc__ or "").split("\f")[0].strip()
+            )
+
+        response_fields: dict[int | str, ModelField] = {}
+        orig_responses = route.responses
+        orig_response_fields = route.response_fields
+        for additional_status_code, response in context.responses.items():
+            assert isinstance(response, dict), "An additional response must be a dict"
+            model = response.get("model")
+            if model:
+                assert is_body_allowed_for_status_code(additional_status_code), (
+                    f"Status code {additional_status_code} must not have a response body"
+                )
+                response_name = f"Response_{additional_status_code}_{context.unique_id}"
+                orig_field = orig_response_fields.get(additional_status_code)
+                orig_resp = orig_responses.get(additional_status_code)
+                if (
+                    orig_field is not None
+                    and isinstance(orig_resp, dict)
+                    and orig_resp.get("model") is model
+                ):
+                    response_fields[additional_status_code] = (
+                        _clone_model_field_with_name(orig_field, response_name)
+                    )
+                elif (
+                    _router_response_fields is not None
+                    and (
+                        cached_resp := _router_response_fields.get(
+                            additional_status_code
+                        )
+                    )
+                    is not None
+                    and cached_resp[0] is model
+                ):
+                    response_fields[additional_status_code] = (
+                        _clone_model_field_with_name(cached_resp[1], response_name)
+                    )
+                else:
+                    created_field = create_model_field(
+                        name=response_name, type_=model, mode="serialization"
+                    )
+                    response_fields[additional_status_code] = created_field
+                    include_resp = include_context.responses.get(additional_status_code)
+                    if (
+                        _router_response_fields is not None
+                        and isinstance(include_resp, dict)
+                        and include_resp.get("model") is model
+                    ):
+                        _router_response_fields[additional_status_code] = (
+                            model,
+                            created_field,
+                        )
+        context.response_fields = response_fields
+
+        assert callable(route.endpoint), "An endpoint must be a callable"
+        same_path_params = (
+            "{" not in include_context.prefix and "}" not in include_context.prefix
+        ) or (
+            get_path_param_names(context.path_format)
+            == get_path_param_names(route.path_format)
+        )
+        can_reuse_dependant = (
+            route.dependant.call is route.endpoint and same_path_params
+        )
+        effective_dependant: Dependant
+        if can_reuse_dependant:
+            prepended_deps: list[Dependant] = []
+            router_deps_have_body = False
+            if include_context.dependencies:
+                path_param_names_fs = (
+                    frozenset(get_path_param_names(context.path_format))
+                    if "{" in context.path_format
+                    else frozenset()
+                )
+                for dep_index, depends in enumerate(include_context.dependencies):
+                    cached_entry = (
+                        _router_dep_cache.get((dep_index, path_param_names_fs))
+                        if _router_dep_cache is not None
+                        else None
+                    )
+                    if cached_entry is not None:
+                        cached_dep, dep_has_body = cached_entry
+                        cloned_sub = copy.copy(cached_dep)
+                        cloned_sub.path = context.path_format
+                        prepended_deps.append(cloned_sub)
+                        if dep_has_body:
+                            router_deps_have_body = True
+                    else:
+                        sub_dep = get_parameterless_sub_dependant(
+                            depends=depends, path=context.path_format
+                        )
+                        dep_has_body = bool(_get_flat_body_params(sub_dep))
+                        if _router_dep_cache is not None:
+                            _router_dep_cache[(dep_index, path_param_names_fs)] = (
+                                sub_dep,
+                                dep_has_body,
+                            )
+                            cloned_sub = copy.copy(sub_dep)
+                            cloned_sub.path = context.path_format
+                            prepended_deps.append(cloned_sub)
+                        else:
+                            prepended_deps.append(sub_dep)
+                        if dep_has_body:
+                            router_deps_have_body = True
+            effective_dependant = copy.copy(route.dependant)
+            effective_dependant.path = context.path_format
+            effective_dependant.dependencies = [
+                *prepended_deps,
+                *route.dependant.dependencies,
+            ]
+            context.dependant = effective_dependant
+            if router_deps_have_body:
+                body_params = _get_flat_body_params(effective_dependant)
+                context._embed_body_fields = _should_embed_body_fields(body_params)
+                context.body_field = _get_body_field(
+                    body_params=body_params,
+                    name=context.unique_id,
+                    embed_body_fields=context._embed_body_fields,
+                )
+                context._body_field_depends_on_unique_id = (
+                    context.body_field is not None
+                    and (not body_params or context.body_field is not body_params[0])
+                )
+            else:
+                context._embed_body_fields = route._embed_body_fields
+                context._body_field_depends_on_unique_id = (
+                    route._body_field_depends_on_unique_id
+                )
+                if (
+                    not route._body_field_depends_on_unique_id
+                    or context.unique_id == route.unique_id
+                ):
+                    context.body_field = route.body_field
+                else:
+                    body_params = _get_flat_body_params(effective_dependant)
+                    context.body_field = _get_body_field(
+                        body_params=body_params,
+                        name=context.unique_id,
+                        embed_body_fields=context._embed_body_fields,
+                    )
+        else:
+            (
+                effective_dependant,
+                body_params,
+                context._embed_body_fields,
+            ) = _build_dependant_with_parameterless_dependencies(
+                path=context.path_format,
+                call=route.endpoint,
+                dependencies=context.dependencies,
+            )
+            context.dependant = effective_dependant
+            context.body_field = _get_body_field(
+                body_params=body_params,
+                name=context.unique_id,
+                embed_body_fields=context._embed_body_fields,
+            )
+            context._body_field_depends_on_unique_id = (
+                context.body_field is not None
+                and (not body_params or context.body_field is not body_params[0])
+            )
+
+        is_generator = _is_async_gen_callable(
+            effective_dependant.call
+        ) or _is_gen_callable(effective_dependant.call)
+        context.is_sse_stream = is_generator and lenient_issubclass(
+            context.response_class, EventSourceResponse
+        )
+        context.is_json_stream = is_generator and isinstance(
+            context.response_class, DefaultPlaceholder
+        )
+        context.response_model = route.response_model
+        if context.response_model:
+            assert is_body_allowed_for_status_code(context.status_code), (
+                f"Status code {context.status_code} must not have a response body"
+            )
+            response_name = "Response_" + context.unique_id
+            if (
+                route.response_field is not None
+                and route.response_field.field_info.annotation is context.response_model
+                and route.response_field.field_info.alias is None
+                and route.response_field.mode == "serialization"
+            ):
+                context.response_field = _clone_model_field_with_name(
+                    route.response_field, response_name
+                )
+            else:
+                context.response_field = create_model_field(
+                    name=response_name,
+                    type_=context.response_model,
+                    mode="serialization",
+                )
+        else:
+            context.response_field = None
+        if context.stream_item_type:
+            stream_item_name = "StreamItem_" + context.unique_id
+            if (
+                route.stream_item_field is not None
+                and route.stream_item_field.field_info.annotation
+                is context.stream_item_type
+                and route.stream_item_field.field_info.alias is None
+                and route.stream_item_field.mode == "serialization"
+            ):
+                context.stream_item_field = _clone_model_field_with_name(
+                    route.stream_item_field, stream_item_name
+                )
+            else:
+                context.stream_item_field = create_model_field(
+                    name=stream_item_name,
+                    type_=context.stream_item_type,
+                    mode="serialization",
+                )
+        else:
+            context.stream_item_field = None
+
+        if (
+            APIRoute.get_route_handler is not _DEFAULT_API_ROUTE_GET_ROUTE_HANDLER
+            or "get_route_handler" in original_route.__dict__
+        ):
+            _ = context.app
         return context
 
     @classmethod
@@ -2140,6 +2485,10 @@ class _IncludedRouter(BaseRoute):
             routes_version = self.original_router._get_routes_version()
             if routes_version == self._effective_candidates_version:
                 return self._effective_candidates
+            router_dep_cache: dict[
+                tuple[int, frozenset[str]], tuple[Dependant, bool]
+            ] = {}
+            router_response_fields: dict[int | str, tuple[Any, ModelField]] = {}
             effective_candidates: list[_EffectiveRouteContext | _IncludedRouter] = []
             for route in self.original_router.routes:
                 if isinstance(route, _IncludedRouter):
@@ -2150,7 +2499,11 @@ class _IncludedRouter(BaseRoute):
                     )
                     effective_candidates.append(child_branch)
                     continue
-                route_context = self._build_effective_context(route)
+                route_context = self._build_effective_context(
+                    route,
+                    _router_dep_cache=router_dep_cache,
+                    _router_response_fields=router_response_fields,
+                )
                 if route_context is not None:
                     effective_candidates.append(route_context)
             self._effective_candidates = effective_candidates
@@ -2190,12 +2543,19 @@ class _IncludedRouter(BaseRoute):
             return effective_low_priority_routes
 
     def _build_effective_context(
-        self, route: BaseRoute
+        self,
+        route: BaseRoute,
+        *,
+        _router_dep_cache: dict[tuple[int, frozenset[str]], tuple[Dependant, bool]]
+        | None = None,
+        _router_response_fields: dict[int | str, tuple[Any, ModelField]] | None = None,
     ) -> _EffectiveRouteContext | None:
         if isinstance(route, APIRoute):
             return _EffectiveRouteContext.from_api_route(
                 original_route=route,
                 include_context=self.include_context,
+                _router_dep_cache=_router_dep_cache,
+                _router_response_fields=_router_response_fields,
             )
         if isinstance(route, _FrontendRouteGroup):
             return _EffectiveRouteContext.from_frontend_route_group(
@@ -2402,6 +2762,47 @@ def _iter_routes_with_context(
                 yield route_context.original_route, route_context
         else:
             yield route, None
+
+
+def _validate_non_empty_paths(
+    routes: Sequence[BaseRoute],
+    *,
+    prefix: str = "",
+    in_included: bool = False,
+) -> None:
+    for route in routes:
+        if isinstance(route, _IncludedRouter):
+            _validate_non_empty_paths(
+                route.original_router.routes,
+                prefix=prefix + route.include_context.prefix,
+                in_included=True,
+            )
+            continue
+        if isinstance(route, (_FrontendRouteGroup, routing.Host)):
+            continue
+        if in_included and not isinstance(
+            route,
+            (
+                APIRoute,
+                routing.Route,
+                APIWebSocketRoute,
+                routing.WebSocketRoute,
+                routing.Mount,
+            ),
+        ):
+            continue
+        raw_path = getattr(route, "path", None)
+        if raw_path is None:
+            continue
+        if in_included and isinstance(route, routing.Mount):
+            effective_path = (prefix + raw_path).rstrip("/")
+        else:
+            effective_path = prefix + raw_path
+        if not effective_path:
+            name = getattr(route, "name", "unknown")
+            raise FastAPIError(
+                f"Prefix and path cannot be both empty (path operation: {name})"
+            )
 
 
 def _normalize_frontend_path(path: str) -> str:
@@ -3989,20 +4390,7 @@ class APIRouter(routing.Router):
                 "A path prefix must not end with '/', as the routes will start with '/'"
             )
         else:
-            for route, route_context in _iter_routes_with_context(router.routes):
-                if route_context is None:
-                    path = getattr(route, "path", None)
-                    name = getattr(route, "name", "unknown")
-                elif route_context.starlette_route is not None:
-                    path = getattr(route_context.starlette_route, "path", None)
-                    name = getattr(route_context.starlette_route, "name", "unknown")
-                else:
-                    path = route_context.path
-                    name = route_context.name
-                if path is not None and not path:
-                    raise FastAPIError(
-                        f"Prefix and path cannot be both empty (path operation: {name})"
-                    )
+            _validate_non_empty_paths(router.routes)
         include_context = _RouterIncludeContext.for_include(
             parent_router=self,
             included_router=router,
