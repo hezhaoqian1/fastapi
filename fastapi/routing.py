@@ -11,6 +11,7 @@ import stat
 import threading
 import types
 import warnings
+import weakref
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -288,16 +289,20 @@ class _DefaultLifespan:
         return self
 
 
-# Cache for endpoint context to avoid re-extracting on every request
-_endpoint_context_cache: dict[int, EndpointContext] = {}
+# Cache for endpoint context to avoid re-extracting on every error
+_endpoint_context_cache: weakref.WeakKeyDictionary[Any, EndpointContext] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _extract_endpoint_context(func: Any) -> EndpointContext:
     """Extract endpoint context with caching to avoid repeated file I/O."""
-    func_id = id(func)
-
-    if func_id in _endpoint_context_cache:
-        return _endpoint_context_cache[func_id]
+    try:
+        cached = _endpoint_context_cache.get(func)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached.copy()
 
     try:
         ctx: EndpointContext = {}
@@ -311,8 +316,70 @@ def _extract_endpoint_context(func: Any) -> EndpointContext:
     except Exception:
         ctx = EndpointContext()
 
-    _endpoint_context_cache[func_id] = ctx
-    return ctx
+    try:
+        _endpoint_context_cache[func] = ctx
+    except TypeError:
+        pass
+    return ctx.copy()
+
+
+def _get_request_endpoint_context(
+    dependant: Dependant, request: Request
+) -> EndpointContext:
+    endpoint_ctx = (
+        _extract_endpoint_context(dependant.call)
+        if dependant.call
+        else EndpointContext()
+    )
+    if dependant.path:
+        # For mounted sub-apps, include the mount path prefix
+        mount_path = request.scope.get("root_path", "").rstrip("/")
+        endpoint_ctx["path"] = f"{request.method} {mount_path}{dependant.path}"
+    return endpoint_ctx
+
+
+def _get_websocket_endpoint_context(
+    dependant: Dependant, websocket: WebSocket
+) -> EndpointContext:
+    endpoint_ctx = (
+        _extract_endpoint_context(dependant.call)
+        if dependant.call
+        else EndpointContext()
+    )
+    if dependant.path:
+        # For mounted sub-apps, include the mount path prefix
+        mount_path = websocket.scope.get("root_path", "").rstrip("/")
+        endpoint_ctx["path"] = f"WS {mount_path}{dependant.path}"
+    return endpoint_ctx
+
+
+def _is_json_content_type(content_type_value: str) -> bool:
+    if (
+        content_type_value == "application/json"
+        or content_type_value == "application/json; charset=utf-8"
+    ):
+        return True
+    if (
+        content_type_value.isascii()
+        and '"' not in content_type_value
+        and "(" not in content_type_value
+        and ")" not in content_type_value
+        and "\\" not in content_type_value
+    ):
+        media_type = content_type_value.partition(";")[0].strip().lower()
+        if media_type == "application/json":
+            return True
+        return (
+            media_type.startswith("application/")
+            and media_type.endswith("+json")
+            and media_type.count("/") == 1
+        )
+    message = email.message.Message()
+    message["content-type"] = content_type_value
+    if message.get_content_maintype() == "application":
+        subtype = message.get_content_subtype()
+        return subtype == "json" or subtype.endswith("+json")
+    return False
 
 
 def _normalize_non_finite_floats(data: Any) -> Any:
@@ -424,6 +491,8 @@ def get_request_handler(
 ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
     assert dependant.call is not None, "dependant.call must be a function"
     is_coroutine = _is_coroutine_callable(dependant.call)
+    is_async_gen = _is_async_gen_callable(dependant.call)
+    is_gen = _is_gen_callable(dependant.call)
     is_body_form = body_field and isinstance(body_field.field_info, params.Form)
     if isinstance(response_class, DefaultPlaceholder):
         actual_response_class: type[Response] = response_class.value
@@ -434,6 +503,37 @@ def get_request_handler(
         actual_strict_content_type: bool = strict_content_type.value
     else:
         actual_strict_content_type = strict_content_type
+    # Use the fast path (dump_json) when no custom response class was set and a
+    # response field with a TypeAdapter exists. Serializes directly to JSON
+    # bytes via Pydantic's Rust core, skipping the intermediate Python dict +
+    # json.dumps() step.
+    use_dump_json = response_field is not None and isinstance(
+        response_class, DefaultPlaceholder
+    )
+
+    # Shared serializer for stream items (JSONL and SSE).
+    # Validates against stream_item_field when set, then serializes to JSON bytes.
+    def _serialize_stream_data(data: Any, request: Request) -> bytes:
+        if stream_item_field:
+            value, errors_ = stream_item_field.validate(data, {}, loc=("response",))
+            if errors_:
+                raise ResponseValidationError(
+                    errors=errors_,
+                    body=data,
+                    endpoint_ctx=_get_request_endpoint_context(dependant, request),
+                )
+            return stream_item_field.serialize_json(
+                value,
+                include=response_model_include,
+                exclude=response_model_exclude,
+                by_alias=response_model_by_alias,
+                exclude_unset=response_model_exclude_unset,
+                exclude_defaults=response_model_exclude_defaults,
+                exclude_none=response_model_exclude_none,
+            )
+        else:
+            data = jsonable_encoder(data)
+            return json.dumps(_normalize_non_finite_floats(data)).encode("utf-8")
 
     async def app(request: Request) -> Response:
         telemetry_data = get_telemetry_data()
@@ -444,18 +544,6 @@ def get_request_handler(
         assert isinstance(file_stack, AsyncExitStack), (
             "fastapi_middleware_astack not found in request scope"
         )
-
-        # Extract endpoint context for error messages
-        endpoint_ctx = (
-            _extract_endpoint_context(dependant.call)
-            if dependant.call
-            else EndpointContext()
-        )
-
-        if dependant.path:
-            # For mounted sub-apps, include the mount path prefix
-            mount_path = request.scope.get("root_path", "").rstrip("/")
-            endpoint_ctx["path"] = f"{request.method} {mount_path}{dependant.path}"
 
         # Read body and auto-close files
         try:
@@ -475,13 +563,8 @@ def get_request_handler(
                         if not content_type_value:
                             if not actual_strict_content_type:
                                 json_body = await request.json()
-                        else:
-                            message = email.message.Message()
-                            message["content-type"] = content_type_value
-                            if message.get_content_maintype() == "application":
-                                subtype = message.get_content_subtype()
-                                if subtype == "json" or subtype.endswith("+json"):
-                                    json_body = await request.json()
+                        elif _is_json_content_type(content_type_value):
+                            json_body = await request.json()
                         if json_body is not Undefined:
                             body = json_body
                         else:
@@ -498,7 +581,7 @@ def get_request_handler(
                     }
                 ],
                 body=e.doc,
-                endpoint_ctx=endpoint_ctx,
+                endpoint_ctx=_get_request_endpoint_context(dependant, request),
             )
             _validation_failed(validation_error)
             raise validation_error from e
@@ -539,36 +622,6 @@ def get_request_handler(
         errors = solved_result.errors
         assert dependant.call  # For types
         if not errors:
-            # Shared serializer for stream items (JSONL and SSE).
-            # Validates against stream_item_field when set, then
-            # serializes to JSON bytes.
-            def _serialize_data(data: Any) -> bytes:
-                if stream_item_field:
-                    value, errors_ = stream_item_field.validate(
-                        data, {}, loc=("response",)
-                    )
-                    if errors_:
-                        ctx = endpoint_ctx or EndpointContext()
-                        raise ResponseValidationError(
-                            errors=errors_,
-                            body=data,
-                            endpoint_ctx=ctx,
-                        )
-                    return stream_item_field.serialize_json(
-                        value,
-                        include=response_model_include,
-                        exclude=response_model_exclude,
-                        by_alias=response_model_by_alias,
-                        exclude_unset=response_model_exclude_unset,
-                        exclude_defaults=response_model_exclude_defaults,
-                        exclude_none=response_model_exclude_none,
-                    )
-                else:
-                    data = jsonable_encoder(data)
-                    return json.dumps(_normalize_non_finite_floats(data)).encode(
-                        "utf-8"
-                    )
-
             if is_sse_stream:
                 # Generator endpoint: stream as Server-Sent Events
                 gen = dependant.call(**solved_result.values)
@@ -603,10 +656,12 @@ def get_request_handler(
                         # Plain object: validate + serialize via
                         # stream_item_field (if set) and wrap in data field
                         return format_sse_event(
-                            data_str=_serialize_data(item).decode("utf-8")
+                            data_str=_serialize_stream_data(item, request).decode(
+                                "utf-8"
+                            )
                         )
 
-                if _is_async_gen_callable(dependant.call):
+                if is_async_gen:
                     sse_aiter: AsyncIterator[Any] = gen.__aiter__()
                 else:
                     sse_aiter = iterate_in_threadpool(gen)
@@ -705,9 +760,9 @@ def get_request_handler(
                 gen = dependant.call(**solved_result.values)
 
                 def _serialize_item(item: Any) -> bytes:
-                    return _serialize_data(item) + b"\n"
+                    return _serialize_stream_data(item, request) + b"\n"
 
-                if _is_async_gen_callable(dependant.call):
+                if is_async_gen:
 
                     async def _async_stream_jsonl() -> AsyncIterator[bytes]:
                         async for item in gen:
@@ -736,12 +791,10 @@ def get_request_handler(
                     **response_args,
                 )
                 response.headers.raw.extend(solved_result.response.headers.raw)
-            elif _is_async_gen_callable(dependant.call) or _is_gen_callable(
-                dependant.call
-            ):
+            elif is_async_gen or is_gen:
                 # Raw streaming with explicit response_class (e.g. StreamingResponse)
                 gen = dependant.call(**solved_result.values)
-                if _is_async_gen_callable(dependant.call):
+                if is_async_gen:
 
                     async def _async_stream_raw(
                         async_gen: AsyncIterator[Any],
@@ -772,28 +825,30 @@ def get_request_handler(
                     response_args = _build_response_args(
                         status_code=status_code, solved_result=solved_result
                     )
-                    # Use the fast path (dump_json) when no custom response
-                    # class was set and a response field with a TypeAdapter
-                    # exists. Serializes directly to JSON bytes via Pydantic's
-                    # Rust core, skipping the intermediate Python dict +
-                    # json.dumps() step.
-                    use_dump_json = response_field is not None and isinstance(
-                        response_class, DefaultPlaceholder
-                    )
                     with _operation(name="serialization", function=dependant.call):
-                        content = await serialize_response(
-                            field=response_field,
-                            response_content=raw_response,
-                            include=response_model_include,
-                            exclude=response_model_exclude,
-                            by_alias=response_model_by_alias,
-                            exclude_unset=response_model_exclude_unset,
-                            exclude_defaults=response_model_exclude_defaults,
-                            exclude_none=response_model_exclude_none,
-                            is_coroutine=is_coroutine,
-                            endpoint_ctx=endpoint_ctx,
-                            dump_json=use_dump_json,
-                        )
+                        try:
+                            content = await serialize_response(
+                                field=response_field,
+                                response_content=raw_response,
+                                include=response_model_include,
+                                exclude=response_model_exclude,
+                                by_alias=response_model_by_alias,
+                                exclude_unset=response_model_exclude_unset,
+                                exclude_defaults=response_model_exclude_defaults,
+                                exclude_none=response_model_exclude_none,
+                                is_coroutine=is_coroutine,
+                                dump_json=use_dump_json,
+                            )
+                        except ResponseValidationError as exc:
+                            if not exc.endpoint_ctx:
+                                raise ResponseValidationError(
+                                    errors=exc.errors(),
+                                    body=exc.body,
+                                    endpoint_ctx=_get_request_endpoint_context(
+                                        dependant, request
+                                    ),
+                                ) from None
+                            raise
                     if use_dump_json:
                         response = Response(
                             content=content,
@@ -809,7 +864,7 @@ def get_request_handler(
             validation_error = RequestValidationError(
                 errors,
                 body=None if body is Undefined else body,
-                endpoint_ctx=endpoint_ctx,
+                endpoint_ctx=_get_request_endpoint_context(dependant, request),
             )
             _validation_failed(validation_error)
             raise validation_error
@@ -830,15 +885,6 @@ def get_websocket_app(
         telemetry_data = get_telemetry_data()
         if telemetry_data is not None:
             telemetry_data.websocket = websocket
-        endpoint_ctx = (
-            _extract_endpoint_context(dependant.call)
-            if dependant.call
-            else EndpointContext()
-        )
-        if dependant.path:
-            # For mounted sub-apps, include the mount path prefix
-            mount_path = websocket.scope.get("root_path", "").rstrip("/")
-            endpoint_ctx["path"] = f"WS {mount_path}{dependant.path}"
         async_exit_stack = websocket.scope.get("fastapi_inner_astack")
         assert isinstance(async_exit_stack, AsyncExitStack), (
             "fastapi_inner_astack not found in request scope"
@@ -857,7 +903,7 @@ def get_websocket_app(
         if solved_result.errors:
             validation_error = WebSocketRequestValidationError(
                 solved_result.errors,
-                endpoint_ctx=endpoint_ctx,
+                endpoint_ctx=_get_websocket_endpoint_context(dependant, websocket),
             )
             _validation_failed(validation_error)
             raise validation_error

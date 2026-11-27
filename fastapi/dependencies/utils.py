@@ -705,23 +705,21 @@ async def solve_dependencies(
         sub_dependant.call = cast(Callable[..., Any], sub_dependant.call)
         call = sub_dependant.call
         use_sub_dependant = sub_dependant
-        if (
-            dependency_overrides_provider
-            and dependency_overrides_provider.dependency_overrides
+        if dependency_overrides_provider and (
+            overrides := dependency_overrides_provider.dependency_overrides
         ):
             original_call = sub_dependant.call
-            call = getattr(
-                dependency_overrides_provider, "dependency_overrides", {}
-            ).get(original_call, original_call)
-            use_path: str = sub_dependant.path  # type: ignore
-            use_sub_dependant = get_dependant(
-                path=use_path,
-                call=call,
-                name=sub_dependant.name,
-                parent_oauth_scopes=_get_oauth_scopes(dependant=sub_dependant),
-                scope=sub_dependant.scope,
-                concurrency=sub_dependant.concurrency,
-            )
+            if original_call in overrides:
+                call = overrides[original_call]
+                assert sub_dependant.path is not None
+                use_sub_dependant = get_dependant(
+                    path=sub_dependant.path,
+                    call=call,
+                    name=sub_dependant.name,
+                    parent_oauth_scopes=_get_oauth_scopes(dependant=sub_dependant),
+                    scope=sub_dependant.scope,
+                    concurrency=sub_dependant.concurrency,
+                )
 
         solved_result = await solve_dependencies(
             request=request,
@@ -773,26 +771,33 @@ async def solve_dependencies(
             values[sub_dependant.name] = solved
         if sub_dependant_cache_key not in dependency_cache:
             dependency_cache[sub_dependant_cache_key] = solved
-    path_values, path_errors = request_params_to_args(
-        dependant.path_params, request.path_params
-    )
-    query_values, query_errors = request_params_to_args(
-        dependant.query_params,
-        request.query_params,
-    )
-    header_values, header_errors = request_params_to_args(
-        dependant.header_params,
-        request.headers,
-    )
-    cookie_values, cookie_errors = request_params_to_args(
-        dependant.cookie_params,
-        request.cookies,
-    )
-    values.update(path_values)
-    values.update(query_values)
-    values.update(header_values)
-    values.update(cookie_values)
-    errors += path_errors + query_errors + header_errors + cookie_errors
+    if dependant.path_params:
+        path_values, path_errors = request_params_to_args(
+            dependant.path_params, request.path_params
+        )
+        values.update(path_values)
+        errors.extend(path_errors)
+    if dependant.query_params:
+        query_values, query_errors = request_params_to_args(
+            dependant.query_params,
+            request.query_params,
+        )
+        values.update(query_values)
+        errors.extend(query_errors)
+    if dependant.header_params:
+        header_values, header_errors = request_params_to_args(
+            dependant.header_params,
+            request.headers,
+        )
+        values.update(header_values)
+        errors.extend(header_errors)
+    if dependant.cookie_params:
+        cookie_values, cookie_errors = request_params_to_args(
+            dependant.cookie_params,
+            request.cookies,
+        )
+        values.update(cookie_values)
+        errors.extend(cookie_errors)
     if dependant.body_params:
         (
             body_values,
@@ -829,13 +834,22 @@ async def solve_dependencies(
     )
 
 
+_IMMUTABLE_DEFAULT_TYPES: frozenset[type[Any]] = frozenset(
+    {int, str, float, bool, bytes}
+)
+
+
 def _validate_value_with_model_field(
     *, field: ModelField, value: Any, values: dict[str, Any], loc: tuple[str, ...]
 ) -> tuple[Any, list[Any]]:
     if value is Undefined:
         if field.field_info.is_required():
             return None, [get_missing_field_error(loc=loc)]
-        value = deepcopy(field.default)
+        default = field.default
+        if default is None or type(default) in _IMMUTABLE_DEFAULT_TYPES:
+            value = default
+        else:
+            value = deepcopy(default)
         if not field.field_info.validate_default:
             return value, []
     return field.validate(value, values, loc=loc)
