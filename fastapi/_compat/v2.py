@@ -324,6 +324,18 @@ def get_definitions(
     flat_serialization_models = get_flat_models_from_fields(
         serialization_fields, known_models=set()
     )
+    validation_input_types = {
+        f.field_info.annotation
+        for f in validation_fields
+        if not f.field_info.metadata
+        and lenient_issubclass(f.field_info.annotation, (BaseModel, Enum))
+    }
+    serialization_input_types = {
+        f.field_info.annotation
+        for f in serialization_fields
+        if not f.field_info.metadata
+        and lenient_issubclass(f.field_info.annotation, (BaseModel, Enum))
+    }
     flat_validation_model_fields = [
         ModelField(
             field_info=FieldInfo(annotation=model),
@@ -331,6 +343,7 @@ def get_definitions(
             mode="validation",
         )
         for model in flat_validation_models
+        if model not in validation_input_types
     ]
     flat_serialization_model_fields = [
         ModelField(
@@ -339,12 +352,11 @@ def get_definitions(
             mode="serialization",
         )
         for model in flat_serialization_models
+        if model not in serialization_input_types
     ]
-    flat_model_fields = flat_validation_model_fields + flat_serialization_model_fields
-    input_types = {f.field_info.annotation for f in fields}
-    unique_flat_model_fields = {
-        f for f in flat_model_fields if f.field_info.annotation not in input_types
-    }
+    unique_flat_model_fields = (
+        flat_validation_model_fields + flat_serialization_model_fields
+    )
     inputs = [
         (
             field,
@@ -466,7 +478,8 @@ def get_model_name_map(unique_models: TypeModelSet) -> dict[TypeModelOrEnum, str
 def get_flat_models_from_model(
     model: type["BaseModel"], known_models: TypeModelSet | None = None
 ) -> TypeModelSet:
-    known_models = known_models or set()
+    if known_models is None:
+        known_models = set()
     fields = get_model_fields(model)
     get_flat_models_from_fields(fields, known_models=known_models)
     return known_models

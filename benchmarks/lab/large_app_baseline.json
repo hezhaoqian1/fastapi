@@ -1,0 +1,145 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-11-27T09:37:35.242152+00:00",
+    "python_version": "3.13.15",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "fastapi_version": "0.165.0",
+    "pydantic_version": "2.14.3",
+    "starlette_version": "1.7.0",
+    "rounds": 3,
+    "warmup": 1,
+    "total_wall_seconds": 135.77
+  },
+  "scales": [
+    {
+      "routes": 500,
+      "domains": 20,
+      "openapi_paths": 200,
+      "openapi_operations": 500,
+      "component_schemas": 52,
+      "security_schemes": 2,
+      "openapi_json_bytes": 583739,
+      "openapi_sha256": "f24a5aca4195a282e7d7f4ea9c6582d8463d93a81a1adac5d04292e8aa4415b3",
+      "startup": {
+        "median_ms": 4470.71,
+        "mean_ms": 4742.79,
+        "p95_ms": 5288.01,
+        "min_ms": 4378.84,
+        "samples_ms": [
+          4470.71,
+          4378.84,
+          5378.82
+        ]
+      },
+      "openapi_cold": {
+        "median_ms": 2150.99,
+        "mean_ms": 2182.66,
+        "p95_ms": 2447.63,
+        "min_ms": 1916.4,
+        "samples_ms": [
+          1916.4,
+          2150.99,
+          2480.59
+        ]
+      }
+    },
+    {
+      "routes": 1000,
+      "domains": 40,
+      "openapi_paths": 400,
+      "openapi_operations": 1000,
+      "component_schemas": 92,
+      "security_schemes": 2,
+      "openapi_json_bytes": 1164555,
+      "openapi_sha256": "3cdd5d189006b13fd761feb9f29ca1c2ecf9965b9c920917a61ff8e6d0932c1a",
+      "startup": {
+        "median_ms": 8117.42,
+        "mean_ms": 8587.68,
+        "p95_ms": 9815.3,
+        "min_ms": 7641.67,
+        "samples_ms": [
+          10003.95,
+          7641.67,
+          8117.42
+        ]
+      },
+      "openapi_cold": {
+        "median_ms": 3862.43,
+        "mean_ms": 3785.62,
+        "p95_ms": 4180.07,
+        "min_ms": 3279.07,
+        "samples_ms": [
+          4215.37,
+          3279.07,
+          3862.43
+        ]
+      }
+    }
+  ],
+  "by_routes": {
+    "500": {
+      "routes": 500,
+      "domains": 20,
+      "openapi_paths": 200,
+      "openapi_operations": 500,
+      "component_schemas": 52,
+      "security_schemes": 2,
+      "openapi_json_bytes": 583739,
+      "openapi_sha256": "f24a5aca4195a282e7d7f4ea9c6582d8463d93a81a1adac5d04292e8aa4415b3",
+      "startup": {
+        "median_ms": 4470.71,
+        "mean_ms": 4742.79,
+        "p95_ms": 5288.01,
+        "min_ms": 4378.84,
+        "samples_ms": [
+          4470.71,
+          4378.84,
+          5378.82
+        ]
+      },
+      "openapi_cold": {
+        "median_ms": 2150.99,
+        "mean_ms": 2182.66,
+        "p95_ms": 2447.63,
+        "min_ms": 1916.4,
+        "samples_ms": [
+          1916.4,
+          2150.99,
+          2480.59
+        ]
+      }
+    },
+    "1000": {
+      "routes": 1000,
+      "domains": 40,
+      "openapi_paths": 400,
+      "openapi_operations": 1000,
+      "component_schemas": 92,
+      "security_schemes": 2,
+      "openapi_json_bytes": 1164555,
+      "openapi_sha256": "3cdd5d189006b13fd761feb9f29ca1c2ecf9965b9c920917a61ff8e6d0932c1a",
+      "startup": {
+        "median_ms": 8117.42,
+        "mean_ms": 8587.68,
+        "p95_ms": 9815.3,
+        "min_ms": 7641.67,
+        "samples_ms": [
+          10003.95,
+          7641.67,
+          8117.42
+        ]
+      },
+      "openapi_cold": {
+        "median_ms": 3862.43,
+        "mean_ms": 3785.62,
+        "p95_ms": 4180.07,
+        "min_ms": 3279.07,
+        "samples_ms": [
+          4215.37,
+          3279.07,
+          3862.43
+        ]
+      }
+    }
+  }
+}

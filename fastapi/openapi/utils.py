@@ -98,7 +98,8 @@ class _OpenAPIDependencyData:
 
 def _get_openapi_dependency_data(dependant: Dependant) -> _OpenAPIDependencyData:
     dependency_data = _OpenAPIDependencyData()
-    visited: list[DependencyCacheKey] = []
+    visited_hashable: set[DependencyCacheKey] = set()
+    visited_unhashable: list[DependencyCacheKey] = []
     uses_scopes_cache: _UsesScopesCache = {}
     dependants: list[tuple[Dependant, list[str], bool]] = [(dependant, [], True)]
     while dependants:
@@ -107,9 +108,14 @@ def _get_openapi_dependency_data(dependant: Dependant) -> _OpenAPIDependencyData
             dependant=current_dependant,
             uses_scopes_cache=uses_scopes_cache,
         )
-        if cache_key in visited:
-            continue
-        visited.append(cache_key)
+        try:
+            if cache_key in visited_hashable:
+                continue
+            visited_hashable.add(cache_key)
+        except TypeError:
+            if cache_key in visited_unhashable:
+                continue
+            visited_unhashable.append(cache_key)
         dependency_data.path_params.extend(current_dependant.path_params)
         dependency_data.query_params.extend(current_dependant.query_params)
         dependency_data.header_params.extend(current_dependant.header_params)
@@ -209,7 +215,7 @@ def _get_openapi_operation_parameters(
                 if field_info.description:
                     parameter["description"] = field_info.description
                 openapi_examples = getattr(field_info, "openapi_examples", None)
-                example = getattr(field_info, "example", None)
+                example = getattr(field_info, "example", _Unset)
                 if openapi_examples:
                     parameter["examples"] = jsonable_encoder(openapi_examples)
                 elif example is not _Unset:
@@ -401,6 +407,7 @@ def get_openapi_path(
                             definitions.update(cb_definitions)
                 if callbacks:
                     operation["callbacks"] = callbacks
+            status_code = "200"
             if route.status_code is not None:
                 status_code = str(route.status_code)
             else:

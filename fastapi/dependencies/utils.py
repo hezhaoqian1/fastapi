@@ -68,9 +68,10 @@ from fastapi.dependencies.models import (
     _is_async_gen_callable,
     _is_coroutine_callable,
     _is_gen_callable,
+    _unwrapped_call,
     _UsesScopesCache,
 )
-from fastapi.exceptions import DependencyScopeError
+from fastapi.exceptions import DependencyScopeError, FastAPIError
 from fastapi.logger import logger
 from fastapi.security.oauth2 import SecurityScopes
 from fastapi.types import DependencyCacheKey, UnionType
@@ -206,7 +207,8 @@ def get_flat_params(dependant: Dependant) -> list[ModelField]:
     query_params: list[ModelField] = []
     header_params: list[ModelField] = []
     cookie_params: list[ModelField] = []
-    visited: list[DependencyCacheKey] = []
+    visited_hashable: set[DependencyCacheKey] = set()
+    visited_unhashable: list[DependencyCacheKey] = []
     uses_scopes_cache: _UsesScopesCache = {}
     dependants = [dependant]
     while dependants:
@@ -215,9 +217,14 @@ def get_flat_params(dependant: Dependant) -> list[ModelField]:
             dependant=current_dependant,
             uses_scopes_cache=uses_scopes_cache,
         )
-        if cache_key in visited:
-            continue
-        visited.append(cache_key)
+        try:
+            if cache_key in visited_hashable:
+                continue
+            visited_hashable.add(cache_key)
+        except TypeError:
+            if cache_key in visited_unhashable:
+                continue
+            visited_unhashable.append(cache_key)
         path_params.extend(current_dependant.path_params)
         query_params.extend(current_dependant.query_params)
         header_params.extend(current_dependant.header_params)
@@ -247,7 +254,7 @@ def _get_signature(call: Callable[..., Any]) -> inspect.Signature:
 
 def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
     signature = _get_signature(call)
-    unwrapped = inspect.unwrap(call)
+    unwrapped = _unwrapped_call(call)
     globalns = getattr(unwrapped, "__globals__", {})
     typed_params = [
         inspect.Parameter(
@@ -273,7 +280,7 @@ def get_typed_annotation(annotation: Any, globalns: dict[str, Any]) -> Any:
 
 def get_typed_return_annotation(call: Callable[..., Any]) -> Any:
     signature = _get_signature(call)
-    unwrapped = inspect.unwrap(call)
+    unwrapped = _unwrapped_call(call)
     annotation = signature.return_annotation
 
     if annotation is inspect.Signature.empty:
@@ -303,6 +310,22 @@ def get_stream_item_type(annotation: Any) -> Any | None:
     return None
 
 
+def _check_dependency_cycle(
+    call: Callable[..., Any],
+    call_stack: tuple[Callable[..., Any], ...],
+) -> None:
+    for idx, existing in enumerate(call_stack):
+        if existing is call:
+            cycle_calls = (*call_stack[idx:], call)
+            cycle_path = " -> ".join(
+                getattr(c, "__qualname__", None)
+                or getattr(c, "__name__", None)
+                or repr(c)
+                for c in cycle_calls
+            )
+            raise FastAPIError(f"Circular dependency detected: {cycle_path}")
+
+
 def get_dependant(
     *,
     path: str,
@@ -313,7 +336,10 @@ def get_dependant(
     use_cache: bool = True,
     scope: Literal["function", "request"] | None = None,
     concurrency: _DependencyConcurrency | None = None,
+    _call_stack: tuple[Callable[..., Any], ...] = (),
 ) -> Dependant:
+    _check_dependency_cycle(call, _call_stack)
+    next_call_stack = (*_call_stack, call)
     dependant = Dependant(
         call=call,
         name=name,
@@ -364,6 +390,7 @@ def get_dependant(
                 use_cache=param_details.depends.use_cache,
                 scope=param_details.depends.scope,
                 concurrency=param_details.depends._concurrency,
+                _call_stack=next_call_stack,
             )
             dependant.dependencies.append(sub_dependant)
             continue
@@ -498,9 +525,8 @@ def analyze_param(
             "Cannot specify FastAPI annotations in `Annotated` and default value"
             f" together for {param_name!r}"
         )
-        field_info = value
-        if isinstance(field_info, FieldInfo):
-            field_info.annotation = type_annotation
+        field_info = copy(value)
+        field_info.annotation = type_annotation
 
     # Get Depends from type annotation
     if depends is not None and depends.dependency is None:
@@ -683,6 +709,7 @@ async def solve_dependencies(
     async_exit_stack: AsyncExitStack,
     embed_body_fields: bool,
     _uses_scopes_cache: _UsesScopesCache | None = None,
+    _call_stack: tuple[Callable[..., Any], ...] = (),
 ) -> SolvedDependency:
     request_astack = request.scope.get("fastapi_inner_astack")
     assert isinstance(request_astack, AsyncExitStack), (
@@ -706,21 +733,27 @@ async def solve_dependencies(
         sub_dependant.call = cast(Callable[..., Any], sub_dependant.call)
         call = sub_dependant.call
         use_sub_dependant = sub_dependant
+        next_call_stack = _call_stack
         if dependency_overrides_provider and (
             overrides := dependency_overrides_provider.dependency_overrides
         ):
             original_call = sub_dependant.call
             if original_call in overrides:
                 call = overrides[original_call]
+                _check_dependency_cycle(call, _call_stack)
                 assert sub_dependant.path is not None
                 use_sub_dependant = get_dependant(
                     path=sub_dependant.path,
                     call=call,
                     name=sub_dependant.name,
-                    parent_oauth_scopes=_get_oauth_scopes(dependant=sub_dependant),
+                    own_oauth_scopes=sub_dependant.own_oauth_scopes,
+                    parent_oauth_scopes=sub_dependant.parent_oauth_scopes,
                     scope=sub_dependant.scope,
                     concurrency=sub_dependant.concurrency,
                 )
+            else:
+                _check_dependency_cycle(call, _call_stack)
+            next_call_stack = (*_call_stack, call)
 
         solved_result = await solve_dependencies(
             request=request,
@@ -733,15 +766,22 @@ async def solve_dependencies(
             async_exit_stack=async_exit_stack,
             embed_body_fields=embed_body_fields,
             _uses_scopes_cache=_uses_scopes_cache,
+            _call_stack=next_call_stack,
         )
         background_tasks = solved_result.background_tasks
         if solved_result.errors:
             errors.extend(solved_result.errors)
             continue
         sub_dependant_cache_key = _get_cache_key(
-            dependant=sub_dependant,
+            dependant=use_sub_dependant,
             uses_scopes_cache=_uses_scopes_cache,
         )
+        if use_sub_dependant is not sub_dependant:
+            sub_dependant_cache_key = (
+                sub_dependant.call,
+                sub_dependant_cache_key[1],
+                sub_dependant_cache_key[2],
+            )
         if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
             solved = dependency_cache[sub_dependant_cache_key]
         elif _is_gen_callable(use_sub_dependant.call) or _is_async_gen_callable(

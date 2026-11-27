@@ -946,7 +946,7 @@ class FastAPI(Starlette):
             ),
         ] = "3.1.0"
         self.openapi_schema: dict[str, Any] | None = None
-        self._openapi_routes_version: int | None = None
+        self._openapi_routes_version: tuple[int, int] | None = None
         if self.openapi_url:
             assert self.title, "A title must be provided for OpenAPI, e.g.: 'My API'"
             assert self.version, "A version must be provided for OpenAPI, e.g.: '2.1.0'"
@@ -1126,7 +1126,10 @@ class FastAPI(Starlette):
         Read more in the
         [FastAPI docs for OpenAPI](https://fastapi.tiangolo.com/how-to/extending-openapi/).
         """
-        routes_version = self.router._get_routes_version()
+        routes_version = (
+            self.router._get_routes_version(),
+            self.webhooks._get_routes_version(),
+        )
         if not self.openapi_schema or self._openapi_routes_version != routes_version:
             self.openapi_schema = get_openapi(
                 title=self.title,
