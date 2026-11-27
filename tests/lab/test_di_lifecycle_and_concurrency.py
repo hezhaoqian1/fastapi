@@ -1,5 +1,6 @@
 """Hardening tests for FastAPI DI graphs, yield lifecycles, concurrency, overrides, and JSON content types."""
 
+import functools
 from collections.abc import AsyncIterator, Iterator, MutableMapping
 from typing import Annotated, Any
 
@@ -1001,3 +1002,81 @@ def test_json_content_type_matrix_strict_and_non_strict(
         assert resp.status_code == expected_status
         if expected_status == 200:
             assert resp.json() == {"name": "alpha", "count": 3}
+
+
+# ---------------------------------------------------------------------------
+# 6. Non-Weakrefable Endpoints & Query(default_factory=...) Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_non_weakrefable_functools_partial_endpoint_validation_error() -> None:
+    app = FastAPI()
+    captured_ctx: list[dict[str, Any]] = []
+
+    async def base_handler(fixed: str, count: int) -> dict[str, Any]:
+        return {"fixed": fixed, "count": count}
+
+    partial_endpoint = functools.partial(base_handler, "locked")
+    app.add_api_route("/partial-check", partial_endpoint, methods=["GET"])
+
+    @app.exception_handler(RequestValidationError)
+    async def capture_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        assert exc.endpoint_ctx is not None
+        captured_ctx.append(dict(exc.endpoint_ctx))
+        return JSONResponse(
+            status_code=422, content={"path": exc.endpoint_ctx.get("path")}
+        )
+
+    with TestClient(app) as client:
+        ok = client.get("/partial-check?count=7")
+        assert ok.status_code == 200
+        assert ok.json() == {"fixed": "locked", "count": 7}
+
+        bad = client.get("/partial-check?count=nope")
+        assert bad.status_code == 422
+        assert bad.json() == {"path": "GET /partial-check"}
+        assert len(captured_ctx) == 1
+        assert captured_ctx[0]["path"] == "GET /partial-check"
+
+
+def test_query_default_factory_single_invocation_and_mutable_isolation() -> None:
+    app = FastAPI()
+    factory_calls = 0
+
+    def make_default_tags() -> list[str]:
+        nonlocal factory_calls
+        factory_calls += 1
+        return [f"seed-{factory_calls}"]
+
+    @app.get("/factory-tags")
+    async def read_factory_tags(
+        tags: Annotated[list[str], Query(default_factory=make_default_tags)],
+    ) -> dict[str, Any]:
+        # Mutate returned list to prove subsequent requests never share it
+        tags.append("mutated-in-handler")
+        return {"tags": tags, "factory_calls": factory_calls}
+
+    with TestClient(app) as client:
+        r1 = client.get("/factory-tags")
+        assert r1.status_code == 200
+        assert r1.json() == {
+            "tags": ["seed-1", "mutated-in-handler"],
+            "factory_calls": 1,
+        }
+
+        r2 = client.get("/factory-tags")
+        assert r2.status_code == 200
+        assert r2.json() == {
+            "tags": ["seed-2", "mutated-in-handler"],
+            "factory_calls": 2,
+        }
+
+        # Providing explicit query values must NOT invoke default_factory at all
+        r3 = client.get("/factory-tags?tags=explicit")
+        assert r3.status_code == 200
+        assert r3.json() == {
+            "tags": ["explicit", "mutated-in-handler"],
+            "factory_calls": 2,
+        }
