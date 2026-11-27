@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import copy
 import email.message
@@ -43,6 +44,7 @@ from typing import (
 
 import anyio
 from annotated_doc import Doc
+from anyio import to_thread
 from anyio.abc import ObjectReceiveStream
 from fastapi import params
 from fastapi._body_limit import (
@@ -129,8 +131,8 @@ from starlette.routing import (
 )
 from starlette.routing import Mount as Mount  # noqa
 from starlette.staticfiles import StaticFiles
-from starlette.types import AppType, ASGIApp, Lifespan, Receive, Scope, Send
-from starlette.websockets import WebSocket
+from starlette.types import AppType, ASGIApp, Lifespan, Message, Receive, Scope, Send
+from starlette.websockets import WebSocket, WebSocketState
 from typing_extensions import deprecated
 
 
@@ -189,7 +191,17 @@ def websocket_session(
     # assert asyncio.iscoroutinefunction(func), "WebSocket endpoints must be async"
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        session = WebSocket(scope, receive=receive, send=send)
+        async def tracked_send(message: Message) -> None:
+            msg_type = message["type"]
+            if msg_type == "websocket.accept":
+                scope["_fastapi_ws_state"] = WebSocketState.CONNECTED
+            elif msg_type == "websocket.close":
+                scope["_fastapi_ws_state"] = WebSocketState.DISCONNECTED
+            elif msg_type == "websocket.http.response.start":
+                scope["_fastapi_ws_state"] = WebSocketState.RESPONSE
+            await send(message)
+
+        session = WebSocket(scope, receive=receive, send=tracked_send)
 
         async def app(scope: Scope, receive: Receive, send: Send) -> None:
             async with AsyncExitStack() as request_stack:
@@ -199,7 +211,7 @@ def websocket_session(
                     await func(session)
 
         # Same as in Starlette
-        await wrap_app_handling_exceptions(app, session)(scope, receive, send)
+        await wrap_app_handling_exceptions(app, session)(scope, receive, tracked_send)
 
     return app
 
@@ -393,6 +405,42 @@ def _normalize_non_finite_floats(data: Any) -> Any:
     return data
 
 
+_PRIMITIVE_RESPONSE_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool})
+
+
+def _validate_and_serialize_response(
+    *,
+    field: ModelField,
+    response_content: Any,
+    include: IncEx | None,
+    exclude: IncEx | None,
+    by_alias: bool,
+    exclude_unset: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    endpoint_ctx: EndpointContext | None,
+    dump_json: bool,
+) -> Any:
+    value, errors = field.validate(response_content, {}, loc=("response",))
+    if errors:
+        ctx = endpoint_ctx or EndpointContext()
+        raise ResponseValidationError(
+            errors=errors,
+            body=response_content,
+            endpoint_ctx=ctx,
+        )
+    serializer = field.serialize_json if dump_json else field.serialize
+    return serializer(
+        value,
+        include=include,
+        exclude=exclude,
+        by_alias=by_alias,
+        exclude_unset=exclude_unset,
+        exclude_defaults=exclude_defaults,
+        exclude_none=exclude_none,
+    )
+
+
 async def serialize_response(
     *,
     field: ModelField | None = None,
@@ -409,31 +457,224 @@ async def serialize_response(
 ) -> Any:
     if field:
         if is_coroutine:
-            value, errors = field.validate(response_content, {}, loc=("response",))
-        else:
-            value, errors = await run_in_threadpool(
-                field.validate, response_content, {}, loc=("response",)
+            return _validate_and_serialize_response(
+                field=field,
+                response_content=response_content,
+                include=include,
+                exclude=exclude,
+                by_alias=by_alias,
+                exclude_unset=exclude_unset,
+                exclude_defaults=exclude_defaults,
+                exclude_none=exclude_none,
+                endpoint_ctx=endpoint_ctx,
+                dump_json=dump_json,
             )
-        if errors:
-            ctx = endpoint_ctx or EndpointContext()
-            raise ResponseValidationError(
-                errors=errors,
-                body=response_content,
-                endpoint_ctx=ctx,
-            )
-        serializer = field.serialize_json if dump_json else field.serialize
-        return serializer(
-            value,
+        return await run_in_threadpool(
+            _validate_and_serialize_response,
+            field=field,
+            response_content=response_content,
             include=include,
             exclude=exclude,
             by_alias=by_alias,
             exclude_unset=exclude_unset,
             exclude_defaults=exclude_defaults,
             exclude_none=exclude_none,
+            endpoint_ctx=endpoint_ctx,
+            dump_json=dump_json,
         )
 
     else:
-        return jsonable_encoder(response_content)
+        if (
+            is_coroutine
+            or response_content is None
+            or type(response_content) in _PRIMITIVE_RESPONSE_TYPES
+        ):
+            return jsonable_encoder(response_content)
+        return await run_in_threadpool(jsonable_encoder, response_content)
+
+
+_STREAM_END = object()
+
+
+async def _close_async_iterable(aiter: Any, gen: Any) -> None:
+    with anyio.CancelScope(shield=True):
+        aclose = getattr(aiter, "aclose", None)
+        if aclose is not None:
+            await aclose()
+        if aiter is not gen:
+            gen_aclose = getattr(gen, "aclose", None)
+            if gen_aclose is not None:
+                await gen_aclose()
+
+
+async def _close_streaming_generator(
+    gen: Any,
+    *,
+    is_async_gen: bool,
+    limiter: anyio.CapacityLimiter | None = None,
+) -> None:
+    with anyio.CancelScope(shield=True):
+        if is_async_gen:
+            aclose = getattr(gen, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        else:
+            if getattr(gen, "gi_frame", True) is None:
+                return
+            close = getattr(gen, "close", None)
+            if close is not None:
+                await to_thread.run_sync(close, limiter=limiter)
+
+
+class _AsyncGeneratorStreamRunner:
+    """Pull-on-demand async generator runner backed by a standalone asyncio Task.
+
+    Keeps all yields and cleanup in one contextvars Context without eager
+    prefetch, and ensures disconnect cancellation delivers native edge-triggered
+    Task.cancel() so async ``finally`` cleanup finishes before request-scoped
+    yield dependencies unwind.
+    """
+
+    def __init__(
+        self,
+        gen: Any,
+        *,
+        transform: Callable[[Any], Any] | None = None,
+    ) -> None:
+        self._gen = gen
+        self._transform = transform
+        self._aiter: AsyncIterator[Any] = gen.__aiter__()
+        self._loop = asyncio.get_running_loop()
+        self._pull_event = asyncio.Event()
+        self._item_future: asyncio.Future[Any] | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+        self._finishing = False
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                await self._pull_event.wait()
+                self._pull_event.clear()
+                fut = self._item_future
+                self._item_future = None
+                try:
+                    raw_item = await self._aiter.__anext__()
+                    item = (
+                        self._transform(raw_item)
+                        if self._transform is not None
+                        else raw_item
+                    )
+                except StopAsyncIteration:
+                    if fut is not None and not fut.done():
+                        fut.set_result(_STREAM_END)
+                    break
+                except BaseException as exc:
+                    if fut is not None and not fut.done():
+                        fut.set_exception(exc)
+                    break
+                if fut is not None and not fut.done():
+                    fut.set_result(item)
+        finally:
+            self._finishing = True
+            await _close_async_iterable(self._aiter, self._gen)
+
+    def __aiter__(self) -> "_AsyncGeneratorStreamRunner":
+        return self
+
+    async def __anext__(self) -> Any:
+        if self._closed:
+            raise StopAsyncIteration
+        if self._task is None:
+            self._task = self._loop.create_task(self._run())
+        fut: asyncio.Future[Any] = self._loop.create_future()
+        self._item_future = fut
+        self._pull_event.set()
+        try:
+            item = await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                fut.exception()
+            await self.aclose()
+            raise
+        if item is _STREAM_END:
+            await self.aclose()
+            raise StopAsyncIteration
+        return item
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with anyio.CancelScope(shield=True):
+            task = self._task
+            if task is not None:
+                if not task.done():
+                    if not self._finishing:
+                        task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                elif not task.cancelled():
+                    task.exception()
+            else:
+                await _close_async_iterable(self._aiter, self._gen)
+
+
+def _create_async_stream_content(
+    gen: Any,
+    async_exit_stack: AsyncExitStack,
+    *,
+    transform: Callable[[Any], Any] | None = None,
+) -> AsyncIterator[Any]:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        on_asyncio = False
+    else:
+        on_asyncio = True
+
+    if on_asyncio:
+        runner = _AsyncGeneratorStreamRunner(gen, transform=transform)
+        async_exit_stack.push_async_callback(runner.aclose)
+
+        async def _asyncio_stream() -> AsyncIterator[Any]:
+            try:
+                async for item in runner:
+                    yield item
+                    # To allow for cancellation to trigger
+                    # Ref: https://github.com/fastapi/fastapi/issues/14680
+                    await anyio.sleep(0)
+            finally:
+                if not runner._closed:
+                    await runner.aclose()
+
+        return _asyncio_stream()
+
+    closed = False
+
+    async def _close_fallback() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        await _close_streaming_generator(gen, is_async_gen=True)
+
+    async_exit_stack.push_async_callback(_close_fallback)
+
+    async def _fallback_stream() -> AsyncIterator[Any]:
+        try:
+            async for item in gen:
+                yield transform(item) if transform is not None else item
+                # To allow for cancellation to trigger
+                # Ref: https://github.com/fastapi/fastapi/issues/14680
+                await anyio.sleep(0)
+        finally:
+            if not closed:
+                await _close_fallback()
+
+    return _fallback_stream()
 
 
 async def run_endpoint_function(
@@ -624,7 +865,7 @@ def get_request_handler(
         if not errors:
             if is_sse_stream:
                 # Generator endpoint: stream as Server-Sent Events
-                gen = dependant.call(**solved_result.values)
+                sse_gen = dependant.call(**solved_result.values)
 
                 def _serialize_sse_item(item: Any) -> bytes:
                     if isinstance(item, ServerSentEvent):
@@ -661,10 +902,28 @@ def get_request_handler(
                             )
                         )
 
+                sync_sse_gen: Generator[bytes, None, None] | None = None
+                sync_sse_closed = False
+                sync_sse_limiter: anyio.CapacityLimiter | None = None
                 if is_async_gen:
-                    sse_aiter: AsyncIterator[Any] = gen.__aiter__()
+                    sse_aiter: AsyncIterator[Any] = sse_gen.__aiter__()
                 else:
-                    sse_aiter = iterate_in_threadpool(gen)
+                    sync_sse_limiter = anyio.CapacityLimiter(1)
+
+                    def _sync_sse_items() -> Generator[bytes, None, None]:
+                        nonlocal sync_sse_closed
+                        try:
+                            for raw_item in sse_gen:
+                                yield _serialize_sse_item(raw_item)
+                        finally:
+                            if not sync_sse_closed:
+                                sync_sse_closed = True
+                                close = getattr(sse_gen, "close", None)
+                                if close is not None:
+                                    close()
+
+                    sync_sse_gen = _sync_sse_items()
+                    sse_aiter = iterate_in_threadpool(sync_sse_gen)
 
                 @asynccontextmanager
                 async def _sse_producer_cm() -> AsyncIterator[
@@ -689,9 +948,65 @@ def get_request_handler(
                     ](max_buffer_size=1)
 
                     async def _producer() -> None:
-                        async with send_stream:
-                            async for raw_item in sse_aiter:
-                                await send_stream.send(_serialize_sse_item(raw_item))
+                        nonlocal sync_sse_closed
+                        if is_async_gen:
+
+                            async def _run_async_sse() -> None:
+                                try:
+                                    async with send_stream:
+                                        async for raw_item in sse_aiter:
+                                            await send_stream.send(
+                                                _serialize_sse_item(raw_item)
+                                            )
+                                finally:
+                                    await _close_async_iterable(sse_aiter, sse_gen)
+
+                            try:
+                                asyncio.get_running_loop()
+                            except RuntimeError:
+                                await _run_async_sse()
+                            else:
+                                # Run in a standalone asyncio Task so cancellation
+                                # on disconnect is edge-triggered and the generator's
+                                # async finally block can still await cleanly before
+                                # request-scoped yield dependencies unwind.
+                                runner_task = asyncio.create_task(_run_async_sse())
+                                try:
+                                    await asyncio.shield(runner_task)
+                                finally:
+                                    if not runner_task.done():
+                                        with anyio.CancelScope(shield=True):
+                                            runner_task.cancel()
+                                            try:
+                                                await runner_task
+                                            except asyncio.CancelledError:
+                                                pass
+                                    elif not runner_task.cancelled():
+                                        runner_task.exception()
+                            return
+
+                        try:
+                            async with send_stream:
+                                async for serialized_item in sse_aiter:
+                                    await send_stream.send(serialized_item)
+                        finally:
+                            with anyio.CancelScope(shield=True):
+                                aclose = getattr(sse_aiter, "aclose", None)
+                                if aclose is not None:
+                                    await aclose()
+                                if not sync_sse_closed:
+                                    sync_sse_closed = True
+
+                                    def _close_sync_sse() -> None:
+                                        if sync_sse_gen is not None:
+                                            sync_sse_gen.close()
+                                        close = getattr(sse_gen, "close", None)
+                                        if close is not None:
+                                            close()
+
+                                    await to_thread.run_sync(
+                                        _close_sync_sse, limiter=sync_sse_limiter
+                                    )
 
                     send_keepalive, receive_keepalive = (
                         anyio.create_memory_object_stream[bytes](max_buffer_size=1)
@@ -757,30 +1072,61 @@ def get_request_handler(
                 response.headers.raw.extend(solved_result.response.headers.raw)
             elif is_json_stream:
                 # Generator endpoint: stream as JSONL
-                gen = dependant.call(**solved_result.values)
+                jsonl_gen = dependant.call(**solved_result.values)
 
                 def _serialize_item(item: Any) -> bytes:
                     return _serialize_stream_data(item, request) + b"\n"
 
                 if is_async_gen:
-
-                    async def _async_stream_jsonl() -> AsyncIterator[bytes]:
-                        async for item in gen:
-                            yield _serialize_item(item)
-                            # To allow for cancellation to trigger
-                            # Ref: https://github.com/fastapi/fastapi/issues/14680
-                            await anyio.sleep(0)
-
                     jsonl_stream_content: AsyncIterator[bytes] | Iterator[bytes] = (
-                        _async_stream_jsonl()
+                        _create_async_stream_content(
+                            jsonl_gen,
+                            async_exit_stack,
+                            transform=_serialize_item,
+                        )
                     )
                 else:
+                    jsonl_closed = False
+                    jsonl_sync_limiter = anyio.CapacityLimiter(1)
 
-                    def _sync_stream_jsonl() -> Iterator[bytes]:
-                        for item in gen:  # ty: ignore[not-iterable]
-                            yield _serialize_item(item)
+                    def _sync_stream_jsonl() -> Generator[bytes, None, None]:
+                        nonlocal jsonl_closed
+                        try:
+                            for item in jsonl_gen:
+                                yield _serialize_item(item)
+                        finally:
+                            if not jsonl_closed:
+                                jsonl_closed = True
+                                close = getattr(jsonl_gen, "close", None)
+                                if close is not None:
+                                    close()
 
-                    jsonl_stream_content = _sync_stream_jsonl()
+                    sync_jsonl_gen = _sync_stream_jsonl()
+
+                    async def _close_sync_jsonl() -> None:
+                        nonlocal jsonl_closed
+                        if jsonl_closed:
+                            return
+                        jsonl_closed = True
+                        if (
+                            getattr(sync_jsonl_gen, "gi_frame", True) is None
+                            and getattr(jsonl_gen, "gi_frame", True) is None
+                        ):
+                            return
+
+                        def _close_sync() -> None:
+                            sync_jsonl_gen.close()
+                            close = getattr(jsonl_gen, "close", None)
+                            if close is not None:
+                                close()
+
+                        with anyio.CancelScope(shield=True):
+                            await to_thread.run_sync(
+                                _close_sync, limiter=jsonl_sync_limiter
+                            )
+
+                    async_exit_stack.push_async_callback(_close_sync_jsonl)
+                    jsonl_stream_content = sync_jsonl_gen
 
                 response_args = _build_response_args(
                     status_code=status_code, solved_result=solved_result
@@ -793,23 +1139,35 @@ def get_request_handler(
                 response.headers.raw.extend(solved_result.response.headers.raw)
             elif is_async_gen or is_gen:
                 # Raw streaming with explicit response_class (e.g. StreamingResponse)
-                gen = dependant.call(**solved_result.values)
+                raw_gen = dependant.call(**solved_result.values)
+                raw_stream_content: Any
                 if is_async_gen:
+                    raw_stream_content = _create_async_stream_content(
+                        raw_gen, async_exit_stack
+                    )
+                else:
+                    raw_closed = False
+                    raw_sync_limiter = anyio.CapacityLimiter(1)
 
-                    async def _async_stream_raw(
-                        async_gen: AsyncIterator[Any],
-                    ) -> AsyncIterator[Any]:
-                        async for chunk in async_gen:
-                            yield chunk
-                            # To allow for cancellation to trigger
-                            # Ref: https://github.com/fastapi/fastapi/issues/14680
-                            await anyio.sleep(0)
+                    async def _close_raw_sync() -> None:
+                        nonlocal raw_closed
+                        if raw_closed:
+                            return
+                        raw_closed = True
+                        await _close_streaming_generator(
+                            raw_gen,
+                            is_async_gen=False,
+                            limiter=raw_sync_limiter,
+                        )
 
-                    gen = _async_stream_raw(gen)
+                    async_exit_stack.push_async_callback(_close_raw_sync)
+                    raw_stream_content = raw_gen
                 response_args = _build_response_args(
                     status_code=status_code, solved_result=solved_result
                 )
-                response = actual_response_class(content=gen, **response_args)
+                response = actual_response_class(
+                    content=raw_stream_content, **response_args
+                )
                 response.headers.raw.extend(solved_result.response.headers.raw)
             else:
                 raw_response = await run_endpoint_function(

@@ -1,5 +1,6 @@
 import dataclasses
 import inspect
+import operator
 import sys
 from collections.abc import (
     AsyncGenerator,
@@ -15,7 +16,7 @@ from collections.abc import (
 from contextlib import AsyncExitStack, contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, reduce
 from typing import (
     Annotated,
     Any,
@@ -1151,7 +1152,10 @@ def _extract_form_items(
 
 async def _read_file_bytes(file: UploadFile) -> bytes:
     # Automatic conversion must not consume a file shared with other parameters.
-    position = file.file.tell()
+    if getattr(file, "_in_memory", False):
+        position = file.file.tell()
+    else:
+        position = await run_in_threadpool(file.file.tell)
     try:
         return await file.read()
     finally:
@@ -1335,6 +1339,29 @@ def _get_form_model_schema(
     return model_schema
 
 
+def _add_form_union_schema_handlers(annotation: Any) -> Any:
+    choices: list[Any] = []
+    for choice in get_args(annotation):
+        if choice is type(None):
+            choices.append(choice)
+            continue
+        model: Any = choice
+        if get_origin(model) is Annotated:
+            model = get_args(model)[0]
+        if lenient_issubclass(model, BaseModel):
+            choices.append(
+                Annotated[
+                    choice,
+                    GetPydanticSchema(
+                        get_pydantic_json_schema=partial(_get_form_model_schema, model)
+                    ),
+                ]
+            )
+            continue
+        choices.append(choice)
+    return reduce(operator.or_, choices)
+
+
 def _apply_form_body_schema(
     body_params: list[ModelField], schema: dict[str, Any]
 ) -> None:
@@ -1437,6 +1464,10 @@ def _get_body_field(
                     model_annotation
                     if field_info.annotation is model
                     else model_annotation | None,
+                )
+            elif _get_form_models(field):
+                field_info.annotation = _add_form_union_schema_handlers(
+                    field_info.annotation
                 )
             field_info.alias = field_info.validation_alias = f"field_{index}"
             field_info.serialization_alias = f"field_{index}"

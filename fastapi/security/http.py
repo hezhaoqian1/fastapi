@@ -191,6 +191,8 @@ class HTTPBasic(HTTPBase):
             ),
         ] = True,
     ):
+        if realm is not None and ("\r" in realm or "\n" in realm):
+            raise ValueError("realm must not contain CR or LF characters")
         self.model = HTTPBaseModel(scheme="basic", description=description)
         self.scheme_name = scheme_name or self.__class__.__name__
         self.realm = realm
@@ -198,7 +200,8 @@ class HTTPBasic(HTTPBase):
 
     def make_authenticate_headers(self) -> dict[str, str]:
         if self.realm:
-            return {"WWW-Authenticate": f'Basic realm="{self.realm}"'}
+            escaped_realm = self.realm.replace("\\", "\\\\").replace('"', '\\"')
+            return {"WWW-Authenticate": f'Basic realm="{escaped_realm}"'}
         return {"WWW-Authenticate": "Basic"}
 
     async def __call__(  # type: ignore
@@ -212,7 +215,7 @@ class HTTPBasic(HTTPBase):
             else:
                 return None
         try:
-            data = b64decode(param).decode("ascii")
+            data = b64decode(param, validate=True).decode("utf-8")
         except (ValueError, UnicodeDecodeError, binascii.Error) as e:
             raise self.make_not_authenticated_error() from e
         username, separator, password = data.partition(":")
