@@ -157,6 +157,8 @@ class ServerSentEvent(BaseModel):
 
 
 def _split_sse_lines(value: str) -> list[str]:
+    if "\r" not in value and "\n" not in value:
+        return [value]
     # Split on SSE-spec line terminators only (\n, \r\n, \r), preserving
     # trailing empty strings.
     return value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -209,6 +211,17 @@ def format_sse_event(
 
     The result always ends with `\\n\\n` (the event terminator).
     """
+    if (
+        data_str is not None
+        and comment is None
+        and event is None
+        and id is None
+        and retry is None
+        and "\n" not in data_str
+        and "\r" not in data_str
+    ):
+        return f"data: {data_str}\n\n".encode()
+
     lines: list[str] = []
 
     if comment is not None:
