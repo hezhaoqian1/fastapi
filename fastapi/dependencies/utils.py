@@ -61,10 +61,14 @@ from fastapi.concurrency import (
     contextmanager_in_threadpool,
 )
 from fastapi.dependencies.models import (
+    _CALL_ASYNC_GEN,
+    _CALL_CORO,
+    _CALL_GEN,
     Dependant,
+    _DependantRuntimeCache,
     _get_cache_key,
     _get_computed_scope,
-    _get_oauth_scopes,
+    _get_dependant_runtime_cache,
     _is_async_gen_callable,
     _is_coroutine_callable,
     _is_gen_callable,
@@ -661,10 +665,23 @@ async def _solve_generator(
     stack: AsyncExitStack,
     sub_values: dict[str, Any],
     request: Request | WebSocket,
+    _runtime_cache: _DependantRuntimeCache | None = None,
 ) -> Any:
     assert dependant.call
-    if _is_async_gen_callable(dependant.call):
-        cm = asynccontextmanager(dependant.call)(**sub_values)
+    if _runtime_cache is not None:
+        is_async_gen = _runtime_cache.call_kind == _CALL_ASYNC_GEN
+        is_gen = _runtime_cache.call_kind == _CALL_GEN
+        cm_factory = _runtime_cache.cm_factory
+    else:
+        is_async_gen = _is_async_gen_callable(dependant.call)
+        is_gen = not is_async_gen and _is_gen_callable(dependant.call)
+        cm_factory = None
+    if is_async_gen:
+        cm = (
+            cm_factory(**sub_values)
+            if cm_factory is not None
+            else asynccontextmanager(dependant.call)(**sub_values)
+        )
         cleanup_scopes: dict[AsyncExitStack, CancelScope] = request.scope.setdefault(
             "fastapi_async_cleanup_scopes", {}
         )
@@ -677,8 +694,12 @@ async def _solve_generator(
             cleanup_scopes[request_stack] = cleanup_scope
             request_stack.callback(cleanup_scopes.pop, request_stack)
         cm = _asynccontextmanager_with_shielded_exit(cm, cleanup_scope)
-    elif _is_gen_callable(dependant.call):
-        cm = contextmanager_in_threadpool(contextmanager(dependant.call)(**sub_values))
+    elif is_gen:
+        cm = contextmanager_in_threadpool(
+            cm_factory(**sub_values)
+            if cm_factory is not None
+            else contextmanager(dependant.call)(**sub_values)
+        )
     if dependant.concurrency is not None:
         cm = _contextmanager_with_concurrency_limit(
             cm, dependant.concurrency.get_semaphore()
@@ -686,13 +707,66 @@ async def _solve_generator(
     return await stack.enter_async_context(cm)
 
 
-@dataclass
-class SolvedDependency:
+def _create_empty_response() -> Response:
+    response = Response()
+    del response.headers["content-length"]
+    response.status_code = None  # type: ignore
+    return response
+
+
+class _SolvedDependencyBase:
+    __slots__ = ("_response",)
+    _response: Response | None
+
+    @property
+    def response(self) -> Response:
+        if self._response is None:
+            self._response = _create_empty_response()
+        return self._response
+
+    @response.setter
+    def response(self, value: Response) -> None:
+        self._response = value
+
+
+@dataclass(init=False)
+class SolvedDependency(_SolvedDependencyBase):
+    __slots__ = (
+        "values",
+        "errors",
+        "background_tasks",
+        "dependency_cache",
+    )
     values: dict[str, Any]
     errors: list[Any]
     background_tasks: StarletteBackgroundTasks | None
     response: Response
     dependency_cache: dict[DependencyCacheKey, Any]
+
+    def __init__(
+        self,
+        values: dict[str, Any],
+        errors: list[Any],
+        background_tasks: StarletteBackgroundTasks | None,
+        response: Response | None,
+        dependency_cache: dict[DependencyCacheKey, Any],
+    ) -> None:
+        self.values = values
+        self.errors = errors
+        self.background_tasks = background_tasks
+        self._response = response
+        self.dependency_cache = dependency_cache
+
+    def __replace__(self, /, **changes: Any) -> "SolvedDependency":
+        params: dict[str, Any] = {
+            "values": self.values,
+            "errors": self.errors,
+            "background_tasks": self.background_tasks,
+            "response": self._response,
+            "dependency_cache": self.dependency_cache,
+        }
+        params.update(changes)
+        return self.__class__(**params)
 
 
 async def solve_dependencies(
@@ -721,14 +795,8 @@ async def solve_dependencies(
     )
     values: dict[str, Any] = {}
     errors: list[Any] = []
-    if response is None:
-        response = Response()
-        del response.headers["content-length"]
-        response.status_code = None  # type: ignore
     if dependency_cache is None:
         dependency_cache = {}
-    if _uses_scopes_cache is None:
-        _uses_scopes_cache = {}
     for sub_dependant in dependant.dependencies:
         sub_dependant.call = cast(Callable[..., Any], sub_dependant.call)
         call = sub_dependant.call
@@ -769,45 +837,83 @@ async def solve_dependencies(
             _call_stack=next_call_stack,
         )
         background_tasks = solved_result.background_tasks
+        response = solved_result._response
         if solved_result.errors:
             errors.extend(solved_result.errors)
             continue
-        sub_dependant_cache_key = _get_cache_key(
-            dependant=use_sub_dependant,
-            uses_scopes_cache=_uses_scopes_cache,
-        )
-        if use_sub_dependant is not sub_dependant:
+        if use_sub_dependant is sub_dependant:
+            sub_rt = _get_dependant_runtime_cache(
+                dependant=sub_dependant,
+                uses_scopes_cache=_uses_scopes_cache,
+            )
+            sub_dependant_cache_key = sub_rt.cache_key
+            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
+                solved = dependency_cache[sub_dependant_cache_key]
+            elif sub_rt.call_kind >= _CALL_GEN:
+                use_astack = (
+                    function_astack
+                    if sub_dependant.scope == "function"
+                    else request_astack
+                )
+                solved = await _solve_generator(
+                    request=request,
+                    dependant=sub_dependant,
+                    stack=use_astack,
+                    sub_values=solved_result.values,
+                    _runtime_cache=sub_rt,
+                )
+            elif sub_rt.call_kind == _CALL_CORO:
+                if sub_dependant.concurrency is None:
+                    solved = await call(**solved_result.values)
+                else:
+                    async with sub_dependant.concurrency.get_semaphore():
+                        solved = await call(**solved_result.values)
+            else:
+                if sub_dependant.concurrency is None:
+                    solved = await run_in_threadpool(call, **solved_result.values)
+                else:
+                    async with sub_dependant.concurrency.get_semaphore():
+                        solved = await run_in_threadpool(call, **solved_result.values)
+        else:
+            if _uses_scopes_cache is None:
+                _uses_scopes_cache = {}
+            raw_cache_key = _get_cache_key(
+                dependant=use_sub_dependant,
+                uses_scopes_cache=_uses_scopes_cache,
+            )
             sub_dependant_cache_key = (
                 sub_dependant.call,
-                sub_dependant_cache_key[1],
-                sub_dependant_cache_key[2],
+                raw_cache_key[1],
+                raw_cache_key[2],
             )
-        if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
-            solved = dependency_cache[sub_dependant_cache_key]
-        elif _is_gen_callable(use_sub_dependant.call) or _is_async_gen_callable(
-            use_sub_dependant.call
-        ):
-            use_astack = request_astack
-            if sub_dependant.scope == "function":
-                use_astack = function_astack
-            solved = await _solve_generator(
-                request=request,
-                dependant=use_sub_dependant,
-                stack=use_astack,
-                sub_values=solved_result.values,
-            )
-        elif _is_coroutine_callable(use_sub_dependant.call):
-            if use_sub_dependant.concurrency is None:
-                solved = await call(**solved_result.values)
-            else:
-                async with use_sub_dependant.concurrency.get_semaphore():
+            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
+                solved = dependency_cache[sub_dependant_cache_key]
+            elif _is_gen_callable(use_sub_dependant.call) or _is_async_gen_callable(
+                use_sub_dependant.call
+            ):
+                use_astack = (
+                    function_astack
+                    if sub_dependant.scope == "function"
+                    else request_astack
+                )
+                solved = await _solve_generator(
+                    request=request,
+                    dependant=use_sub_dependant,
+                    stack=use_astack,
+                    sub_values=solved_result.values,
+                )
+            elif _is_coroutine_callable(use_sub_dependant.call):
+                if use_sub_dependant.concurrency is None:
                     solved = await call(**solved_result.values)
-        else:
-            if use_sub_dependant.concurrency is None:
-                solved = await run_in_threadpool(call, **solved_result.values)
+                else:
+                    async with use_sub_dependant.concurrency.get_semaphore():
+                        solved = await call(**solved_result.values)
             else:
-                async with use_sub_dependant.concurrency.get_semaphore():
+                if use_sub_dependant.concurrency is None:
                     solved = await run_in_threadpool(call, **solved_result.values)
+                else:
+                    async with use_sub_dependant.concurrency.get_semaphore():
+                        solved = await run_in_threadpool(call, **solved_result.values)
         if sub_dependant.name is not None:
             values[sub_dependant.name] = solved
         if sub_dependant_cache_key not in dependency_cache:
@@ -861,10 +967,16 @@ async def solve_dependencies(
             background_tasks = BackgroundTasks()
         values[dependant.background_tasks_param_name] = background_tasks
     if dependant.response_param_name:
+        if response is None:
+            response = _create_empty_response()
         values[dependant.response_param_name] = response
     if dependant.security_scopes_param_name:
+        rt = _get_dependant_runtime_cache(
+            dependant=dependant,
+            uses_scopes_cache=_uses_scopes_cache,
+        )
         values[dependant.security_scopes_param_name] = SecurityScopes(
-            scopes=_get_oauth_scopes(dependant=dependant)
+            scopes=list(rt.oauth_scopes)
         )
     return SolvedDependency(
         values=values,
@@ -900,17 +1012,70 @@ def _is_json_field(field: ModelField) -> bool:
     return any(type(item) is Json for item in field.field_info.metadata)
 
 
+@dataclass(frozen=True, slots=True)
+class _ParamFieldMeta:
+    field_info: FieldInfo
+    config: ConfigDict | None
+    field_name: str
+    param_model: type[BaseModel] | None
+    is_json: bool
+    is_sequence: bool
+    aliases_default: tuple[tuple[str, str], ...]
+    aliases_convert_underscores: tuple[tuple[str, str], ...]
+    in_value: str | None
+
+
+def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
+    meta = field._param_meta
+    if (
+        isinstance(meta, _ParamFieldMeta)
+        and meta.field_info is field.field_info
+        and meta.config is field.config
+        and meta.field_name == field.name
+    ):
+        return meta
+    field_info = field.field_info
+    is_json = _is_json_field(field)
+    param_model = _get_param_model(field)
+    is_sequence = field_annotation_is_sequence(field_info.annotation)
+    aliases_default = tuple(_get_param_aliases(field, convert_underscores=False))
+    aliases_convert_underscores = tuple(
+        _get_param_aliases(field, convert_underscores=True)
+    )
+    in_value = field_info.in_.value if isinstance(field_info, params.Param) else None
+    meta = _ParamFieldMeta(
+        field_info=field_info,
+        config=field.config,
+        field_name=field.name,
+        param_model=param_model,
+        is_json=is_json,
+        is_sequence=is_sequence,
+        aliases_default=aliases_default,
+        aliases_convert_underscores=aliases_convert_underscores,
+        in_value=in_value,
+    )
+    field._param_meta = meta
+    return meta
+
+
 def _is_empty_file_input(value: Any) -> bool:
     # Browsers send an empty filename and content when no file is selected.
     return isinstance(value, UploadFile) and value.filename == "" and value.size == 0
 
 
 def _get_multidict_value(
-    field: ModelField, values: Mapping[str, Any], alias: str
+    field: ModelField,
+    values: Mapping[str, Any],
+    alias: str,
+    *,
+    _meta: _ParamFieldMeta | None = None,
 ) -> Any:
+    if _meta is None:
+        _meta = _get_param_field_meta(field)
+    is_sequence = _meta.is_sequence
     if (
-        (not _is_json_field(field))
-        and field_annotation_is_sequence(field.field_info.annotation)
+        (not _meta.is_json)
+        and is_sequence
         and isinstance(values, (ImmutableMultiDict, Headers))
     ):
         value = values.getlist(alias)
@@ -926,10 +1091,7 @@ def _get_multidict_value(
                 (isinstance(value, str) and value == "") or _is_empty_file_input(value)
             )
         )
-        or (
-            field_annotation_is_sequence(field.field_info.annotation)
-            and len(value) == 0
-        )
+        or (is_sequence and len(value) == 0)
     ):
         # Apply defaults during validation, not while extracting request data.
         return Undefined
@@ -974,25 +1136,33 @@ def _request_param_model_to_args(
 
     processed_keys = set()
     own_names: set[str] = set()
+    is_headers = isinstance(received_params, Headers)
 
     for field in fields_to_extract:
-        convert_underscores = isinstance(received_params, Headers) and getattr(
+        field_meta = _get_param_field_meta(field)
+        convert_underscores = is_headers and getattr(
             field.field_info, "convert_underscores", default_convert_underscores
         )
-        aliases = _get_param_aliases(field, convert_underscores=convert_underscores)
-        own_names.update(
-            name.lower() if isinstance(received_params, Headers) else name
-            for _, name in aliases
+        aliases = (
+            field_meta.aliases_convert_underscores
+            if convert_underscores
+            else field_meta.aliases_default
         )
-        alias, request_alias = next(
-            (pair for pair in aliases if pair[1] in received_params), aliases[0]
-        )
+        own_names.update(name.lower() if is_headers else name for _, name in aliases)
+        if len(aliases) == 1:
+            alias, request_alias = aliases[0]
+        else:
+            alias, request_alias = next(
+                (pair for pair in aliases if pair[1] in received_params), aliases[0]
+            )
         # Only reshape the selected alias. Unused choices can be extra fields
         # or aliases used by other fields with different types.
-        value = _get_multidict_value(field, received_params, alias=request_alias)
+        value = _get_multidict_value(
+            field, received_params, alias=request_alias, _meta=field_meta
+        )
         if value is not Undefined:
             params_to_process[alias] = value
-        if isinstance(received_params, Headers):
+        if is_headers:
             processed_keys.add(request_alias.lower())
             for validation_alias, header_alias in aliases:
                 if validation_alias != header_alias:
@@ -1040,19 +1210,24 @@ def request_params_to_args(
     if not fields:
         return values, errors
     for field in fields:
-        if (model := _get_param_model(field)) is not None:
-            v_, errors_ = _request_param_model_to_args(field, model, received_params)
+        meta = _get_param_field_meta(field)
+        if meta.param_model is not None:
+            v_, errors_ = _request_param_model_to_args(
+                field, meta.param_model, received_params
+            )
         else:
-            aliases = _get_param_aliases(field)
-            _, alias = next(
-                (pair for pair in aliases if pair[1] in received_params), aliases[0]
+            aliases = meta.aliases_default
+            if len(aliases) == 1:
+                alias = aliases[0][1]
+            else:
+                _, alias = next(
+                    (pair for pair in aliases if pair[1] in received_params), aliases[0]
+                )
+            value = _get_multidict_value(
+                field, received_params, alias=alias, _meta=meta
             )
-            value = _get_multidict_value(field, received_params, alias=alias)
-            field_info = field.field_info
-            assert isinstance(field_info, params.Param), (
-                "Params must be subclasses of Param"
-            )
-            loc = (field_info.in_.value, alias)
+            assert meta.in_value is not None, "Params must be subclasses of Param"
+            loc = (meta.in_value, alias)
             v_, errors_ = _validate_value_with_model_field(
                 field=field, value=value, values=values, loc=loc
             )

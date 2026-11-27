@@ -743,20 +743,20 @@ async def run_endpoint_function(
 
 
 def _build_response_args(
-    *, status_code: int | None, solved_result: Any
+    *, status_code: int | None, solved_result: SolvedDependency
 ) -> dict[str, Any]:
     response_args: dict[str, Any] = {
         "background": solved_result.background_tasks,
     }
+    dep_response = solved_result._response
+    dep_status_code = dep_response.status_code if dep_response is not None else None
     # If status_code was set, use it, otherwise use the default from the
     # response class, in the case of redirect it's 307
-    current_status_code = (
-        status_code if status_code else solved_result.response.status_code
-    )
+    current_status_code = status_code if status_code else dep_status_code
     if current_status_code is not None:
         response_args["status_code"] = current_status_code
-    if solved_result.response.status_code:
-        response_args["status_code"] = solved_result.response.status_code
+    if dep_status_code:
+        response_args["status_code"] = dep_status_code
     return response_args
 
 
@@ -1116,7 +1116,8 @@ def get_request_handler(
                 response.headers["Cache-Control"] = "no-cache"
                 # For Nginx proxies to not buffer server sent events
                 response.headers["X-Accel-Buffering"] = "no"
-                response.headers.raw.extend(solved_result.response.headers.raw)
+                if solved_result._response is not None:
+                    response.headers.raw.extend(solved_result._response.headers.raw)
             elif is_json_stream:
                 # Generator endpoint: stream as JSONL
                 jsonl_gen = dependant.call(**solved_result.values)
@@ -1182,7 +1183,8 @@ def get_request_handler(
                     media_type="application/jsonl",
                     **response_args,
                 )
-                response.headers.raw.extend(solved_result.response.headers.raw)
+                if solved_result._response is not None:
+                    response.headers.raw.extend(solved_result._response.headers.raw)
             elif is_async_gen or is_gen:
                 # Raw streaming with explicit response_class (e.g. StreamingResponse)
                 raw_gen = dependant.call(**solved_result.values)
@@ -1212,7 +1214,8 @@ def get_request_handler(
                 response = actual_response_class(
                     content=raw_stream_content, **response_args
                 )
-                response.headers.raw.extend(solved_result.response.headers.raw)
+                if solved_result._response is not None:
+                    response.headers.raw.extend(solved_result._response.headers.raw)
             else:
                 raw_response = await run_endpoint_function(
                     dependant=dependant,
@@ -1261,7 +1264,8 @@ def get_request_handler(
                         response = actual_response_class(content, **response_args)
                     if not is_body_allowed_for_status_code(response.status_code):
                         response.body = b""
-                    response.headers.raw.extend(solved_result.response.headers.raw)
+                    if solved_result._response is not None:
+                        response.headers.raw.extend(solved_result._response.headers.raw)
         if errors:
             validation_error = RequestValidationError(
                 errors,
@@ -3625,7 +3629,8 @@ class _FrontendRouteGroup(BaseRoute):
                 response = await route.app.get_response_for_scope(scope)
                 if response.background is None:
                     response.background = solved_result.background_tasks
-                response.headers.raw.extend(solved_result.response.headers.raw)
+                if solved_result._response is not None:
+                    response.headers.raw.extend(solved_result._response.headers.raw)
                 await response(scope, receive, send)
             return
         await route.handle(scope, receive, send)

@@ -5,6 +5,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, is_dataclass
+from dataclasses import field as dataclass_field
 from enum import Enum
 from functools import lru_cache
 from typing import (
@@ -174,6 +175,9 @@ class ModelField:
     name: str
     mode: Literal["validation", "serialization"] = "validation"
     config: ConfigDict | None = None
+    _param_meta: Any = dataclass_field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def alias(self) -> str:

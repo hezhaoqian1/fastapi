@@ -1,6 +1,7 @@
 import inspect
 import sys
 from collections.abc import Callable
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from typing import Any, Literal
@@ -32,6 +33,22 @@ def _impartial(func: Callable[..., Any]) -> Callable[..., Any]:
     return func
 
 
+_CALL_SYNC = 0
+_CALL_CORO = 1
+_CALL_GEN = 2
+_CALL_ASYNC_GEN = 3
+
+
+@dataclass(frozen=True, slots=True)
+class _DependantRuntimeCache:
+    call: Callable[..., Any] | None
+    call_kind: int
+    cm_factory: Callable[..., Any] | None
+    oauth_scopes: tuple[str, ...]
+    cache_key: DependencyCacheKey
+    scope: Literal["function", "request"] | None
+
+
 @dataclass(slots=True)
 class Dependant:
     path_params: list[ModelField] = field(default_factory=list)
@@ -54,6 +71,9 @@ class Dependant:
     path: str | None = None
     scope: Literal["function", "request"] | None = None
     concurrency: _DependencyConcurrency | None = None
+    _runtime_cache: _DependantRuntimeCache | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 _UsesScopesCache = dict[int, tuple[Dependant, bool]]
@@ -243,3 +263,44 @@ def _get_computed_scope(*, dependant: Dependant) -> str | None:
     if _is_gen_callable(dependant.call) or _is_async_gen_callable(dependant.call):
         return "request"
     return None
+
+
+def _get_dependant_runtime_cache(
+    *,
+    dependant: Dependant,
+    uses_scopes_cache: _UsesScopesCache | None = None,
+) -> _DependantRuntimeCache:
+    call = dependant.call
+    cached = dependant._runtime_cache
+    if cached is not None and cached.call is call and cached.scope == dependant.scope:
+        return cached
+    cm_factory: Callable[..., Any] | None = None
+    if call is None:
+        call_kind = _CALL_SYNC
+    elif _is_async_gen_callable(call):
+        call_kind = _CALL_ASYNC_GEN
+        cm_factory = asynccontextmanager(call)
+    elif _is_gen_callable(call):
+        call_kind = _CALL_GEN
+        cm_factory = contextmanager(call)
+    elif _is_coroutine_callable(call):
+        call_kind = _CALL_CORO
+    else:
+        call_kind = _CALL_SYNC
+    oauth_scopes = tuple(_get_oauth_scopes(dependant=dependant))
+    scopes_for_cache = (
+        tuple(sorted(set(oauth_scopes)))
+        if _uses_scopes(dependant=dependant, cache=uses_scopes_cache)
+        else ()
+    )
+    computed_scope = dependant.scope or ("request" if call_kind >= _CALL_GEN else "")
+    runtime_cache = _DependantRuntimeCache(
+        call=call,
+        call_kind=call_kind,
+        cm_factory=cm_factory,
+        oauth_scopes=oauth_scopes,
+        cache_key=(call, scopes_for_cache, computed_scope),
+        scope=dependant.scope,
+    )
+    dependant._runtime_cache = runtime_cache
+    return runtime_cache
