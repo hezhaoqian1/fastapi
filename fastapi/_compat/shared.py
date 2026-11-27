@@ -1,6 +1,6 @@
+import sys
 import types
 import typing
-import warnings
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import is_dataclass
@@ -183,28 +183,38 @@ def is_uploadfile_sequence_annotation(annotation: Any) -> bool:
     )
 
 
+_pydantic_v1_base_model: type[Any] | None = None
+
+
+def _get_pydantic_v1_base_model() -> type[Any] | None:
+    global _pydantic_v1_base_model
+    if _pydantic_v1_base_model is not None:
+        return _pydantic_v1_base_model
+    # A pydantic.v1 BaseModel instance or subclass can only exist if pydantic.v1
+    # has already been imported in this process. Checking sys.modules avoids
+    # importing pydantic.v1 (and avoids thread-unsafe warnings.catch_warnings()).
+    v1_module = sys.modules.get("pydantic.v1")
+    if v1_module is None:
+        return None
+    v1_base_model = getattr(v1_module, "BaseModel", None)
+    if isinstance(v1_base_model, type):
+        _pydantic_v1_base_model = v1_base_model
+        return v1_base_model
+    return None
+
+
 def is_pydantic_v1_model_instance(obj: Any) -> bool:
     # TODO: remove this function once the required version of Pydantic fully
     # removes pydantic.v1
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            from pydantic import v1
-    except ImportError:  # pragma: no cover
-        return False
-    return isinstance(obj, v1.BaseModel)
+    v1_base_model = _get_pydantic_v1_base_model()
+    return v1_base_model is not None and isinstance(obj, v1_base_model)
 
 
 def is_pydantic_v1_model_class(cls: Any) -> bool:
     # TODO: remove this function once the required version of Pydantic fully
     # removes pydantic.v1
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            from pydantic import v1
-    except ImportError:  # pragma: no cover
-        return False
-    return lenient_issubclass(cls, v1.BaseModel)
+    v1_base_model = _get_pydantic_v1_base_model()
+    return v1_base_model is not None and lenient_issubclass(cls, v1_base_model)
 
 
 def annotation_is_pydantic_v1(annotation: Any) -> bool:

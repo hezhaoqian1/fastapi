@@ -125,6 +125,386 @@ def generate_encoders_by_class_tuples(
 
 encoders_by_class_tuples = generate_encoders_by_class_tuples(ENCODERS_BY_TYPE)
 
+_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool, type(None)})
+_SEQUENCE_TYPES = (list, set, frozenset, GeneratorType, tuple, deque)
+
+
+def _encode_dict(
+    obj: dict[Any, Any],
+    include: Any,
+    exclude: Any,
+    by_alias: bool,
+    exclude_unset: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    custom_encoder: dict[Any, Callable[[Any], Any]] | None,
+    sqlalchemy_safe: bool,
+) -> dict[Any, Any]:
+    if custom_encoder is None:
+        if include is None and exclude is None and not exclude_none:
+            encoded_dict: dict[Any, Any] = {}
+            for key, value in obj.items():
+                if type(key) is str:
+                    if sqlalchemy_safe and key.startswith("_sa"):
+                        continue
+                    encoded_key: Any = key
+                else:
+                    if (
+                        sqlalchemy_safe
+                        and isinstance(key, str)
+                        and key.startswith("_sa")
+                    ):
+                        continue
+                    encoded_key = _jsonable_encoder(
+                        key,
+                        None,
+                        None,
+                        by_alias,
+                        exclude_unset,
+                        exclude_defaults,
+                        False,
+                        None,
+                        sqlalchemy_safe,
+                    )
+                val_type = type(value)
+                if val_type in _PRIMITIVE_TYPES:
+                    encoded_dict[encoded_key] = value
+                elif val_type is dict:
+                    encoded_dict[encoded_key] = _encode_dict(
+                        value,
+                        None,
+                        None,
+                        by_alias,
+                        exclude_unset,
+                        exclude_defaults,
+                        False,
+                        None,
+                        sqlalchemy_safe,
+                    )
+                elif val_type is list or val_type is tuple:
+                    encoded_dict[encoded_key] = _encode_sequence(
+                        value,
+                        None,
+                        None,
+                        by_alias,
+                        exclude_unset,
+                        exclude_defaults,
+                        False,
+                        None,
+                        sqlalchemy_safe,
+                    )
+                else:
+                    encoded_dict[encoded_key] = _jsonable_encoder(
+                        value,
+                        None,
+                        None,
+                        by_alias,
+                        exclude_unset,
+                        exclude_defaults,
+                        False,
+                        None,
+                        sqlalchemy_safe,
+                    )
+            return encoded_dict
+        if include is not None and not include:
+            return {}
+        encoded_dict = {}
+        for key, value in obj.items():
+            if exclude_none and value is None:
+                continue
+            if include is not None and key not in include:
+                continue
+            if exclude is not None and key in exclude:
+                continue
+            if type(key) is str:
+                if sqlalchemy_safe and key.startswith("_sa"):
+                    continue
+                encoded_key = key
+            else:
+                if sqlalchemy_safe and isinstance(key, str) and key.startswith("_sa"):
+                    continue
+                encoded_key = _jsonable_encoder(
+                    key,
+                    None,
+                    None,
+                    by_alias,
+                    exclude_unset,
+                    exclude_defaults,
+                    exclude_none,
+                    None,
+                    sqlalchemy_safe,
+                )
+            if type(value) in _PRIMITIVE_TYPES:
+                encoded_dict[encoded_key] = value
+            else:
+                encoded_dict[encoded_key] = _jsonable_encoder(
+                    value,
+                    None,
+                    None,
+                    by_alias,
+                    exclude_unset,
+                    exclude_defaults,
+                    exclude_none,
+                    None,
+                    sqlalchemy_safe,
+                )
+        return encoded_dict
+
+    if include is not None and not include:
+        return {}
+    encoded_dict = {}
+    for key, value in obj.items():
+        if exclude_none and value is None:
+            continue
+        if include is not None and key not in include:
+            continue
+        if exclude is not None and key in exclude:
+            continue
+        if sqlalchemy_safe and isinstance(key, str) and key.startswith("_sa"):
+            continue
+        encoded_key = _jsonable_encoder(
+            key,
+            None,
+            None,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+        encoded_value = _jsonable_encoder(
+            value,
+            None,
+            None,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+        encoded_dict[encoded_key] = encoded_value
+    return encoded_dict
+
+
+def _encode_sequence(
+    obj: Any,
+    include: Any,
+    exclude: Any,
+    by_alias: bool,
+    exclude_unset: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    custom_encoder: dict[Any, Callable[[Any], Any]] | None,
+    sqlalchemy_safe: bool,
+) -> list[Any]:
+    if custom_encoder is None:
+        return [
+            item
+            if (item_type := type(item)) in _PRIMITIVE_TYPES
+            else (
+                _encode_dict(
+                    item,
+                    include,
+                    exclude,
+                    by_alias,
+                    exclude_unset,
+                    exclude_defaults,
+                    exclude_none,
+                    None,
+                    sqlalchemy_safe,
+                )
+                if item_type is dict
+                else _jsonable_encoder(
+                    item,
+                    include,
+                    exclude,
+                    by_alias,
+                    exclude_unset,
+                    exclude_defaults,
+                    exclude_none,
+                    None,
+                    sqlalchemy_safe,
+                )
+            )
+            for item in obj
+        ]
+    return [
+        _jsonable_encoder(
+            item,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+        for item in obj
+    ]
+
+
+def _jsonable_encoder(
+    obj: Any,
+    include: Any,
+    exclude: Any,
+    by_alias: bool,
+    exclude_unset: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    custom_encoder: dict[Any, Callable[[Any], Any]] | None,
+    sqlalchemy_safe: bool,
+) -> Any:
+    obj_type = type(obj)
+    if custom_encoder is not None:
+        encoder = custom_encoder.get(obj_type)
+        if encoder is not None:
+            return encoder(obj)
+        for encoder_type, encoder_instance in custom_encoder.items():
+            if isinstance(obj, encoder_type):
+                return encoder_instance(obj)
+    if obj_type in _PRIMITIVE_TYPES:
+        return obj
+    if obj_type is dict:
+        return _encode_dict(
+            obj,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+    if obj_type is list or obj_type is tuple:
+        return _encode_sequence(
+            obj,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+    if isinstance(obj, BaseModel):
+        obj_dict = obj.model_dump(
+            mode="json",
+            include=include,
+            exclude=exclude,
+            by_alias=by_alias,
+            exclude_unset=exclude_unset,
+            exclude_none=exclude_none,
+            exclude_defaults=exclude_defaults,
+        )
+        return _jsonable_encoder(
+            obj_dict,
+            None,
+            None,
+            True,
+            False,
+            exclude_defaults,
+            exclude_none,
+            None,
+            sqlalchemy_safe,
+        )
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        obj_dict = {
+            field.name: getattr(obj, field.name) for field in dataclasses.fields(obj)
+        }
+        return _jsonable_encoder(
+            obj_dict,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+    if isinstance(obj, Enum):
+        value = obj.value
+        if custom_encoder is None and type(value) in _PRIMITIVE_TYPES:
+            return value
+        return _jsonable_encoder(
+            value,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+    if isinstance(obj, PurePath):
+        return str(obj)
+    if isinstance(obj, (str, int, float, type(None))):
+        return obj
+    if isinstance(obj, PydanticUndefinedType):
+        return None
+    if isinstance(obj, dict):
+        return _encode_dict(
+            obj,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+    if isinstance(obj, _SEQUENCE_TYPES):
+        return _encode_sequence(
+            obj,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+
+    if obj_type in ENCODERS_BY_TYPE:
+        return ENCODERS_BY_TYPE[obj_type](obj)
+    for encoder, classes_tuple in encoders_by_class_tuples.items():
+        if isinstance(obj, classes_tuple):
+            return encoder(obj)
+    if is_pydantic_v1_model_instance(obj):
+        raise PydanticV1NotSupportedError(
+            "pydantic.v1 models are no longer supported by FastAPI."
+            f" Please update the model {obj!r}."
+        )
+    try:
+        data = dict(obj)
+    except Exception as e:
+        errors: list[Exception] = []
+        errors.append(e)
+        try:
+            data = vars(obj)
+        except Exception as e:
+            errors.append(e)
+            raise ValueError(errors) from e
+    return _jsonable_encoder(
+        data,
+        include,
+        exclude,
+        by_alias,
+        exclude_unset,
+        exclude_defaults,
+        exclude_none,
+        custom_encoder,
+        sqlalchemy_safe,
+    )
+
 
 def jsonable_encoder(
     obj: Annotated[
@@ -228,139 +608,27 @@ def jsonable_encoder(
     Read more about it in the
     [FastAPI docs for JSON Compatible Encoder](https://fastapi.tiangolo.com/tutorial/encoder/).
     """
-    custom_encoder = custom_encoder or {}
-    if custom_encoder:
-        if type(obj) in custom_encoder:
-            return custom_encoder[type(obj)](obj)
-        else:
-            for encoder_type, encoder_instance in custom_encoder.items():
-                if isinstance(obj, encoder_type):
-                    return encoder_instance(obj)
-    if include is not None and not isinstance(include, (set, dict)):
-        include = set(include)  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
-    if exclude is not None and not isinstance(exclude, (set, dict)):
-        exclude = set(exclude)  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
-    if isinstance(obj, BaseModel):
-        obj_dict = obj.model_dump(
-            mode="json",
-            include=include,
-            exclude=exclude,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_none=exclude_none,
-            exclude_defaults=exclude_defaults,
-        )
-        return jsonable_encoder(
-            obj_dict,
-            exclude_none=exclude_none,
-            exclude_defaults=exclude_defaults,
-            sqlalchemy_safe=sqlalchemy_safe,
-        )
-    if dataclasses.is_dataclass(obj):
-        assert not isinstance(obj, type)
-        obj_dict = dataclasses.asdict(obj)
-        return jsonable_encoder(
-            obj_dict,
-            include=include,
-            exclude=exclude,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_defaults=exclude_defaults,
-            exclude_none=exclude_none,
-            custom_encoder=custom_encoder,
-            sqlalchemy_safe=sqlalchemy_safe,
-        )
-    if isinstance(obj, Enum):
-        return obj.value
-    if isinstance(obj, PurePath):
-        return str(obj)
-    if isinstance(obj, (str, int, float, type(None))):
+    if not custom_encoder and type(obj) in _PRIMITIVE_TYPES:
         return obj
-    if isinstance(obj, PydanticUndefinedType):
-        return None
-    if isinstance(obj, dict):
-        encoded_dict = {}
-        allowed_keys = set(obj.keys())
-        if include is not None:
-            allowed_keys &= set(include)
-        if exclude is not None:
-            allowed_keys -= set(exclude)
-        for key, value in obj.items():
-            if (
-                (
-                    not sqlalchemy_safe
-                    or (not isinstance(key, str))
-                    or (not key.startswith("_sa"))
-                )
-                and (value is not None or not exclude_none)
-                and key in allowed_keys
-            ):
-                encoded_key = jsonable_encoder(
-                    key,
-                    by_alias=by_alias,
-                    exclude_unset=exclude_unset,
-                    exclude_defaults=exclude_defaults,
-                    exclude_none=exclude_none,
-                    custom_encoder=custom_encoder,
-                    sqlalchemy_safe=sqlalchemy_safe,
-                )
-                encoded_value = jsonable_encoder(
-                    value,
-                    by_alias=by_alias,
-                    exclude_unset=exclude_unset,
-                    exclude_defaults=exclude_defaults,
-                    exclude_none=exclude_none,
-                    custom_encoder=custom_encoder,
-                    sqlalchemy_safe=sqlalchemy_safe,
-                )
-                encoded_dict[encoded_key] = encoded_value
-        return encoded_dict
-    if isinstance(obj, (list, set, frozenset, GeneratorType, tuple, deque)):
-        encoded_list = []
-        for item in obj:
-            encoded_list.append(
-                jsonable_encoder(
-                    item,
-                    include=include,
-                    exclude=exclude,
-                    by_alias=by_alias,
-                    exclude_unset=exclude_unset,
-                    exclude_defaults=exclude_defaults,
-                    exclude_none=exclude_none,
-                    custom_encoder=custom_encoder,
-                    sqlalchemy_safe=sqlalchemy_safe,
-                )
-            )
-        return encoded_list
-
-    if type(obj) in ENCODERS_BY_TYPE:
-        return ENCODERS_BY_TYPE[type(obj)](obj)
-    for encoder, classes_tuple in encoders_by_class_tuples.items():
-        if isinstance(obj, classes_tuple):
-            return encoder(obj)
-    if is_pydantic_v1_model_instance(obj):
-        raise PydanticV1NotSupportedError(
-            "pydantic.v1 models are no longer supported by FastAPI."
-            f" Please update the model {obj!r}."
-        )
-    try:
-        data = dict(obj)
-    except Exception as e:
-        errors: list[Exception] = []
-        errors.append(e)
-        try:
-            data = vars(obj)
-        except Exception as e:
-            errors.append(e)
-            raise ValueError(errors) from e
-    return jsonable_encoder(
-        data,
-        include=include,
-        exclude=exclude,
-        by_alias=by_alias,
-        exclude_unset=exclude_unset,
-        exclude_defaults=exclude_defaults,
-        exclude_none=exclude_none,
-        custom_encoder=custom_encoder,
-        sqlalchemy_safe=sqlalchemy_safe,
+    normalized_custom_encoder = custom_encoder if custom_encoder else None
+    normalized_include: Any = (
+        set(include)
+        if include is not None and not isinstance(include, (set, dict))
+        else include
+    )
+    normalized_exclude: Any = (
+        set(exclude)
+        if exclude is not None and not isinstance(exclude, (set, dict))
+        else exclude
+    )
+    return _jsonable_encoder(
+        obj,
+        normalized_include,
+        normalized_exclude,
+        by_alias,
+        exclude_unset,
+        exclude_defaults,
+        exclude_none,
+        normalized_custom_encoder,
+        sqlalchemy_safe,
     )

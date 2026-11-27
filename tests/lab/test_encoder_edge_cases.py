@@ -5,8 +5,10 @@ import datetime
 import ipaddress
 import math
 import re
+import threading
 from collections import deque
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
@@ -605,3 +607,147 @@ def test_pair_iterable_and_unserializable_error_semantics() -> None:
         [bad, SubUnserializableSlots(100)],
         custom_encoder={UnserializableSlots: lambda o: {"v": o.value}},
     ) == [{"v": 99}, {"v": 100}]
+
+
+# ---------------------------------------------------------------------------
+# 11. PR #2 Regression Tests (Dataclass, Enum, BaseModel, Thread Safety)
+# ---------------------------------------------------------------------------
+
+
+class NonPrimitiveEnum(Enum):
+    DAY = datetime.date(2026, 6, 15)
+    UID = SAMPLE_UUID
+    AMOUNT = Decimal("42.50")
+    LOC = PurePosixPath("/opt/data")
+    MODEL = ChildModel(keep="from-enum")
+
+
+@dataclasses.dataclass
+class DataclassWithLock:
+    name: str
+    lock: Any
+    child: ChildDC
+
+
+class SimpleUserModel(BaseModel):
+    a: int
+    name: str
+
+
+def test_dataclass_class_object_raises_value_error_not_assertion_error() -> None:
+    # Passing a dataclass class (not an instance) must NOT hit AssertionError
+    with pytest.raises(ValueError):
+        jsonable_encoder(ChildDC)
+
+    assert (
+        jsonable_encoder(
+            ChildDC,
+            custom_encoder={type: lambda cls: f"type:{cls.__name__}"},
+        )
+        == "type:ChildDC"
+    )
+
+
+def test_nested_dataclass_custom_encoder_and_non_deepcopyable_lock() -> None:
+    lock_obj = threading.Lock()
+    child = ChildDC(
+        label="nested-leaf",
+        when=UTC_DT,
+        uid=SAMPLE_UUID,
+        amount=Decimal("5.0"),
+    )
+    wrapper = DataclassWithLock(name="guarded", lock=lock_obj, child=child)
+
+    # Excluding non-deepcopyable lock must succeed (asdict() previously crashed via deepcopy)
+    encoded_excluded = jsonable_encoder(wrapper, exclude={"lock"})
+    assert encoded_excluded == {
+        "name": "guarded",
+        "child": {
+            "label": "nested-leaf",
+            "when": UTC_DT.isoformat(),
+            "uid": str(SAMPLE_UUID),
+            "amount": 5.0,
+            "optional": None,
+        },
+    }
+
+    # custom_encoder matches BOTH non-deepcopyable lock AND nested ChildDC
+    encoded_custom = jsonable_encoder(
+        wrapper,
+        custom_encoder={
+            type(lock_obj): lambda _: "<lock>",
+            ChildDC: lambda c: f"child:{c.label}",
+        },
+    )
+    assert encoded_custom == {
+        "name": "guarded",
+        "lock": "<lock>",
+        "child": "child:nested-leaf",
+    }
+
+
+def test_non_primitive_enum_value_recursive_encoding() -> None:
+    assert jsonable_encoder(NonPrimitiveEnum.DAY) == "2026-06-15"
+    assert jsonable_encoder(NonPrimitiveEnum.UID) == str(SAMPLE_UUID)
+    assert jsonable_encoder(NonPrimitiveEnum.AMOUNT) == 42.5
+    assert jsonable_encoder(NonPrimitiveEnum.LOC) == "/opt/data"
+    assert jsonable_encoder(NonPrimitiveEnum.MODEL) == {
+        "keep": "from-enum",
+        "drop": "default-drop",
+        "secret": None,
+        "aliasedField": "alias-default",
+    }
+
+    # custom_encoder applies when recursively encoding Enum.value
+    assert (
+        jsonable_encoder(
+            NonPrimitiveEnum.DAY,
+            custom_encoder={datetime.date: lambda d: d.strftime("%Y%m%d")},
+        )
+        == "20260615"
+    )
+
+
+def test_basemodel_not_hijacked_by_dict_or_str_custom_encoder() -> None:
+    # Upstream FastAPI does NOT forward custom_encoder after BaseModel.model_dump(mode="json"),
+    # ensuring custom_encoder={dict: ..., str: ...} cannot hijack models or corrupt keys.
+    user = SimpleUserModel(a=1, name="alice")
+    encoded = jsonable_encoder(
+        user,
+        custom_encoder={dict: lambda _: "HIJACKED", str: str.upper},
+    )
+    assert encoded == {"a": 1, "name": "alice"}
+
+    # Direct BaseModel type match in custom_encoder still intercepts the model itself
+    assert (
+        jsonable_encoder(
+            user,
+            custom_encoder={SimpleUserModel: lambda m: f"{m.name}:{m.a}"},
+        )
+        == "alice:1"
+    )
+
+
+def test_concurrent_multithreaded_orm_and_container_encoding() -> None:
+    child = ChildDC(
+        label="mt-leaf",
+        when=UTC_DT,
+        uid=SAMPLE_UUID,
+        amount=Decimal("9.25"),
+    )
+    payload: dict[str, Any] = {
+        "orm": [FakeORMWithUnserializableSA(i, f"n-{i}") for i in range(10)],
+        "models": [SimpleUserModel(a=i, name=f"u-{i}") for i in range(10)],
+        "dc": child,
+        "enum": NonPrimitiveEnum.UID,
+    }
+    expected = jsonable_encoder(payload)
+
+    def _encode_once(_: int) -> Any:
+        return jsonable_encoder(payload)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_encode_once, range(24)))
+
+    assert len(results) == 24
+    assert all(res == expected for res in results)
