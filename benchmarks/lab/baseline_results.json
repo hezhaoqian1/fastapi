@@ -1,0 +1,537 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-11-27T05:04:19.477807+00:00",
+    "python_version": "3.13.15",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "fastapi_version": "0.165.0",
+    "pydantic_version": "2.14.3",
+    "starlette_version": "1.7.0",
+    "rounds": 7,
+    "warmup_rounds": 2,
+    "total_wall_seconds": 28.14
+  },
+  "benchmarks": [
+    {
+      "name": "enc_small_dict",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 10000,
+      "rounds": 7,
+      "median_us": 17.227,
+      "mean_us": 17.551,
+      "p95_us": 20.406,
+      "min_us": 15.227,
+      "ops_per_sec": 58048.2,
+      "round_samples_us": [
+        19.766,
+        20.681,
+        17.301,
+        15.227,
+        16.631,
+        16.023,
+        17.227
+      ]
+    },
+    {
+      "name": "enc_large_nested_dict",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 20,
+      "rounds": 7,
+      "median_us": 10652.94,
+      "mean_us": 10821.905,
+      "p95_us": 11858.619,
+      "min_us": 10118.01,
+      "ops_per_sec": 93.9,
+      "round_samples_us": [
+        10652.94,
+        10233.98,
+        10678.61,
+        11944.0,
+        10466.4,
+        10118.01,
+        11659.395
+      ]
+    },
+    {
+      "name": "enc_pydantic_model_list",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 60,
+      "rounds": 7,
+      "median_us": 3860.618,
+      "mean_us": 3902.293,
+      "p95_us": 4286.685,
+      "min_us": 3495.837,
+      "ops_per_sec": 259.0,
+      "round_samples_us": [
+        4184.11,
+        4330.645,
+        3495.837,
+        3912.968,
+        3702.742,
+        3860.618,
+        3829.133
+      ]
+    },
+    {
+      "name": "enc_dataclass_nested",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 35,
+      "rounds": 7,
+      "median_us": 9208.686,
+      "mean_us": 9931.027,
+      "p95_us": 11699.116,
+      "min_us": 8584.946,
+      "ops_per_sec": 108.6,
+      "round_samples_us": [
+        9069.806,
+        8584.946,
+        10570.023,
+        11802.537,
+        8823.389,
+        11457.8,
+        9208.686
+      ]
+    },
+    {
+      "name": "enc_custom_orm_objects",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 60,
+      "rounds": 7,
+      "median_us": 3579.13,
+      "mean_us": 3594.19,
+      "p95_us": 3934.059,
+      "min_us": 3286.238,
+      "ops_per_sec": 279.4,
+      "round_samples_us": [
+        3579.13,
+        3286.238,
+        3460.0,
+        3726.898,
+        3430.163,
+        4022.842,
+        3654.062
+      ]
+    },
+    {
+      "name": "di_solve_direct",
+      "category": "di_and_request",
+      "iterations_per_round": 1500,
+      "rounds": 7,
+      "median_us": 119.41,
+      "mean_us": 116.361,
+      "p95_us": 126.365,
+      "min_us": 98.709,
+      "ops_per_sec": 8374.5,
+      "round_samples_us": [
+        103.604,
+        119.303,
+        121.371,
+        126.817,
+        125.311,
+        98.709,
+        119.41
+      ]
+    },
+    {
+      "name": "di_solve_overrides_active",
+      "category": "di_and_request",
+      "iterations_per_round": 350,
+      "rounds": 7,
+      "median_us": 441.359,
+      "mean_us": 409.333,
+      "p95_us": 471.414,
+      "min_us": 297.463,
+      "ops_per_sec": 2265.7,
+      "round_samples_us": [
+        465.101,
+        411.194,
+        327.929,
+        297.463,
+        441.359,
+        474.12,
+        448.163
+      ]
+    },
+    {
+      "name": "di_simple_get",
+      "category": "di_and_request",
+      "iterations_per_round": 1000,
+      "rounds": 7,
+      "median_us": 329.335,
+      "mean_us": 331.063,
+      "p95_us": 381.788,
+      "min_us": 283.489,
+      "ops_per_sec": 3036.4,
+      "round_samples_us": [
+        329.335,
+        400.878,
+        303.042,
+        337.244,
+        329.255,
+        283.489,
+        334.198
+      ]
+    },
+    {
+      "name": "di_overrides_active",
+      "category": "di_and_request",
+      "iterations_per_round": 300,
+      "rounds": 7,
+      "median_us": 696.59,
+      "mean_us": 693.997,
+      "p95_us": 773.662,
+      "min_us": 554.575,
+      "ops_per_sec": 1435.6,
+      "round_samples_us": [
+        666.373,
+        554.575,
+        753.963,
+        687.914,
+        716.463,
+        782.104,
+        696.59
+      ]
+    },
+    {
+      "name": "req_post_json_body",
+      "category": "di_and_request",
+      "iterations_per_round": 800,
+      "rounds": 7,
+      "median_us": 255.867,
+      "mean_us": 268.337,
+      "p95_us": 334.254,
+      "min_us": 204.261,
+      "ops_per_sec": 3908.3,
+      "round_samples_us": [
+        255.867,
+        245.035,
+        230.785,
+        204.261,
+        344.314,
+        287.321,
+        310.779
+      ]
+    },
+    {
+      "name": "req_return_large_dict_no_model",
+      "category": "di_and_request",
+      "iterations_per_round": 15,
+      "rounds": 7,
+      "median_us": 12131.093,
+      "mean_us": 12368.639,
+      "p95_us": 14890.047,
+      "min_us": 10469.413,
+      "ops_per_sec": 82.4,
+      "round_samples_us": [
+        12823.7,
+        13123.433,
+        11171.2,
+        12131.093,
+        15647.167,
+        11214.467,
+        10469.413
+      ]
+    },
+    {
+      "name": "openapi_cold_50_routes",
+      "category": "openapi",
+      "iterations_per_round": 3,
+      "rounds": 7,
+      "median_us": 135489.667,
+      "mean_us": 133689.838,
+      "p95_us": 150547.823,
+      "min_us": 111995.367,
+      "ops_per_sec": 7.4,
+      "round_samples_us": [
+        135489.667,
+        144734.233,
+        112047.533,
+        148175.733,
+        111995.367,
+        131821.9,
+        151564.433
+      ]
+    },
+    {
+      "name": "router_nested_depth4_hit",
+      "category": "routing",
+      "iterations_per_round": 500,
+      "rounds": 7,
+      "median_us": 1459.745,
+      "mean_us": 1472.12,
+      "p95_us": 1705.576,
+      "min_us": 1272.015,
+      "ops_per_sec": 685.1,
+      "round_samples_us": [
+        1688.045,
+        1459.745,
+        1312.98,
+        1272.015,
+        1357.543,
+        1713.09,
+        1501.42
+      ]
+    }
+  ],
+  "by_name": {
+    "enc_small_dict": {
+      "name": "enc_small_dict",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 10000,
+      "rounds": 7,
+      "median_us": 17.227,
+      "mean_us": 17.551,
+      "p95_us": 20.406,
+      "min_us": 15.227,
+      "ops_per_sec": 58048.2,
+      "round_samples_us": [
+        19.766,
+        20.681,
+        17.301,
+        15.227,
+        16.631,
+        16.023,
+        17.227
+      ]
+    },
+    "enc_large_nested_dict": {
+      "name": "enc_large_nested_dict",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 20,
+      "rounds": 7,
+      "median_us": 10652.94,
+      "mean_us": 10821.905,
+      "p95_us": 11858.619,
+      "min_us": 10118.01,
+      "ops_per_sec": 93.9,
+      "round_samples_us": [
+        10652.94,
+        10233.98,
+        10678.61,
+        11944.0,
+        10466.4,
+        10118.01,
+        11659.395
+      ]
+    },
+    "enc_pydantic_model_list": {
+      "name": "enc_pydantic_model_list",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 60,
+      "rounds": 7,
+      "median_us": 3860.618,
+      "mean_us": 3902.293,
+      "p95_us": 4286.685,
+      "min_us": 3495.837,
+      "ops_per_sec": 259.0,
+      "round_samples_us": [
+        4184.11,
+        4330.645,
+        3495.837,
+        3912.968,
+        3702.742,
+        3860.618,
+        3829.133
+      ]
+    },
+    "enc_dataclass_nested": {
+      "name": "enc_dataclass_nested",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 35,
+      "rounds": 7,
+      "median_us": 9208.686,
+      "mean_us": 9931.027,
+      "p95_us": 11699.116,
+      "min_us": 8584.946,
+      "ops_per_sec": 108.6,
+      "round_samples_us": [
+        9069.806,
+        8584.946,
+        10570.023,
+        11802.537,
+        8823.389,
+        11457.8,
+        9208.686
+      ]
+    },
+    "enc_custom_orm_objects": {
+      "name": "enc_custom_orm_objects",
+      "category": "jsonable_encoder",
+      "iterations_per_round": 60,
+      "rounds": 7,
+      "median_us": 3579.13,
+      "mean_us": 3594.19,
+      "p95_us": 3934.059,
+      "min_us": 3286.238,
+      "ops_per_sec": 279.4,
+      "round_samples_us": [
+        3579.13,
+        3286.238,
+        3460.0,
+        3726.898,
+        3430.163,
+        4022.842,
+        3654.062
+      ]
+    },
+    "di_solve_direct": {
+      "name": "di_solve_direct",
+      "category": "di_and_request",
+      "iterations_per_round": 1500,
+      "rounds": 7,
+      "median_us": 119.41,
+      "mean_us": 116.361,
+      "p95_us": 126.365,
+      "min_us": 98.709,
+      "ops_per_sec": 8374.5,
+      "round_samples_us": [
+        103.604,
+        119.303,
+        121.371,
+        126.817,
+        125.311,
+        98.709,
+        119.41
+      ]
+    },
+    "di_solve_overrides_active": {
+      "name": "di_solve_overrides_active",
+      "category": "di_and_request",
+      "iterations_per_round": 350,
+      "rounds": 7,
+      "median_us": 441.359,
+      "mean_us": 409.333,
+      "p95_us": 471.414,
+      "min_us": 297.463,
+      "ops_per_sec": 2265.7,
+      "round_samples_us": [
+        465.101,
+        411.194,
+        327.929,
+        297.463,
+        441.359,
+        474.12,
+        448.163
+      ]
+    },
+    "di_simple_get": {
+      "name": "di_simple_get",
+      "category": "di_and_request",
+      "iterations_per_round": 1000,
+      "rounds": 7,
+      "median_us": 329.335,
+      "mean_us": 331.063,
+      "p95_us": 381.788,
+      "min_us": 283.489,
+      "ops_per_sec": 3036.4,
+      "round_samples_us": [
+        329.335,
+        400.878,
+        303.042,
+        337.244,
+        329.255,
+        283.489,
+        334.198
+      ]
+    },
+    "di_overrides_active": {
+      "name": "di_overrides_active",
+      "category": "di_and_request",
+      "iterations_per_round": 300,
+      "rounds": 7,
+      "median_us": 696.59,
+      "mean_us": 693.997,
+      "p95_us": 773.662,
+      "min_us": 554.575,
+      "ops_per_sec": 1435.6,
+      "round_samples_us": [
+        666.373,
+        554.575,
+        753.963,
+        687.914,
+        716.463,
+        782.104,
+        696.59
+      ]
+    },
+    "req_post_json_body": {
+      "name": "req_post_json_body",
+      "category": "di_and_request",
+      "iterations_per_round": 800,
+      "rounds": 7,
+      "median_us": 255.867,
+      "mean_us": 268.337,
+      "p95_us": 334.254,
+      "min_us": 204.261,
+      "ops_per_sec": 3908.3,
+      "round_samples_us": [
+        255.867,
+        245.035,
+        230.785,
+        204.261,
+        344.314,
+        287.321,
+        310.779
+      ]
+    },
+    "req_return_large_dict_no_model": {
+      "name": "req_return_large_dict_no_model",
+      "category": "di_and_request",
+      "iterations_per_round": 15,
+      "rounds": 7,
+      "median_us": 12131.093,
+      "mean_us": 12368.639,
+      "p95_us": 14890.047,
+      "min_us": 10469.413,
+      "ops_per_sec": 82.4,
+      "round_samples_us": [
+        12823.7,
+        13123.433,
+        11171.2,
+        12131.093,
+        15647.167,
+        11214.467,
+        10469.413
+      ]
+    },
+    "openapi_cold_50_routes": {
+      "name": "openapi_cold_50_routes",
+      "category": "openapi",
+      "iterations_per_round": 3,
+      "rounds": 7,
+      "median_us": 135489.667,
+      "mean_us": 133689.838,
+      "p95_us": 150547.823,
+      "min_us": 111995.367,
+      "ops_per_sec": 7.4,
+      "round_samples_us": [
+        135489.667,
+        144734.233,
+        112047.533,
+        148175.733,
+        111995.367,
+        131821.9,
+        151564.433
+      ]
+    },
+    "router_nested_depth4_hit": {
+      "name": "router_nested_depth4_hit",
+      "category": "routing",
+      "iterations_per_round": 500,
+      "rounds": 7,
+      "median_us": 1459.745,
+      "mean_us": 1472.12,
+      "p95_us": 1705.576,
+      "min_us": 1272.015,
+      "ops_per_sec": 685.1,
+      "round_samples_us": [
+        1688.045,
+        1459.745,
+        1312.98,
+        1272.015,
+        1357.543,
+        1713.09,
+        1501.42
+      ]
+    }
+  }
+}
