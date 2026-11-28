@@ -8,20 +8,22 @@
 
 | Active Role | Type | Active `conversationId` | Current Track & Scope |
 | :--- | :--- | :--- | :--- |
-| **Coder** | `DeepCoder` | `333c0f0a-95f7-4d88-9452-19628b32cea8` | Deep Nested DI Provider Overhead — currently implementing PR #12 (pre-recursion `dependency_cache` short-circuit + O(1) F4/F6) |
-| **Investigator** | `DeepInvestigator` | `4337cf0b-6e72-452c-8684-5dd67707a4c8` | Deep Nested DI Provider Overhead — completed runtime DAG audit (PR #12); now auditing Point #2 (startup `get_dependant()` DAG memoization & `_get_flat_body_params` dedup) |
-| **Diff Reviewer** | `diff-reviewer` | `37e05bc5-b2ad-49d6-a0a5-20cdf576324c` | Pre-commit single-pass read-only diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`); approved PR #11, ready to reuse on PR #12 |
+| **Investigator** | `DeepInvestigator` | `5c11b707-cbea-4001-a926-61c0d70e59f7` | **NEW TRACK**: OpenAPI 3.1 Schema Parity & Large-App `TypeAdapter` / Cold-OpenAPI Compilation Overhead (`fastapi/_compat/v2.py`, `fastapi/openapi/utils.py`, incl. F7 `Field(exclude=True)` & 1,000-route flat startup) |
+| **Coder** | *(spawns on PR #14 start)* | — | Previous Deep Nested DI Coder (`333c0f0a`) completed track cleanly (PR #12 + PR #13); will launch 1 fresh persistent `DeepCoder` for the new OpenAPI/`TypeAdapter` track once `5c11b707` picks PR #14 |
+| **Diff Reviewer** | `diff-reviewer` | `37e05bc5-b2ad-49d6-a0a5-20cdf576324c` | Pre-commit single-pass read-only diff review (`VERDICT: APPROVE` on PR #11, #12, #13); continuing reuse on PR #14 |
 
 ### Retired Sessions Archive (Do NOT Revive)
 | Retired Slot | Former Name | Former `conversationId` | Handoff State |
 | :--- | :--- | :--- | :--- |
+| **DI Track Coder** | `DeepCoder` | `333c0f0a-95f7-4d88-9452-19628b32cea8` | Track complete: landed PR #12 (`9a3172c`, runtime DI DAG short-circuit + O(1) F4/F6, `5,709 passed`) and PR #13 (`6def4dc`, startup intra-build `get_dependant()` DAG memoization + `_get_flat_body_params()` dedup, `5,741 passed`). |
+| **DI Track Investigator** | `DeepInvestigator` | `4337cf0b-6e72-452c-8684-5dd67707a4c8` | Track complete: delivered verified blueprints for both PR #12 (runtime DI DAG) and PR #13 (startup DI DAG + 3 Form Union/scalar OpenAPI fixes). |
 | **Former Slot 1** | `fastapi-core-agent` | `c0b452d2-2bbd-4d7e-a026-84d8654779ef` | Completed PR #1–#7 (`d41058d`) and initial PR #8 edits before quota pause. |
 | **Former Slot 2** | `fastapi-test-bench-agent` | `5282ea5d-796e-443a-a684-1690076df383` | Completed PR #1–#7 lab suites and initial PR #8 test files. |
 | **Former Slot 3** | `reviewer-agent` | `b1e1a3c6-43c8-4090-9e75-2f8ff49a2437` | Completed pre-commit reviews for Commits #1–#10 and Round-2 Audit findings. |
 
 ## 2. Daemon & Environment Notes
 
-- **Heartbeat Daemon**: `62a8b3b2-4531-48fa-8f51-2bda91035b7c/task-2265` (`*/15 * * * *`, `IsDaemon: true`, silent no-op if nothing actionable)
+- **Heartbeat Daemon**: `62a8b3b2-4531-48fa-8f51-2bda91035b7c/task-2416` (`*/15 * * * *`, `IsDaemon: true`, silent no-op if nothing actionable)
 - **Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`)
 - **Remote Push Rule**: After every Coordinator `git commit`, run `git push github ai-lab/fastapi-hardening` (fork `hezhaoqian1/fastapi`). NEVER force push; NEVER push to `origin`.
 - **Virtual Environment**: `D:\oss-labs\fastapi\venv` (ignored by `.gitignore`; Python `3.13.15`; synced via `uv` with `--no-default-groups --group tests --extra all --frozen`)
