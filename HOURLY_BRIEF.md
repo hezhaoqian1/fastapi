@@ -1,9 +1,9 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 23:15 Milestone (PR #9 Merged & Workspace Cleanup)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 00:18 Milestone (PR #10 Merged & Working Tree Clean!)
 
 ## PR #9 / PR #10 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 全量 `5,640 passed, 0 failed`、`ruff`/`ty`/`mypy` 0 错、独立只读 `diff-reviewer` `APPROVE`，200 路由实测 `SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零，零行为破坏。
-- **PR #10（实现中，`6ad693aa`，顶层 `APIRouter.app()` 分发表 + `astack` 退出清理）**：**⏳ 暂不可并（待全量门禁 + 复审）** — 设计已通过只读可行性审计（消掉 6,000 `isinstance` / 4,800 无效匹配并降 `#1 tracemalloc` -88%），代码与测试已落盘，需等全量 `pytest` 绿灯与只读 `diff-reviewer` `APPROVE` 后再并入。
-- **审计预警（`f4e30e45`）**：四类深度只读审计挖出 7 个待修隐患（含 **F1/F2 P0 流式/SSE 断连不可杀死锁**、**F3/F4 P1**、**F6/F7/F8 P2**，内存增长 0 隐患）；PR #10 落完后第一时间修干净这 7 项，清完再开任何新主题。
+- **PR #10（`9b09db2`，顶层 `APIRouter.app()` 分发表 + `astack` 退出清理）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 全量 `5,657 passed, 0 failed`、15,840 次差分 fuzz 0 偏差、`ruff`/`ty`/`mypy` 0 错、独立只读 `diff-reviewer` `APPROVE`，真实 `uvicorn` 实测把 `contextlib.py:486` 彻底打出 `tracemalloc` Top-10 并把 `APIRouter.app()` 打出 `cProfile` Top-15，工作区已清零。
+- **下一个新主题（立刻启动）**：优先修干净四类深度只读审计（`f4e30e45`）挖出的 7 个真实隐患——**PR #11（P0/P1/P2 流式/SSE 断连不可杀死锁与泄漏 `F1+F2+F3+F8`）** → **PR #12（P1/P2 DI 覆盖缓存键 / `RuntimeCache` 变异 / OpenAPI `exclude=True` `F4+F6+F7`）**。
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
@@ -22,13 +22,14 @@
 
 ---
 
-- **Timestamp**: `2026-11-28 22:35+08:00`
-- **Lab Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`) — **12 commits total** (`d41058d` synced on `github`; `7b1058e` + `e4f19d6` committed locally & ready to push after `gh auth refresh`).
+- **Timestamp**: `2026-11-29 00:18+08:00`
+- **Lab Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`) — **14 commits total** (`d41058d` synced on `github`; `7b1058e`, `e4f19d6`, `dbed49b`, `9b09db2` committed locally & ready to push after `gh auth refresh`).
+- **PR #10 (`9b09db2`) Headline Win**: Eliminated idle keep-alive `AsyncExitStack` retention (`contextlib.py:486` completely gone from real-`uvicorn` Top-10 `tracemalloc`, current `0.105 MiB` / peak `0.345 MiB`) and added lock-synchronized version-cached top-level `APIRouter.app()` dispatch table (eliminating `APIRouter.app()` from Top-15 `cProfile`, indexing all 12 top-level static routes + WebSocket skip, `15,840`-req differential fuzzer `0 mismatches`) — **`5,657 passed, 41 skipped, 1 xfailed, 0 failed`**.
 - **PR #9 (`e4f19d6`) Headline Win**: Eliminated `1,541 → 0` `_CallableGenericAlias.__new__` / FastAPI `typing.cast` calls, reduced `SolvedDependency.__init__` **`1,941 → 400` (-79.4%)**, `solve_dependencies` `isinstance` **`3,882 → 800` (-79.4%)**, `_get_param_field_meta` `isinstance` **`3,516 → 0` (-100%)**, `encoders.py` `isinstance` **`11,594 → 2,480` (-78.6%)**, and `dataclasses.is_dataclass` **`2,542 → 1,240` (-51.2%)** on the 200-route 400-req workload — **`5,640 passed, 41 skipped, 1 xfailed, 0 failed`**.
 - **2-Minute Real-`uvicorn` RSS Soak Executive Verdict**: **FLAT / ZERO MEMORY LEAK** — **`86,691`** continuous mixed HTTP requests over **`120.02s`** (`~722 req/s`), Post-GC RSS **`90.05 → 90.08 MiB` (`+0.030 MiB` total, slope `-0.0048 MiB/min`, in-flight range `90.05–90.13 MiB`, open DB/Audit sessions `0 / 0`, Post-PR #6 `End vs Mid` `tracemalloc` net `+3.60 KiB`, FastAPI `Container hits: 0`)**.
 - **PR #7 (`d41058d`) Headline Breakthrough**: `solve_dependencies()` sped up **`5.29×`** (`0.185s → 0.035s` across `817/200` calls in real-`uvicorn` `cProfile`), bringing cumulative `run_asgi` CPU vs `49dee75` down **`7.02×`** (`0.856s → 0.122s`, `4.50×` fewer Python calls: `1.42M → 316k`); direct real-`uvicorn` reached **`797.9 req/s`, p50 `11.68 ms`, p95 `30.22 ms`, p99 `47.03 ms`**!
 
-## 1. Commits Landed on `ai-lab/fastapi-hardening` (`12` Total)
+## 1. Commits Landed on `ai-lab/fastapi-hardening` (`14` Total)
 | # | Commit | Summary | `git diff --stat` |
 | :---: | :--- | :--- | :--- |
 | 1 | `3dadebc` | `perf(di,routing)`: DI overrides fast path, lazy params, JSON Content-Type fast path, `_endpoint_context_cache` concurrency fix | `2 files, +194/-134` |
@@ -42,7 +43,9 @@
 | 9 | `965b14e` | `perf,fix(routing,sse)` (**PR #6**): single-stream SSE `receive_nowait` + zero-decode JSON SSE framing + ASGI 2.4 `ClientDisconnect` bare re-raise + `runner_finishing` guard + `_AsyncGeneratorStreamRunner` `__slots__`/direct iterator/zero-cycle reclaim + deferred `CapacityLimiter(1)` + finite-JSON fast path + 17 streaming tests | `3 files, +1,581/-102` |
 | 10 | `d41058d` | `perf(di,concurrency)` (**PR #7**): lazy `Response()` propagation via slotted `_SolvedDependencyBase` + `@dataclass(init=False)` `SolvedDependency` (100% `logfire` `dataclasses.replace` compat), single frozen `_DependantRuntimeCache` slot pre-wrapping `asynccontextmanager(call)`, lazy `_ParamFieldMeta`, `__slots__` CMs in `fastapi/concurrency.py`, + 17 DI semantic-lock tests | `6 files, +1,860/-132` |
 | 11 | `7b1058e` | `fix(routing,concurrency,compat,sse,middleware)` (**PR #8 + Round-2 Audit**): 5 PR #8 P0/P1 fixes (nested/diamond `include_router` startup/shutdown dedup, nested `AsyncExitStackMiddleware` scope restore, SSE `event`/`id`/`retry` validation, `_FrontendRouteGroup` `function_stack` teardown + auth-bypass guard, WS `BackgroundTasks` incl. `scope="function"` teardown) + 4 Round-2 Audit hazards (threadpool sync `yield` mid-`__enter__` cancel leak on AnyIO & raw `asyncio.Task.cancel`, decorated sync `yield`/streaming off-loop & `max_concurrency`, containerized/nested dataclass/`TypedDict`/`TypeAliasType`/PEP 563 `@computed_field` OpenAPI 3.1, multipart `UploadFile` on `Form()` `Json[list[...]]` 422 instead of 500) + 32 deterministic tests | `9 files, +3,061/-83` |
-| **12** | **`e4f19d6`** | **`perf(di,encoders,routing)` (PR #9)**: remove hot-loop `cast(Callable[..., Any], ...)`, single-entry stack validation via `_solve_dependant()` + all-12-attr mutation-guarded zero-input leaf fast path, rebuild-safe `_ParamModelPlan` cache with conservative `skip_extras` & 422 `error["input"]` backfill, exact-type leaf dispatch in `encoders.py` (18 leaf types), `_EffectiveRouteContext` additional `response_fields` annotation/alias/mode guard + 15 deterministic regression tests | **`5 files, +2,231/-159`** |
+| 12 | `e4f19d6` | `perf(di,encoders,routing)` (**PR #9**): remove hot-loop `cast(Callable[..., Any], ...)`, single-entry stack validation via `_solve_dependant()` + all-12-attr mutation-guarded zero-input leaf fast path, rebuild-safe `_ParamModelPlan` cache with conservative `skip_extras` & 422 `error["input"]` backfill, exact-type leaf dispatch in `encoders.py` (18 leaf types), `_EffectiveRouteContext` additional `response_fields` annotation/alias/mode guard + 15 deterministic regression tests | `5 files, +2,231/-159` |
+| 13 | `dbed49b` | `docs,bench(lab)`: archive 6 lab docs (`BASELINE`, `DECISIONS`, `HOURLY_BRIEF`, `MEMORY`, `ROADMAP`, `UPSTREAM_CANDIDATES`) and 4 real-`uvicorn` benchmark snapshots on lab branch | `10 files, +1,776` |
+| **14** | **`9b09db2`** | **`perf,fix(routing)` (PR #10)**: restore/pop `fastapi_inner_astack` & `fastapi_function_astack` in `request_response()`/`websocket_session()` (eliminating idle keep-alive `AsyncExitStack` retention from Top-10 `tracemalloc`), lock-synchronized version-cached `_AppDispatchState` on `APIRouter.app()` (O(1) static `APIRoute`/`Route` + dynamic prefix pruning + WebSocket skip + exact 405/priority/`_match_plan` parity + `_IncludedRouter` synthetic-scope & static-prefix hardening) + 17 deterministic tests | **`2 files, +2,136/-55`** |
 
 ## 2. PR #5 Results — 200-Route Realistic App (`49dee75` vs `99f7b0d`, Interleaved Back-to-Back)
 **Root Cause Eliminated**: Pre-PR #5 real-`uvicorn` `cProfile` proved **`56.0%` (`0.479s / 0.856s`) of total ASGI CPU** was spent in `_IncludedRouter._match()` (`34,355` `APIRoute.matches`, `35,994` `_restore_fastapi_scope_key`, `9,106` `_get_routes_version` tree walks). Post-PR #5, `_IncludedRouter._match()` **completely vanished from Top-25 cumtime and Top-15 tottime**!

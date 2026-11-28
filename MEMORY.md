@@ -14,7 +14,7 @@
 
 ## 2. Daemon & Environment Notes
 
-- **Heartbeat Daemon**: `62a8b3b2-4531-48fa-8f51-2bda91035b7c/task-2111` (`*/15 * * * *`, `IsDaemon: true`, silent no-op if nothing actionable)
+- **Heartbeat Daemon**: `62a8b3b2-4531-48fa-8f51-2bda91035b7c/task-2265` (`*/15 * * * *`, `IsDaemon: true`, silent no-op if nothing actionable)
 - **Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`)
 - **Remote Push Rule**: After every Coordinator `git commit`, run `git push github ai-lab/fastapi-hardening` (fork `hezhaoqian1/fastapi`). NEVER force push; NEVER push to `origin`.
 - **Virtual Environment**: `D:\oss-labs\fastapi\venv` (ignored by `.gitignore`; Python `3.13.15`; synced via `uv` with `--no-default-groups --group tests --extra all --frozen`)
@@ -135,3 +135,8 @@
   - **F6 [P2]** (`fastapi/dependencies/models.py:269-310`, `fastapi/routing.py:2353, 2368, 2375`): `_DependantRuntimeCache` stale on runtime mutation of `own_oauth_scopes`/`parent_oauth_scopes`/`security_scopes_param_name`/`dependencies` (validate tuple snapshots) + clear `_runtime_cache = None` after `copy.copy`.
   - **F7 [P2]** (`fastapi/_compat/v2.py:529-561`): `get_definitions()` emits spurious `M-Input` + orphan `M-Output` when a request input model appears on a response model only inside `Field(exclude=True)` -> add `exclude_excluded=True` for `flat_serialization_models`.
   - **Memory Category**: Confirmed **ZERO** unbounded cache growth or reference cycles across all caches (`_bare_model_type_adapter_cache`, `_endpoint_context_cache`, `_TrackedRouteList`, `_active_default_lifespans`, `_FASTAPI_MATCH_PLAN_KEY`, `AsyncExitStackMiddleware`, etc.).
+- **`dbed49b`** (`2026-11-28 23:16+08:00`) — `docs,bench(lab): archive lab brief, decisions, memory, roadmap, and real-uvicorn snapshots` (**Commit #13**) — archived 10 untracked lab docs & real-`uvicorn` JSON snapshots cleanly on `ai-lab/fastapi-hardening`.
+- **`9b09db2`** (`2026-11-29 00:17+08:00`) — `perf,fix(routing): add version-cached APIRouter.app() dispatch table and restore astack scope keys` (**PR #10 / Commit #14**)
+  - Files: `fastapi/routing.py`, `tests/lab/test_pr10_router_dispatch_and_astack_restore.py` (`2 files, +2,136/-55`).
+  - Pre-merge rigor: `DeepCoder` Improvement Worker caught & fixed 5 edge cases (`request_response` returning `None` sentinel, `_IncludedRouter._get_static_prefix` `"matches" in self.__dict__`, `_IncludedRouter._match` missing `"method"`, `_routes_version_lock` around cache commit, multi-method static early `break`), verified 15,840-req differential fuzzer `0 mismatches` + real-`uvicorn` `contextlib.py:486` eliminated from Top-10 `tracemalloc` & `APIRouter.app()` eliminated from Top-15 `cProfile`; fresh read-only `diff-reviewer` (`db69795b`) **`VERDICT: APPROVE`**.
+  - Gates: **5,657 passed, 41 skipped, 1 xfailed, 0 failed (109.82s)**; `ruff`/`ty`/`mypy` 0 errors. Local ready — push pending `gh auth refresh -h github.com`.
