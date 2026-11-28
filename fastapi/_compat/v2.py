@@ -1,5 +1,8 @@
+import math
 import re
 import threading
+import types
+import typing
 import warnings
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -7,6 +10,8 @@ from copy import copy
 from dataclasses import dataclass, is_dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
 from typing import (
@@ -18,11 +23,23 @@ from typing import (
     get_args,
     get_origin,
 )
+from uuid import UUID
 
+from annotated_types import Ge, Gt, Le, Lt, MaxLen, MinLen, MultipleOf
 from fastapi._compat import lenient_issubclass, shared
 from fastapi.openapi.constants import REF_TEMPLATE
 from fastapi.types import IncEx, ModelNameMap, UnionType
-from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, create_model
+from pydantic import (
+    AllowInfNan,
+    BaseModel,
+    ConfigDict,
+    FailFast,
+    Field,
+    RootModel,
+    Strict,
+    TypeAdapter,
+    create_model,
+)
 from pydantic import PydanticSchemaGenerationError as PydanticSchemaGenerationError
 from pydantic import PydanticUndefinedAnnotation as PydanticUndefinedAnnotation
 from pydantic import ValidationError as ValidationError
@@ -123,10 +140,274 @@ _bare_model_type_adapter_cache: OrderedDict[
 ] = OrderedDict()
 _bare_model_type_adapter_lock = threading.Lock()
 
+_SCALAR_TYPE_ADAPTER_CACHE_MAXSIZE = 2048
+_scalar_type_adapter_cache: OrderedDict[Any, TypeAdapter[Any]] = OrderedDict()
+_scalar_type_adapter_lock = threading.Lock()
+_NO_DEFAULT = object()
+_MAX_CACHEABLE_ANNOTATION_DEPTH = 3
+
+_CACHEABLE_SCALAR_TYPES = frozenset(
+    {
+        int,
+        str,
+        float,
+        bool,
+        bytes,
+        type(None),
+        UUID,
+        Decimal,
+        datetime,
+        date,
+        time,
+        timedelta,
+    }
+)
+
+
+def _typing_attr(name: str) -> Any:
+    return getattr(typing, name)
+
+
+_CACHEABLE_GENERIC_ALIAS_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        types.GenericAlias,
+        types.UnionType,
+        type(_typing_attr("Union")[int, str]),
+        type(_typing_attr("List")[int]),
+        type(_typing_attr("Tuple")[()]),
+    }
+)
+_UNCACHEABLE_CONFIG_KEYS = frozenset(
+    {"defer_build", "schema_generator", "json_encoders"}
+)
+_CACHEABLE_CONFIG_KEYS: frozenset[str] = (
+    frozenset(
+        getattr(ConfigDict, "__optional_keys__", frozenset())
+        | getattr(ConfigDict, "__required_keys__", frozenset())
+    )
+    - _UNCACHEABLE_CONFIG_KEYS
+)
+
 
 _ADAPTER_IGNORED_FIELD_ATTRS = frozenset(
     {"alias", "alias_priority", "validation_alias", "serialization_alias"}
 )
+
+
+def _canonicalize_cacheable_primitive(value: Any) -> Any:
+    value_type = type(value)
+    if value_type is type(None):
+        return (type(None), None)
+    if (
+        value_type is bool
+        or value_type is int
+        or value_type is str
+        or value_type is bytes
+    ):
+        return (value_type, value)
+    if value_type is float:
+        if not math.isfinite(value):
+            return None
+        return (float, value, math.copysign(1.0, value) < 0.0)
+    if value_type is Decimal:
+        if not value.is_finite():
+            return None
+        return (Decimal, str(value))
+    if value_type is UUID:
+        return (UUID, value)
+    # Deliberately reject datetime/time defaults (e.g. equal timestamps in
+    # different timezones share hash() yet emit different JSON Schema default
+    # strings), mutable values, and all subclasses.
+    return None
+
+
+def _canonicalize_cacheable_annotation(annotation: Any, depth: int = 0) -> Any:
+    if depth > _MAX_CACHEABLE_ANNOTATION_DEPTH:
+        return None
+    if annotation is Any:
+        return Any
+    ann_type = type(annotation)
+    if ann_type is type:
+        if annotation in _CACHEABLE_SCALAR_TYPES:
+            return annotation
+        return None
+    if type(ann_type) is not type or ann_type not in _CACHEABLE_GENERIC_ALIAS_TYPES:
+        return None
+    origin = get_origin(annotation)
+    if origin is None:
+        return None
+    args = get_args(annotation)
+    if origin is Union or origin is UnionType:
+        if not args:
+            return None
+        canon_args: list[Any] = []
+        for arg in args:
+            canon_arg = _canonicalize_cacheable_annotation(arg, depth + 1)
+            if canon_arg is None:
+                return None
+            canon_args.append(canon_arg)
+        return ("union", tuple(canon_args))
+    if origin is list or origin is set or origin is frozenset:
+        if len(args) != 1:
+            return None
+        canon_arg = _canonicalize_cacheable_annotation(args[0], depth + 1)
+        if canon_arg is None:
+            return None
+        return (origin, canon_arg)
+    if origin is dict:
+        if len(args) != 2:
+            return None
+        canon_key = _canonicalize_cacheable_annotation(args[0], depth + 1)
+        if canon_key is None:
+            return None
+        canon_val = _canonicalize_cacheable_annotation(args[1], depth + 1)
+        if canon_val is None:
+            return None
+        return (dict, canon_key, canon_val)
+    if origin is tuple:
+        if len(args) == 1 and type(args[0]) is tuple and len(args[0]) == 0:
+            return ("tuple_empty",)
+        if not args:
+            raw_args = getattr(annotation, "__args__", None)
+            if type(raw_args) is tuple and len(raw_args) == 0:
+                return ("tuple_empty",)
+            return None
+        if len(args) == 2 and args[1] is Ellipsis and args[0] is not Ellipsis:
+            canon_arg = _canonicalize_cacheable_annotation(args[0], depth + 1)
+            if canon_arg is None:
+                return None
+            return ("tuple_var", canon_arg)
+        if any(arg is Ellipsis for arg in args):
+            return None
+        canon_elems: list[Any] = []
+        for arg in args:
+            canon_arg = _canonicalize_cacheable_annotation(arg, depth + 1)
+            if canon_arg is None:
+                return None
+            canon_elems.append(canon_arg)
+        return ("tuple_fixed", tuple(canon_elems))
+    return None
+
+
+def _canonicalize_cacheable_default(attributes: dict[str, Any]) -> Any:
+    default_key: Any = _NO_DEFAULT
+    for attr, value in attributes.items():
+        if attr == "default":
+            canon_default = _canonicalize_cacheable_primitive(value)
+            if canon_default is None:
+                return None
+            default_key = canon_default
+            continue
+        if attr == "alias_priority":
+            if value is not None and type(value) is not int:
+                return None
+            continue
+        if attr in ("alias", "validation_alias", "serialization_alias"):
+            if value is not None and type(value) is not str:
+                return None
+            continue
+        if value is not _Attrs.get(attr):
+            return None
+    return default_key
+
+
+def _canonicalize_cacheable_metadata(
+    metadata: Sequence[Any],
+) -> tuple[Any, ...] | None:
+    if not metadata:
+        return ()
+    canon_items: list[Any] = []
+    for meta in metadata:
+        meta_type = type(meta)
+        if meta_type is Gt:
+            val = _canonicalize_cacheable_primitive(meta.gt)
+            if val is None:
+                return None
+            canon_items.append((Gt, val))
+        elif meta_type is Ge:
+            val = _canonicalize_cacheable_primitive(meta.ge)
+            if val is None:
+                return None
+            canon_items.append((Ge, val))
+        elif meta_type is Lt:
+            val = _canonicalize_cacheable_primitive(meta.lt)
+            if val is None:
+                return None
+            canon_items.append((Lt, val))
+        elif meta_type is Le:
+            val = _canonicalize_cacheable_primitive(meta.le)
+            if val is None:
+                return None
+            canon_items.append((Le, val))
+        elif meta_type is MultipleOf:
+            val = _canonicalize_cacheable_primitive(meta.multiple_of)
+            if val is None:
+                return None
+            canon_items.append((MultipleOf, val))
+        elif meta_type is MinLen:
+            if type(meta.min_length) is not int:
+                return None
+            canon_items.append((MinLen, meta.min_length))
+        elif meta_type is MaxLen:
+            if type(meta.max_length) is not int:
+                return None
+            canon_items.append((MaxLen, meta.max_length))
+        elif meta_type is Strict:
+            if type(meta.strict) is not bool:
+                return None
+            canon_items.append((Strict, meta.strict))
+        elif meta_type is AllowInfNan:
+            if type(meta.allow_inf_nan) is not bool:
+                return None
+            canon_items.append((AllowInfNan, meta.allow_inf_nan))
+        elif meta_type is FailFast:
+            if type(meta.fail_fast) is not bool:
+                return None
+            canon_items.append((FailFast, meta.fail_fast))
+        else:
+            return None
+    return tuple(canon_items)
+
+
+def _canonicalize_cacheable_config(
+    config: ConfigDict | None,
+) -> tuple[tuple[str, Any], ...] | None:
+    if config is None:
+        return ()
+    if type(config) is not dict:
+        return None
+    if not config:
+        return ()
+    canon_items: list[tuple[str, Any]] = []
+    for key, value in config.items():
+        if type(key) is not str or key not in _CACHEABLE_CONFIG_KEYS:
+            return None
+        canon_val = _canonicalize_cacheable_primitive(value)
+        if canon_val is None:
+            return None
+        canon_items.append((key, canon_val))
+    canon_items.sort(key=lambda pair: pair[0])
+    return tuple(canon_items)
+
+
+def _get_scalar_type_adapter_cache_key(
+    *,
+    config: ConfigDict | None,
+    field_dict: dict[str, Any],
+) -> tuple[Any, Any, tuple[Any, ...], tuple[tuple[str, Any], ...]] | None:
+    canon_annotation = _canonicalize_cacheable_annotation(field_dict["annotation"])
+    if canon_annotation is None:
+        return None
+    canon_default = _canonicalize_cacheable_default(field_dict["attributes"])
+    if canon_default is None:
+        return None
+    canon_metadata = _canonicalize_cacheable_metadata(field_dict["metadata"])
+    if canon_metadata is None:
+        return None
+    canon_config = _canonicalize_cacheable_config(config)
+    if canon_config is None:
+        return None
+    return (canon_annotation, canon_default, canon_metadata, canon_config)
 
 
 def _is_bare_field_attributes(attributes: dict[str, Any]) -> bool:
@@ -220,6 +501,21 @@ class ModelField:
                     _bare_model_type_adapter_cache.move_to_end(model_cls)
                     self._type_adapter: TypeAdapter[Any] = cached[1]
                     return
+        scalar_cache_key = (
+            None
+            if cacheable is not None
+            else _get_scalar_type_adapter_cache_key(
+                config=self.config,
+                field_dict=field_dict,
+            )
+        )
+        if scalar_cache_key is not None:
+            with _scalar_type_adapter_lock:
+                cached_scalar = _scalar_type_adapter_cache.get(scalar_cache_key)
+                if cached_scalar is not None:
+                    _scalar_type_adapter_cache.move_to_end(scalar_cache_key)
+                    self._type_adapter = cached_scalar
+                    return
         with warnings.catch_warnings():
             # Pydantic >= 2.12.0 warns about field specific metadata that is unused
             # (e.g. `TypeAdapter(Annotated[int, Field(alias='b')])`). In some cases, we
@@ -246,9 +542,14 @@ class ModelField:
                     # the old field info metadata and only the rest of the attributes
                     Field(**adapter_attrs),
                 )
+                adapter_config = (
+                    (self.config.copy() if self.config else None)
+                    if scalar_cache_key is not None
+                    else self.config
+                )
                 self._type_adapter = TypeAdapter(
                     cast(Any, Annotated[annotated_args]),  # ty: ignore[invalid-type-form]
-                    config=self.config,
+                    config=adapter_config,
                 )
         if cacheable is not None:
             model_cls, current_schema = cacheable
@@ -263,6 +564,22 @@ class ModelField:
                     > _BARE_TYPE_ADAPTER_CACHE_MAXSIZE
                 ):
                     _bare_model_type_adapter_cache.popitem(last=False)
+        elif (
+            scalar_cache_key is not None
+            and getattr(self._type_adapter, "pydantic_complete", False) is True
+        ):
+            with _scalar_type_adapter_lock:
+                existing_scalar = _scalar_type_adapter_cache.get(scalar_cache_key)
+                if existing_scalar is not None:
+                    _scalar_type_adapter_cache.move_to_end(scalar_cache_key)
+                    self._type_adapter = existing_scalar
+                else:
+                    _scalar_type_adapter_cache[scalar_cache_key] = self._type_adapter
+                    if (
+                        len(_scalar_type_adapter_cache)
+                        > _SCALAR_TYPE_ADAPTER_CACHE_MAXSIZE
+                    ):
+                        _scalar_type_adapter_cache.popitem(last=False)
 
     def get_default(self) -> Any:
         if self.field_info.is_required():
@@ -508,6 +825,22 @@ def get_schema_from_model_field(
     return json_schema
 
 
+def _copy_json_schema_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _copy_json_schema_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_json_schema_value(item) for item in value]
+    if type(value) is tuple:
+        return tuple(_copy_json_schema_value(item) for item in value)
+    if isinstance(value, set):
+        return {_copy_json_schema_value(item) for item in value}
+    return value
+
+
+def _copy_json_schema(schema: JsonSchemaValue) -> JsonSchemaValue:
+    return {k: _copy_json_schema_value(v) for k, v in schema.items()}
+
+
 def get_definitions(
     *,
     fields: Sequence[ModelField],
@@ -559,19 +892,51 @@ def get_definitions(
     unique_flat_model_fields = (
         flat_validation_model_fields + flat_serialization_model_fields
     )
-    inputs = [
-        (
-            field,
-            (
-                field.mode
-                if (separate_input_output_schemas or _has_computed_fields(field))
-                else "validation"
-            ),
-            field._type_adapter.core_schema,
-        )
-        for field in list(fields) + list(unique_flat_model_fields)
-    ]
-    field_mapping, definitions = schema_generator.generate_definitions(inputs=inputs)
+    dedup_inputs: list[
+        tuple[ModelField, Literal["validation", "serialization"], CoreSchema]
+    ] = []
+    seen_inputs: dict[
+        tuple[Literal["validation", "serialization"], int], ModelField
+    ] = {}
+    aliased_fields: list[
+        tuple[ModelField, Literal["validation", "serialization"], ModelField]
+    ] = []
+    for field in fields:
+        if separate_input_output_schemas or field.mode == "validation":
+            effective_mode: Literal["validation", "serialization"] = field.mode
+        else:
+            effective_mode = (
+                "serialization" if _has_computed_fields(field) else "validation"
+            )
+        core_schema = field._type_adapter.core_schema
+        dedup_key = (effective_mode, id(core_schema))
+        rep = seen_inputs.get(dedup_key)
+        if rep is None:
+            seen_inputs[dedup_key] = field
+            dedup_inputs.append((field, effective_mode, core_schema))
+        elif field is not rep:
+            aliased_fields.append((field, effective_mode, rep))
+    for field in unique_flat_model_fields:
+        if separate_input_output_schemas or field.mode == "validation":
+            effective_mode = field.mode
+        else:
+            effective_mode = (
+                "serialization" if _has_computed_fields(field) else "validation"
+            )
+        core_schema = field._type_adapter.core_schema
+        dedup_key = (effective_mode, id(core_schema))
+        if dedup_key not in seen_inputs:
+            seen_inputs[dedup_key] = field
+            dedup_inputs.append((field, effective_mode, core_schema))
+    field_mapping, definitions = schema_generator.generate_definitions(
+        inputs=dedup_inputs
+    )
+    for field, effective_mode, rep in aliased_fields:
+        field_key = (field, effective_mode)
+        if field_key not in field_mapping:
+            field_mapping[field_key] = _copy_json_schema(
+                field_mapping[(rep, effective_mode)]
+            )
     for item_def in cast(dict[str, dict[str, Any]], definitions).values():
         if "description" in item_def:
             item_description = cast(str, item_def["description"]).split("\f")[0]
