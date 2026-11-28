@@ -73,7 +73,6 @@ from fastapi.dependencies.models import (
     _get_dependant_runtime_cache,
     _impartial,
     _is_async_gen_callable,
-    _is_coroutine_callable,
     _is_gen_callable,
     _unwrapped_call,
     _UsesScopesCache,
@@ -401,10 +400,11 @@ def get_dependant(
             )
             dependant.dependencies.append(sub_dependant)
             continue
-        if add_non_field_param_to_dependency(
+        if _add_non_field_param_to_dependency(
             param_name=param_name,
             type_annotation=param_details.type_annotation,
             dependant=dependant,
+            bypass_scope_version=True,
         ):
             assert param_details.field is None, (
                 f"Cannot specify multiple FastAPI annotations for {param_name!r}"
@@ -418,8 +418,12 @@ def get_dependant(
     return dependant
 
 
-def add_non_field_param_to_dependency(
-    *, param_name: str, type_annotation: Any, dependant: Dependant
+def _add_non_field_param_to_dependency(
+    *,
+    param_name: str,
+    type_annotation: Any,
+    dependant: Dependant,
+    bypass_scope_version: bool = False,
 ) -> bool | None:
     if lenient_issubclass(type_annotation, Request):
         dependant.request_param_name = param_name
@@ -437,9 +441,22 @@ def add_non_field_param_to_dependency(
         dependant.background_tasks_param_name = param_name
         return True
     elif lenient_issubclass(type_annotation, SecurityScopes):
-        dependant.security_scopes_param_name = param_name
+        if bypass_scope_version:
+            object.__setattr__(dependant, "security_scopes_param_name", param_name)
+        else:
+            dependant.security_scopes_param_name = param_name
         return True
     return None
+
+
+def add_non_field_param_to_dependency(
+    *, param_name: str, type_annotation: Any, dependant: Dependant
+) -> bool | None:
+    return _add_non_field_param_to_dependency(
+        param_name=param_name,
+        type_annotation=type_annotation,
+        dependant=dependant,
+    )
 
 
 @dataclass
@@ -778,6 +795,39 @@ class SolvedDependency(_SolvedDependencyBase):
         return self.__class__(**params)
 
 
+_MISSING: Any = object()
+
+
+def _overrides_unchanged(overrides: Any, snap: dict[Any, Any]) -> bool:
+    if len(overrides) != len(snap):
+        return False
+    for k, v in snap.items():
+        if overrides.get(k, _MISSING) is not v:
+            return False
+    return True
+
+
+def _reset_override_state(
+    solve_state: list[Any],
+    overrides: Any,
+    dependency_cache: dict[DependencyCacheKey, Any],
+) -> dict[Any, Any]:
+    snap: dict[Any, Any] = (
+        overrides.copy() if type(overrides) is dict else dict(overrides)
+    )
+    solve_state[1] = snap
+    solve_state[2] = set()
+    solve_state[3] = {}
+    solve_state[4] = False
+    if dependency_cache:
+        skip_keys: set[DependencyCacheKey] | None = solve_state[0]
+        if skip_keys is None:
+            solve_state[0] = set(dependency_cache)
+        else:
+            skip_keys.update(dependency_cache)
+    return snap
+
+
 async def _solve_dependant(
     *,
     request: Request | WebSocket,
@@ -792,125 +842,203 @@ async def _solve_dependant(
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
     call_stack: tuple[Callable[..., Any], ...],
+    solve_state: list[Any],
 ) -> tuple[
     dict[str, Any] | None,
     list[Any] | None,
     StarletteBackgroundTasks | None,
     Response | None,
+    bool,
 ]:
     values: dict[str, Any] | None = None
     errors: list[Any] | None = None
+    subtree_cacheable = True
     for sub_dependant in dependant.dependencies:
         call = sub_dependant.call
         assert call is not None
-        use_sub_dependant = sub_dependant
-        next_call_stack = call_stack
-        if overrides:
-            if call in overrides:
-                call = overrides[call]
-                _check_dependency_cycle(call, call_stack)
-                assert sub_dependant.path is not None
-                use_sub_dependant = get_dependant(
-                    path=sub_dependant.path,
-                    call=call,
-                    name=sub_dependant.name,
-                    own_oauth_scopes=sub_dependant.own_oauth_scopes,
-                    parent_oauth_scopes=sub_dependant.parent_oauth_scopes,
-                    scope=sub_dependant.scope,
-                    concurrency=sub_dependant.concurrency,
-                )
-            else:
-                _check_dependency_cycle(call, call_stack)
-            next_call_stack = (*call_stack, call)
+        if not sub_dependant.use_cache:
+            subtree_cacheable = False
 
-        if use_sub_dependant is sub_dependant:
-            sub_rt = _get_dependant_runtime_cache(
+        if not overrides:
+            if solve_state[1] is not None:
+                solve_state[1] = None
+                solve_state[2] = None
+                solve_state[3] = None
+                solve_state[4] = False
+                if dependency_cache:
+                    skip_keys: set[DependencyCacheKey] | None = solve_state[0]
+                    if skip_keys is None:
+                        solve_state[0] = set(dependency_cache)
+                    else:
+                        skip_keys.update(dependency_cache)
+
+            use_sub_dependant = sub_dependant
+            exec_call = call
+            next_call_stack = call_stack
+            use_sub_rt = _get_dependant_runtime_cache(
                 dependant=sub_dependant,
                 uses_scopes_cache=uses_scopes_cache,
             )
-            if sub_rt.has_no_inputs and not (
-                sub_dependant.dependencies
-                or sub_dependant.path_params
-                or sub_dependant.query_params
-                or sub_dependant.header_params
-                or sub_dependant.cookie_params
-                or sub_dependant.body_params
-                or sub_dependant.request_param_name
-                or sub_dependant.websocket_param_name
-                or sub_dependant.http_connection_param_name
-                or sub_dependant.response_param_name
-                or sub_dependant.background_tasks_param_name
-                or sub_dependant.security_scopes_param_name
+            sub_dependant_cache_key = use_sub_rt.cache_key
+            if (
+                sub_dependant.use_cache
+                and dependency_cache
+                and (
+                    (skip_keys := solve_state[0]) is None
+                    or sub_dependant_cache_key not in skip_keys
+                )
+                and sub_dependant_cache_key in dependency_cache
             ):
-                sub_values: dict[str, Any] | None = None
-            else:
-                (
-                    sub_values,
-                    sub_errors,
-                    background_tasks,
-                    response,
-                ) = await _solve_dependant(
-                    request=request,
-                    dependant=sub_dependant,
-                    body=body,
-                    background_tasks=background_tasks,
-                    response=response,
-                    overrides=overrides,
-                    dependency_cache=dependency_cache,
-                    request_astack=request_astack,
-                    function_astack=function_astack,
-                    embed_body_fields=embed_body_fields,
-                    uses_scopes_cache=uses_scopes_cache,
-                    call_stack=next_call_stack,
-                )
-                if sub_errors:
-                    if errors is None:
-                        errors = sub_errors
+                if sub_dependant.name is not None:
+                    cached_val = dependency_cache[sub_dependant_cache_key]
+                    if values is None:
+                        values = {sub_dependant.name: cached_val}
                     else:
-                        errors.extend(sub_errors)
-                    continue
-            sub_dependant_cache_key = sub_rt.cache_key
-            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
-                solved = dependency_cache[sub_dependant_cache_key]
-            elif sub_rt.call_kind >= _CALL_GEN:
-                use_astack = (
-                    function_astack
-                    if sub_dependant.scope == "function"
-                    else request_astack
-                )
-                solved = await _solve_generator(
-                    request=request,
-                    dependant=sub_dependant,
-                    stack=use_astack,
-                    sub_values=sub_values if sub_values is not None else {},
-                    _runtime_cache=sub_rt,
-                )
-            elif sub_rt.call_kind == _CALL_CORO:
-                if sub_dependant.concurrency is None:
-                    solved = await (call(**sub_values) if sub_values else call())
-                else:
-                    async with sub_dependant.concurrency.get_semaphore():
-                        solved = await (call(**sub_values) if sub_values else call())
+                        values[sub_dependant.name] = cached_val
+                continue
+            ovr_branch = False
+            snap_at_entry: dict[Any, Any] | None = None
+            v_key: Any = None
+        else:
+            if solve_state[1] is None:
+                snap = _reset_override_state(solve_state, overrides, dependency_cache)
             else:
-                if sub_dependant.concurrency is None:
-                    solved = (
-                        await run_in_threadpool(call, **sub_values)
-                        if sub_values
-                        else await run_in_threadpool(call)
+                snap = solve_state[1]
+            ovr_memo_key: tuple[Any, ...] | None = None
+
+            if call in overrides:
+                exec_call = overrides[call]
+                if snap.get(call, _MISSING) is not exec_call:
+                    snap = _reset_override_state(
+                        solve_state, overrides, dependency_cache
                     )
+                _check_dependency_cycle(exec_call, call_stack)
+                assert sub_dependant.path is not None
+                resolved_overrides = solve_state[3]
+                assert resolved_overrides is not None
+                ovr_memo_key = (
+                    id(call),
+                    id(exec_call),
+                    sub_dependant.path,
+                    sub_dependant.scope,
+                    tuple(sub_dependant.own_oauth_scopes)
+                    if sub_dependant.own_oauth_scopes
+                    else (),
+                    tuple(sub_dependant.parent_oauth_scopes)
+                    if sub_dependant.parent_oauth_scopes
+                    else (),
+                    sub_dependant.concurrency,
+                )
+                cached_ovr_dep = resolved_overrides.get(ovr_memo_key)
+                if cached_ovr_dep is None:
+                    cached_ovr_dep = get_dependant(
+                        path=sub_dependant.path,
+                        call=exec_call,
+                        name=sub_dependant.name,
+                        own_oauth_scopes=sub_dependant.own_oauth_scopes,
+                        parent_oauth_scopes=sub_dependant.parent_oauth_scopes,
+                        scope=sub_dependant.scope,
+                        concurrency=sub_dependant.concurrency,
+                    )
+                    resolved_overrides[ovr_memo_key] = cached_ovr_dep
+                use_sub_dependant = cached_ovr_dep
+                if uses_scopes_cache is None:
+                    uses_scopes_cache = {}
+                use_sub_rt = _get_dependant_runtime_cache(
+                    dependant=use_sub_dependant,
+                    uses_scopes_cache=uses_scopes_cache,
+                )
+                raw_cache_key = use_sub_rt.cache_key
+                computed_scope = (
+                    _get_computed_scope(dependant=sub_dependant) or raw_cache_key[2]
+                )
+                sub_dependant_cache_key = (
+                    sub_dependant.call,
+                    raw_cache_key[1],
+                    computed_scope,
+                )
+                sub_oauth_scopes = use_sub_rt.oauth_scopes
+                v_key = (
+                    (sub_dependant_cache_key, sub_oauth_scopes)
+                    if (sub_oauth_scopes and not sub_dependant_cache_key[1])
+                    else sub_dependant_cache_key
+                )
+            else:
+                exec_call = call
+                if call in snap:
+                    snap = _reset_override_state(
+                        solve_state, overrides, dependency_cache
+                    )
+                _check_dependency_cycle(exec_call, call_stack)
+                use_sub_dependant = sub_dependant
+                use_sub_rt = _get_dependant_runtime_cache(
+                    dependant=sub_dependant,
+                    uses_scopes_cache=uses_scopes_cache,
+                )
+                sub_dependant_cache_key = use_sub_rt.cache_key
+                sub_oauth_scopes = use_sub_rt.oauth_scopes
+                v_key = (
+                    (sub_dependant_cache_key, sub_oauth_scopes)
+                    if (sub_oauth_scopes and not sub_dependant_cache_key[1])
+                    else sub_dependant_cache_key
+                )
+            next_call_stack = (*call_stack, exec_call)
+
+            if (
+                sub_dependant.use_cache
+                and (ovr_verified := solve_state[2]) is not None
+                and v_key in ovr_verified
+                and sub_dependant_cache_key in dependency_cache
+            ):
+                if solve_state[4]:
+                    if _overrides_unchanged(overrides, snap):
+                        solve_state[4] = False
+                        if sub_dependant.name is not None:
+                            cached_val = dependency_cache[sub_dependant_cache_key]
+                            if values is None:
+                                values = {sub_dependant.name: cached_val}
+                            else:
+                                values[sub_dependant.name] = cached_val
+                        continue
+                    snap = _reset_override_state(
+                        solve_state, overrides, dependency_cache
+                    )
+                    if ovr_memo_key is not None:
+                        solve_state[3] = {ovr_memo_key: use_sub_dependant}
                 else:
-                    async with sub_dependant.concurrency.get_semaphore():
-                        solved = (
-                            await run_in_threadpool(call, **sub_values)
-                            if sub_values
-                            else await run_in_threadpool(call)
-                        )
+                    if sub_dependant.name is not None:
+                        cached_val = dependency_cache[sub_dependant_cache_key]
+                        if values is None:
+                            values = {sub_dependant.name: cached_val}
+                        else:
+                            values[sub_dependant.name] = cached_val
+                    continue
+            snap_at_entry = snap
+            ovr_branch = True
+
+        if use_sub_rt.has_no_inputs and not (
+            use_sub_dependant.dependencies
+            or use_sub_dependant.path_params
+            or use_sub_dependant.query_params
+            or use_sub_dependant.header_params
+            or use_sub_dependant.cookie_params
+            or use_sub_dependant.body_params
+            or use_sub_dependant.request_param_name
+            or use_sub_dependant.websocket_param_name
+            or use_sub_dependant.http_connection_param_name
+            or use_sub_dependant.response_param_name
+            or use_sub_dependant.background_tasks_param_name
+            or use_sub_dependant.security_scopes_param_name
+        ):
+            sub_values: dict[str, Any] | None = None
+            sub_cacheable = True
         else:
             (
                 sub_values,
                 sub_errors,
                 background_tasks,
                 response,
+                sub_cacheable,
             ) = await _solve_dependant(
                 request=request,
                 dependant=use_sub_dependant,
@@ -924,6 +1052,7 @@ async def _solve_dependant(
                 embed_body_fields=embed_body_fields,
                 uses_scopes_cache=uses_scopes_cache,
                 call_stack=next_call_stack,
+                solve_state=solve_state,
             )
             if sub_errors:
                 if errors is None:
@@ -931,53 +1060,61 @@ async def _solve_dependant(
                 else:
                     errors.extend(sub_errors)
                 continue
-            if uses_scopes_cache is None:
-                uses_scopes_cache = {}
-            raw_cache_key = _get_cache_key(
-                dependant=use_sub_dependant,
-                uses_scopes_cache=uses_scopes_cache,
-            )
-            sub_dependant_cache_key = (
-                sub_dependant.call,
-                raw_cache_key[1],
-                raw_cache_key[2],
-            )
-            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
-                solved = dependency_cache[sub_dependant_cache_key]
-            elif _is_gen_callable(use_sub_dependant.call) or _is_async_gen_callable(
-                use_sub_dependant.call
-            ):
-                use_astack = (
-                    function_astack
-                    if sub_dependant.scope == "function"
-                    else request_astack
-                )
-                solved = await _solve_generator(
-                    request=request,
-                    dependant=use_sub_dependant,
-                    stack=use_astack,
-                    sub_values=sub_values if sub_values is not None else {},
-                )
-            elif _is_coroutine_callable(use_sub_dependant.call):
-                if use_sub_dependant.concurrency is None:
-                    solved = await (call(**sub_values) if sub_values else call())
-                else:
-                    async with use_sub_dependant.concurrency.get_semaphore():
-                        solved = await (call(**sub_values) if sub_values else call())
+
+        if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
+            solved = dependency_cache[sub_dependant_cache_key]
+        elif use_sub_rt.call_kind == _CALL_CORO:
+            solve_state[4] = True
+            if use_sub_dependant.concurrency is None:
+                solved = await (exec_call(**sub_values) if sub_values else exec_call())
             else:
-                if use_sub_dependant.concurrency is None:
-                    solved = (
-                        await run_in_threadpool(call, **sub_values)
-                        if sub_values
-                        else await run_in_threadpool(call)
+                async with use_sub_dependant.concurrency.get_semaphore():
+                    solved = await (
+                        exec_call(**sub_values) if sub_values else exec_call()
                     )
-                else:
-                    async with use_sub_dependant.concurrency.get_semaphore():
-                        solved = (
-                            await run_in_threadpool(call, **sub_values)
-                            if sub_values
-                            else await run_in_threadpool(call)
-                        )
+        elif use_sub_rt.call_kind >= _CALL_GEN:
+            use_astack = (
+                function_astack if sub_dependant.scope == "function" else request_astack
+            )
+            solve_state[4] = True
+            solved = await _solve_generator(
+                request=request,
+                dependant=use_sub_dependant,
+                stack=use_astack,
+                sub_values=sub_values if sub_values is not None else {},
+                _runtime_cache=use_sub_rt,
+            )
+        else:
+            solve_state[4] = True
+            if use_sub_dependant.concurrency is None:
+                solved = (
+                    await run_in_threadpool(exec_call, **sub_values)
+                    if sub_values
+                    else await run_in_threadpool(exec_call)
+                )
+            else:
+                async with use_sub_dependant.concurrency.get_semaphore():
+                    solved = (
+                        await run_in_threadpool(exec_call, **sub_values)
+                        if sub_values
+                        else await run_in_threadpool(exec_call)
+                    )
+
+        if not sub_cacheable:
+            subtree_cacheable = False
+            skip_keys = solve_state[0]
+            if skip_keys is None:
+                solve_state[0] = {sub_dependant_cache_key}
+            else:
+                skip_keys.add(sub_dependant_cache_key)
+        elif (
+            ovr_branch
+            and sub_dependant.use_cache
+            and solve_state[1] is snap_at_entry
+            and solve_state[2] is not None
+        ):
+            solve_state[2].add(v_key)
+
         if sub_dependant.name is not None:
             if values is None:
                 values = {sub_dependant.name: solved}
@@ -986,6 +1123,7 @@ async def _solve_dependant(
         if sub_dependant_cache_key not in dependency_cache:
             dependency_cache[sub_dependant_cache_key] = solved
     if dependant.path_params:
+        solve_state[4] = True
         path_values, path_errors = request_params_to_args(
             dependant.path_params, request.path_params
         )
@@ -1000,6 +1138,7 @@ async def _solve_dependant(
             else:
                 errors.extend(path_errors)
     if dependant.query_params:
+        solve_state[4] = True
         query_values, query_errors = request_params_to_args(
             dependant.query_params,
             request.query_params,
@@ -1015,6 +1154,7 @@ async def _solve_dependant(
             else:
                 errors.extend(query_errors)
     if dependant.header_params:
+        solve_state[4] = True
         header_values, header_errors = request_params_to_args(
             dependant.header_params,
             request.headers,
@@ -1030,6 +1170,7 @@ async def _solve_dependant(
             else:
                 errors.extend(header_errors)
     if dependant.cookie_params:
+        solve_state[4] = True
         cookie_values, cookie_errors = request_params_to_args(
             dependant.cookie_params,
             request.cookies,
@@ -1045,6 +1186,7 @@ async def _solve_dependant(
             else:
                 errors.extend(cookie_errors)
     if dependant.body_params:
+        solve_state[4] = True
         (
             body_values,
             body_errors,
@@ -1097,7 +1239,7 @@ async def _solve_dependant(
         values[dependant.security_scopes_param_name] = SecurityScopes(
             scopes=list(rt.oauth_scopes)
         )
-    return values, errors, background_tasks, response
+    return values, errors, background_tasks, response, subtree_cacheable
 
 
 async def solve_dependencies(
@@ -1131,7 +1273,14 @@ async def solve_dependencies(
         if dependency_overrides_provider and dependant.dependencies
         else None
     )
-    values, errors, background_tasks, response = await _solve_dependant(
+    solve_state: list[Any] = [
+        set(dependency_cache) if dependency_cache else None,
+        None,
+        None,
+        None,
+        False,
+    ]
+    values, errors, background_tasks, response, _ = await _solve_dependant(
         request=request,
         dependant=dependant,
         body=body,
@@ -1144,6 +1293,7 @@ async def solve_dependencies(
         embed_body_fields=embed_body_fields,
         uses_scopes_cache=_uses_scopes_cache,
         call_stack=_call_stack,
+        solve_state=solve_state,
     )
     return SolvedDependency(
         values=values if values is not None else {},

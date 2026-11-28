@@ -2,6 +2,7 @@ import inspect
 import sys
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from typing import Any, Literal
@@ -38,6 +39,11 @@ _CALL_CORO = 1
 _CALL_GEN = 2
 _CALL_ASYNC_GEN = 3
 
+_DEPENDANT_SCOPE_VERSION: int = 0
+_SCOPE_MUTATION_ATTRS: frozenset[str] = frozenset(
+    {"call", "dependencies", "own_oauth_scopes", "security_scopes_param_name"}
+)
+
 
 @dataclass(frozen=True, slots=True)
 class _DependantRuntimeCache:
@@ -49,9 +55,14 @@ class _DependantRuntimeCache:
     cache_key: DependencyCacheKey
     scope: Literal["function", "request"] | None
     has_no_inputs: bool
+    own_oauth_scopes_copy: list[str] | None
+    parent_oauth_scopes_copy: list[str] | None
+    security_scopes_param_name: str | None
+    dependencies_snapshot: tuple["Dependant", ...] | None
+    scope_version: int
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, init=False)
 class Dependant:
     path_params: list[ModelField] = field(default_factory=list)
     query_params: list[ModelField] = field(default_factory=list)
@@ -76,6 +87,207 @@ class Dependant:
     _runtime_cache: _DependantRuntimeCache | None = field(
         default=None, init=False, repr=False, compare=False
     )
+
+    def __init__(
+        self,
+        path_params: list[ModelField] | None = None,
+        query_params: list[ModelField] | None = None,
+        header_params: list[ModelField] | None = None,
+        cookie_params: list[ModelField] | None = None,
+        body_params: list[ModelField] | None = None,
+        dependencies: list["Dependant"] | None = None,
+        name: str | None = None,
+        call: Callable[..., Any] | None = None,
+        request_param_name: str | None = None,
+        websocket_param_name: str | None = None,
+        http_connection_param_name: str | None = None,
+        response_param_name: str | None = None,
+        background_tasks_param_name: str | None = None,
+        security_scopes_param_name: str | None = None,
+        own_oauth_scopes: list[str] | None = None,
+        parent_oauth_scopes: list[str] | None = None,
+        use_cache: bool = True,
+        path: str | None = None,
+        scope: Literal["function", "request"] | None = None,
+        concurrency: _DependencyConcurrency | None = None,
+    ) -> None:
+        _set = object.__setattr__
+        _set(self, "path_params", [] if path_params is None else path_params)
+        _set(self, "query_params", [] if query_params is None else query_params)
+        _set(self, "header_params", [] if header_params is None else header_params)
+        _set(self, "cookie_params", [] if cookie_params is None else cookie_params)
+        _set(self, "body_params", [] if body_params is None else body_params)
+        _set(self, "dependencies", [] if dependencies is None else dependencies)
+        _set(self, "name", name)
+        _set(self, "call", call)
+        _set(self, "request_param_name", request_param_name)
+        _set(self, "websocket_param_name", websocket_param_name)
+        _set(self, "http_connection_param_name", http_connection_param_name)
+        _set(self, "response_param_name", response_param_name)
+        _set(self, "background_tasks_param_name", background_tasks_param_name)
+        _set(self, "security_scopes_param_name", security_scopes_param_name)
+        _set(self, "own_oauth_scopes", own_oauth_scopes)
+        _set(self, "parent_oauth_scopes", parent_oauth_scopes)
+        _set(self, "use_cache", use_cache)
+        _set(self, "path", path)
+        _set(self, "scope", scope)
+        _set(self, "concurrency", concurrency)
+        _set(self, "_runtime_cache", None)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        global _DEPENDANT_SCOPE_VERSION
+        object.__setattr__(self, name, value)
+        if name in _SCOPE_MUTATION_ATTRS:
+            _DEPENDANT_SCOPE_VERSION += 1
+
+    def __copy__(self) -> "Dependant":
+        cls = type(self)
+        copied = cls.__new__(cls)
+        _set = object.__setattr__
+        if cls is Dependant:
+            _set(copied, "path_params", self.path_params)
+            _set(copied, "query_params", self.query_params)
+            _set(copied, "header_params", self.header_params)
+            _set(copied, "cookie_params", self.cookie_params)
+            _set(copied, "body_params", self.body_params)
+            _set(copied, "dependencies", self.dependencies)
+            _set(copied, "name", self.name)
+            _set(copied, "call", self.call)
+            _set(copied, "request_param_name", self.request_param_name)
+            _set(copied, "websocket_param_name", self.websocket_param_name)
+            _set(copied, "http_connection_param_name", self.http_connection_param_name)
+            _set(copied, "response_param_name", self.response_param_name)
+            _set(
+                copied,
+                "background_tasks_param_name",
+                self.background_tasks_param_name,
+            )
+            _set(
+                copied,
+                "security_scopes_param_name",
+                self.security_scopes_param_name,
+            )
+            _set(copied, "own_oauth_scopes", self.own_oauth_scopes)
+            _set(copied, "parent_oauth_scopes", self.parent_oauth_scopes)
+            _set(copied, "use_cache", self.use_cache)
+            _set(copied, "path", self.path)
+            _set(copied, "scope", self.scope)
+            _set(copied, "concurrency", self.concurrency)
+            _set(copied, "_runtime_cache", None)
+            return copied
+        for base in cls.__mro__:
+            slots = base.__dict__.get("__slots__")
+            if not slots:
+                continue
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                if slot == "_runtime_cache":
+                    _set(copied, "_runtime_cache", None)
+                    continue
+                attr_name = (
+                    f"_{base.__name__.lstrip('_')}{slot}"
+                    if slot.startswith("__") and not slot.endswith("__")
+                    else slot
+                )
+                try:
+                    value = object.__getattribute__(self, attr_name)
+                except AttributeError:
+                    continue
+                _set(copied, attr_name, value)
+        try:
+            self_dict = object.__getattribute__(self, "__dict__")
+        except AttributeError:
+            self_dict = None
+        if self_dict is not None:
+            copied.__dict__.update(self_dict)
+        _set(copied, "_runtime_cache", None)
+        return copied
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Dependant":
+        cls = type(self)
+        copied = cls.__new__(cls)
+        memo[id(self)] = copied
+        _set = object.__setattr__
+        if cls is Dependant:
+            _set(copied, "path_params", deepcopy(self.path_params, memo))
+            _set(copied, "query_params", deepcopy(self.query_params, memo))
+            _set(copied, "header_params", deepcopy(self.header_params, memo))
+            _set(copied, "cookie_params", deepcopy(self.cookie_params, memo))
+            _set(copied, "body_params", deepcopy(self.body_params, memo))
+            _set(copied, "dependencies", deepcopy(self.dependencies, memo))
+            _set(copied, "name", deepcopy(self.name, memo))
+            _set(copied, "call", deepcopy(self.call, memo))
+            _set(copied, "request_param_name", deepcopy(self.request_param_name, memo))
+            _set(
+                copied,
+                "websocket_param_name",
+                deepcopy(self.websocket_param_name, memo),
+            )
+            _set(
+                copied,
+                "http_connection_param_name",
+                deepcopy(self.http_connection_param_name, memo),
+            )
+            _set(
+                copied,
+                "response_param_name",
+                deepcopy(self.response_param_name, memo),
+            )
+            _set(
+                copied,
+                "background_tasks_param_name",
+                deepcopy(self.background_tasks_param_name, memo),
+            )
+            _set(
+                copied,
+                "security_scopes_param_name",
+                deepcopy(self.security_scopes_param_name, memo),
+            )
+            _set(copied, "own_oauth_scopes", deepcopy(self.own_oauth_scopes, memo))
+            _set(
+                copied,
+                "parent_oauth_scopes",
+                deepcopy(self.parent_oauth_scopes, memo),
+            )
+            _set(copied, "use_cache", deepcopy(self.use_cache, memo))
+            _set(copied, "path", deepcopy(self.path, memo))
+            _set(copied, "scope", deepcopy(self.scope, memo))
+            _set(copied, "concurrency", deepcopy(self.concurrency, memo))
+            _set(copied, "_runtime_cache", None)
+            return copied
+        for base in cls.__mro__:
+            slots = base.__dict__.get("__slots__")
+            if not slots:
+                continue
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                if slot == "_runtime_cache":
+                    _set(copied, "_runtime_cache", None)
+                    continue
+                attr_name = (
+                    f"_{base.__name__.lstrip('_')}{slot}"
+                    if slot.startswith("__") and not slot.endswith("__")
+                    else slot
+                )
+                try:
+                    value = object.__getattribute__(self, attr_name)
+                except AttributeError:
+                    continue
+                _set(copied, attr_name, deepcopy(value, memo))
+        try:
+            self_dict = object.__getattribute__(self, "__dict__")
+        except AttributeError:
+            self_dict = None
+        if self_dict is not None:
+            copied.__dict__.update(deepcopy(self_dict, memo))
+        _set(copied, "_runtime_cache", None)
+        return copied
 
 
 _UsesScopesCache = dict[int, tuple[Dependant, bool]]
@@ -274,7 +486,39 @@ def _get_dependant_runtime_cache(
 ) -> _DependantRuntimeCache:
     call = dependant.call
     cached = dependant._runtime_cache
-    if cached is not None and cached.call is call and cached.scope == dependant.scope:
+    if (
+        cached is not None
+        and cached.call is call
+        and cached.scope == dependant.scope
+        and cached.security_scopes_param_name == dependant.security_scopes_param_name
+        and (
+            not dependant.own_oauth_scopes
+            if cached.own_oauth_scopes_copy is None
+            else dependant.own_oauth_scopes == cached.own_oauth_scopes_copy
+        )
+        and (
+            not dependant.parent_oauth_scopes
+            if cached.parent_oauth_scopes_copy is None
+            else (
+                dependant.parent_oauth_scopes == cached.parent_oauth_scopes_copy
+                and cached.scope_version == _DEPENDANT_SCOPE_VERSION
+                and cached.dependencies_snapshot is not None
+                and len(dependant.dependencies) == len(cached.dependencies_snapshot)
+                and (
+                    not cached.dependencies_snapshot
+                    or all(
+                        a is b
+                        for a, b in zip(
+                            dependant.dependencies,
+                            cached.dependencies_snapshot,
+                            strict=True,
+                        )
+                    )
+                )
+            )
+        )
+        and not (cached.has_no_inputs and dependant.dependencies)
+    ):
         return cached
     cm_factory: Callable[..., Any] | None = None
     sync_gen_needs_deferred_call = False
@@ -312,6 +556,15 @@ def _get_dependant_runtime_cache(
         or dependant.background_tasks_param_name
         or dependant.security_scopes_param_name
     )
+    own_oauth_scopes_copy = (
+        list(dependant.own_oauth_scopes) if dependant.own_oauth_scopes else None
+    )
+    parent_oauth_scopes_copy = (
+        list(dependant.parent_oauth_scopes) if dependant.parent_oauth_scopes else None
+    )
+    dependencies_snapshot = (
+        tuple(dependant.dependencies) if parent_oauth_scopes_copy is not None else None
+    )
     runtime_cache = _DependantRuntimeCache(
         call=call,
         call_kind=call_kind,
@@ -321,6 +574,11 @@ def _get_dependant_runtime_cache(
         cache_key=(call, scopes_for_cache, computed_scope),
         scope=dependant.scope,
         has_no_inputs=has_no_inputs,
+        own_oauth_scopes_copy=own_oauth_scopes_copy,
+        parent_oauth_scopes_copy=parent_oauth_scopes_copy,
+        security_scopes_param_name=dependant.security_scopes_param_name,
+        dependencies_snapshot=dependencies_snapshot,
+        scope_version=_DEPENDANT_SCOPE_VERSION,
     )
-    dependant._runtime_cache = runtime_cache
+    object.__setattr__(dependant, "_runtime_cache", runtime_cache)
     return runtime_cache
