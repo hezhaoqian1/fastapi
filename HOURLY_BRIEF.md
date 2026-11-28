@@ -1,33 +1,33 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 04:33 Milestone (Deep Nested DI Reproducible Benchmark Built & Unrelated-Overrides $O(K)$ Regression Caught!)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 06:18 Milestone (PR #14 $O(|V|)$ Observed-Overrides Merged — 10.25× on Enterprise DAG + 2,000 Overrides, `5,755 passed`!)
 
-## PR #9 / PR #10 / PR #11 / PR #12 / PR #13 合并结论（能不能并）
+## PR #9 / PR #10 / PR #11 / PR #12 / PR #13 / PR #14 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 全量 `5,640 passed, 0 failed`、`ruff`/`ty`/`mypy` 0 错、独立只读 `diff-reviewer` `APPROVE`，200 路由实测 `SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零，零行为破坏。
 - **PR #10（`9b09db2`，顶层 `APIRouter.app()` 分发表 + `astack` 退出清理）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 全量 `5,657 passed, 0 failed`、15,840 次差分 fuzz 0 偏差、`ruff`/`ty`/`mypy` 0 错、独立只读 `diff-reviewer` `APPROVE`，真实 `uvicorn` 实测把 `contextlib.py:486` 彻底打出 `tracemalloc` Top-10 并把 `APIRouter.app()` 打出 `cProfile` Top-15。
 - **PR #11（`ce7719c`，P0/P1/P2 流式/SSE 断连死锁与取消竞态修复）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 彻底修复深度审计 `f4e30e45` 挖出的 **F1/F2 P0 断连不可杀死锁**、**F3 P1 同步流 `ValueError: generator already executing`**、**F8a/F8b P2 启动前取消泄漏** 及 7 个并发取消边界（+37 条零 sleep 确定性测试），全量 `5,694 passed, 0 failed`、`ruff`/`ty`/`mypy` 0 错、只读 `diff-reviewer` `APPROVE`。
 - **PR #12（`9a3172c`，深层嵌套 Provider 第 1 点：`_solve_dependant()` 递归前 `dependency_cache` 短路 + O(1) F4/F6 修复）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 把共享依赖 DAG 请求期解析从 $O(2^D)$ 降至 $O(|V|+|E|)$，同时修掉 **F4**、**F6（O(1)）**、ABA 覆写快照污染与 `deepcopy` 闭包隐患；全量 `5,709 passed, 0 failed`、`ruff`/`ty`/`mypy` 0 错、复用只读 `diff-reviewer` `APPROVE`。
 - **PR #13（`6def4dc`，深层嵌套 Provider 第 2 点：`get_dependant()` 路由内 2 层 DAG 记忆化 + `_get_flat_body_params()` 去重）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 把深层共享 DAG 启动构建从 $O(2^D)$ 降至 $O(V+E)$ 并修掉 3 个真实 Form Union / Form 标量重复 OpenAPI 缺陷，FastAPI 官方 CodSpeed 基准 `test_dependency_graph.py` **`159.07 → 5.53 ms`（~28.8× CPU / 25.3× 内存）**；全量 `5,741 passed, 0 failed`、`ruff`/`ty`/`mypy` 0 错、常驻只读 `diff-reviewer` `APPROVE`。
+- **PR #14（`76e8509`，深层嵌套 Provider 第 3 点：彻底消灭无关 `dependency_overrides` $O(K)$ 整表复制回归 + $O(1)$ 环检测）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 用 $O(|V_{\text{route}}|)$ 局部访问键追踪 + `observed_matched` 快路径 + $O(1)$ `active_stack`/`active_ids` 环检测 + 兼容自定义 `dict` 子类/`defaultdict`/无 `.get()` 容器的 `_get_overrides_getter()` 替代整表 `overrides.copy()`；三方交替隔离复测确认 **28 节点企业 DAG + 1 DB override + 2,000 无关 override 从 `2,516.03 → 245.43 µs`（比 PR #12+13 快 `10.25×`、比 `85b5392` 快 `9.6×`）**、`linear15` 在 `K=300 → 2,000` 彻底拉平为 $O(1)$（`33.33 → 33.10 µs`，零 `K` 增长）、无 override 快路径 `0.0 µs` 退化；+14 条确定性语义锁单测，全量 **`5,755 passed, 41 skipped, 1 xfailed, 0 failed`**、`ruff`/`ty`/`mypy` 0 错、常驻只读 `diff-reviewer`（`37e05bc5`）**`VERDICT: APPROVE`**。
 
-## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `HEAD` 背靠背）
+## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：
 
-| Scenario | Startup `85b5392 -> HEAD` | Unique Nodes | Runtime p50 `85b5392 -> HEAD` | OpenAPI SHA |
+| Scenario | Startup `85b5392 -> HEAD` | Unique Nodes | Runtime p50 `85b5392 -> PR #12+13 -> PR #14` | OpenAPI SHA |
 | :--- | ---: | ---: | ---: | :---: |
-| `linear_depth15_async_4params` | `0.84 -> 0.71 ms` (**1.2×**) | `16 -> 16` | `21.78 -> 22.76 µs` (**1.0×**) | — |
-| `linear_depth15_async_300_overrides` | `0.84 -> 0.71 ms` (**1.2×**) | `16 -> 16` | `27.62 -> 41.71 µs` (**0.7× ⚠️**) | — |
-| `linear_depth15_async_yield` | `0.34 -> 0.25 ms` (**1.3×**) | `16 -> 16` | `61.53 -> 64.46 µs` (**1.0×**) | — |
+| `linear_depth15_async_4params` | `0.84 -> 0.71 ms` (**1.2×**) | `16 -> 16` | `20.55 -> 23.32 -> 23.34 µs` (**0.0 µs delta**) | — |
+| `linear_depth15_async_300_overrides` | `0.84 -> 0.71 ms` (**1.2×**) | `16 -> 16` | `25.61 -> 34.04 -> 33.33 µs` (**flat $O(1)$**) | — |
+| `linear_depth15_async_2000_overrides` | — | `16 -> 16` | `25.89 -> 38.65 -> 33.10 µs` (**$O(K)\to O(1)$**) | — |
+| `linear_depth15_async_yield` | `0.34 -> 0.25 ms` (**1.3×**) | `16 -> 16` | `57.96 -> 63.32 -> 62.64 µs` (**1.0×**) | — |
 | `everyday_crud_8dep` | `1.06 -> 0.46 ms` (**2.3×**) | `30 -> 9` | `38.87 -> 28.76 µs` (**1.4×**) | — |
 | `enterprise_28dep_5routes` | `189.76 -> 7.46 ms` (**25.4×**) | `980 -> 76` | `810.10 -> 129.76 µs` (**6.2×**) | **EXACT** |
 | `enterprise_28dep_5routes` *(cold OpenAPI)* | `6.17 -> 4.37 ms` (**1.4×**) | — | — | **EXACT** |
-| `enterprise_28dep_5routes` *(db override)* | — | — | `3,001.89 -> 220.09 µs` (**13.6×**) | — |
+| `enterprise_28dep_5routes` *(db override, K=1)* | — | — | `2,347.97 -> 227.87 -> 223.67 µs` (**10.5×**) | — |
+| `enterprise_28dep_5routes` *(db + 2,000 unrelated)* | — | — | `2,354.03 -> 2,516.03 -> 245.43 µs` (**10.25× vs PR #12+13**) | — |
 | `diamond_depth10` | `253.36 -> 0.73 ms` (**345.2×**) | `2,048 -> 22` | `11,273.70 -> 22.30 µs` (**505.5×**) | **EXACT** |
 | `diamond_depth10` *(cold OpenAPI)* | `13.57 -> 1.17 ms` (**11.6×**) | — | — | **EXACT** |
 | `diamond_depth10_security` | `409.18 -> 0.90 ms` (**455.7×**) | `2,048 -> 22` | `8,280.90 -> 30.60 µs` (**270.6×**) | — |
 | `diamond_depth8_uploadfile` | `93.42 -> 0.39 ms` (**240.8×**) | `512 -> 18` | `296,010.55 -> 401.35 µs` (**737.5×**) | — |
 
-- **基准直接挖出的真实热路径回退（已用 2 组交替背靠背实测 + `cProfile` 钉死）**：
-  - **`linear_depth15_async_300_overrides` 出现 `0.7×` 回退**（交替背靠背：`K=300` 时 `26.5 → 34.4 µs`、`K=2,000` 时 `27.1 → 39.1 µs`，从基线的 $O(1)$ 退化为随全局无关 override 数量 $O(K)$ 线性恶化）。
-  - **精确根因**：PR #12 在 [fastapi/dependencies/utils.py:1043-1054](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py#L1043-L1054) 的 `_reset_override_state()` 对每个带非空 `app.dependency_overrides` 的请求，在首个依赖处**无条件整表浅拷贝 `overrides.copy()`（$O(K)$）** 并分配 `set()`/`{}`、每跳跑 `_check_dependency_cycle()` 与 `solve_state[2].add()`，即便该路由**零命中任何 override 且零 cache 命中**。
-  - **下一轮单点候选**：把 override 快照改为**仅追踪本请求实际访问过的 `call` 键（$O(|V_{\text{route}}|)$ 且延迟到真出现 cache/override 需要时才建状态）**，在保持 ABA/动态篡改 100% 语义锁的前提下彻底消除 $O(K)$ 整表复制；同时后台只读 `DeepInvestigator`（`5c11b707`）正在剖析 OpenAPI 3.1 / `TypeAdapter` 与 F7 赛道。
+- **下一单点（PR #15，已由 `5c11b707` 调研完毕并准备就绪）**：OpenAPI 3.1 / `TypeAdapter` 赛道 — 单文件 [fastapi/_compat/v2.py](file:///D:/oss-labs/fastapi/fastapi/_compat/v2.py) 有界 LRU 标量/容器 `TypeAdapter` 缓存 + `get_definitions()` `(effective_mode, id(core_schema))` 去重（冷实测 **大应用启动 `1.34×` / 冷 OpenAPI `1.48×`、扁平标量启动 `2.61×` / 冷 OpenAPI `2.41×`**，OpenAPI `SHA-256` 逐字节一致、`build_counts == [2, 2]`）；后续 PR #16 专修 **F7**（`Field(exclude=True)`）+ 新发现 **F8**（`separate_input_output_schemas=False` + `@computed_field` 孤儿 `-Input`）。
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
@@ -46,8 +46,9 @@
 
 ---
 
-- **Timestamp**: `2026-11-29 04:05+08:00`
-- **Lab Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`) — **21 commits total** (`d41058d` synced on `github`; `7b1058e..6def4dc` committed locally & ready to push after `gh auth refresh`).
+- **Timestamp**: `2026-11-29 06:18+08:00`
+- **Lab Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`) — **24 commits total** (`d41058d` synced on `github`; `7b1058e..76e8509` committed locally & ready to push after `gh auth refresh`).
+- **PR #14 (`76e8509`) Headline Win**: Eliminated PR #12's $O(K)$ full-dict `overrides.copy()` / `_overrides_unchanged()` regression via $O(|V_{\text{route}}|)$ observed-key tracking + `observed_matched` fast path + $O(1)$ `active_stack`/`active_ids` cycle check + `dict`-subclass/`defaultdict`/duck-typed `_get_overrides_getter()` — 28-node enterprise DAG with 1 DB override + 2,000 unrelated overrides **`2,516.03 → 245.43 µs` (`10.25×` vs PR #12+13, `9.6×` vs `85b5392`)**, `linear15` flat $O(1)$ across `K=300 → 2,000` (`33.33 → 33.10 µs`), `0.0 µs` no-override delta — **`5,755 passed, 41 skipped, 1 xfailed, 0 failed`**.
 - **PR #13 (`6def4dc`) Headline Win**: Eliminated $O(2^D)$ startup DAG expansion via strictly intra-build 2-tier `_DependantBuildCache` + `_get_flat_body_params()` `visited_call_ids` dedup (fixing 3 real Form Union / Form scalar duplicate OpenAPI bugs) — Depth-10 Diamond startup **`806.79 → 0.57 ms` (~1,415×, 22 nodes)**, Depth-20 Diamond (1M paths) **`1.00 ms` (42 nodes)**, 5-Route Enterprise DAG **`697.94 → 6.01 ms` (~116×)**, FastAPI official CodSpeed `test_dependency_graph.py` **`159.07 → 5.53 ms` (~28.8× CPU, 25.3× RAM)** — **`5,741 passed, 41 skipped, 1 xfailed, 0 failed`**.
 - **PR #12 (`9a3172c`) Headline Win**: Eliminated $O(2^D)$ redundant recursion on shared-provider DI DAGs via hardened pre-recursion `dependency_cache` short-circuit + O(1) F4/F6 fixes — Depth-10 Diamond **`6,230 → 20.97 µs` (~297×)**, Depth-10 `Security` Diamond **`6,353 → 40.76 µs` (~156×)**, Depth-8 `UploadFile` Diamond **`85,352 → 47.66 µs` (~1,790×)**, Enterprise 28-node DAG **`1,106 → 74.98 µs` (~14.8×)**, Depth-15 Linear Async **`24.7 → 21.86 µs` (0 regression)** — **`5,709 passed, 41 skipped, 1 xfailed, 0 failed`**.
 - **PR #11 (`ce7719c`) Headline Win**: Eliminated both **P0 unkillable server-shutdown deadlocks** (`F1` `_AsyncGeneratorStreamRunner` + `F2` `_sse_producer_cm` on post-cancel `yield`), **P1 sync threadpool cancel race** (`F3` `ValueError: generator already executing` unified across sync JSONL/raw/SSE via `_SyncGeneratorStreamGuard`), **P2 pre-start cancel leaks** (`F8a`/`F8b`), plus 7 concurrency/cancellation edge cases — **`5,694 passed, 41 skipped, 1 xfailed, 0 failed`**.
@@ -56,7 +57,7 @@
 - **2-Minute Real-`uvicorn` RSS Soak Executive Verdict**: **FLAT / ZERO MEMORY LEAK** — **`86,691`** continuous mixed HTTP requests over **`120.02s`** (`~722 req/s`), Post-GC RSS **`90.05 → 90.08 MiB` (`+0.030 MiB` total, slope `-0.0048 MiB/min`, in-flight range `90.05–90.13 MiB`, open DB/Audit sessions `0 / 0`, Post-PR #6 `End vs Mid` `tracemalloc` net `+3.60 KiB`, FastAPI `Container hits: 0`)**.
 - **PR #7 (`d41058d`) Headline Breakthrough**: `solve_dependencies()` sped up **`5.29×`** (`0.185s → 0.035s` across `817/200` calls in real-`uvicorn` `cProfile`), bringing cumulative `run_asgi` CPU vs `49dee75` down **`7.02×`** (`0.856s → 0.122s`, `4.50×` fewer Python calls: `1.42M → 316k`); direct real-`uvicorn` reached **`797.9 req/s`, p50 `11.68 ms`, p95 `30.22 ms`, p99 `47.03 ms`**!
 
-## 1. Commits Landed on `ai-lab/fastapi-hardening` (`21` Total)
+## 1. Commits Landed on `ai-lab/fastapi-hardening` (`24` Total)
 | # | Commit | Summary | `git diff --stat` |
 | :---: | :--- | :--- | :--- |
 | 1 | `3dadebc` | `perf(di,routing)`: DI overrides fast path, lazy params, JSON Content-Type fast path, `_endpoint_context_cache` concurrency fix | `2 files, +194/-134` |
@@ -79,7 +80,10 @@
 | 18 | `930836e` | `docs(lab)`: update `MEMORY.md` with persistent-per-role subagent policy | `1 file, +15/-6` |
 | 19 | `9a3172c` | `perf,fix(di)` (**PR #12**): pre-recursion `dependency_cache` short-circuit in `_solve_dependant()` (`~297×` Depth-10 Diamond, `~156×` Depth-10 `Security` Diamond, `~1,790×` Depth-8 `UploadFile` Diamond, `~14.8×` Enterprise 28-node DAG, `0` linear-chain regression), per-edge ABA-safe identity override consistency + hit-only `_overrides_unchanged()` + `id()`-keyed override memo, F4 `yield`-override scope fix, O(1) F6 `_DependantRuntimeCache` validation via `_DEPENDANT_SCOPE_VERSION` & subclass-safe `Dependant.__copy__`/`__deepcopy__` + 15 deterministic semantic-lock/red-to-green tests | `3 files, +2,636/-139` |
 | 20 | `ff0608c` | `docs(lab)`: sync `HOURLY_BRIEF.md` with PR #12 deep nested DI results | `1 file, +13/-8` |
-| **21** | **`6def4dc`** | **`perf,fix(di,routing)` (PR #13)**: strictly intra-build 2-tier `_DependantBuildCache` in `get_dependant()` + `_get_flat_body_params()` `visited_call_ids` dedup (Depth-10 Diamond startup `~1,415×`, Depth-20 `1.00 ms`, 5-Route Enterprise DAG `~116×`, official CodSpeed `test_dependency_graph.py` `~28.8× CPU / 25.3× RAM`, fixes 3 Form Union / Form scalar duplicate OpenAPI bugs) + shared router build cache in `routing.py` + 32 deterministic tests | **`3 files, +2,132/-22`** |
+| 21 | `6def4dc` | `perf,fix(di,routing)` (**PR #13**): strictly intra-build 2-tier `_DependantBuildCache` in `get_dependant()` + `_get_flat_body_params()` `visited_call_ids` dedup (Depth-10 Diamond startup `~1,415×`, Depth-20 `1.00 ms`, 5-Route Enterprise DAG `~116×`, official CodSpeed `test_dependency_graph.py` `~28.8× CPU / 25.3× RAM`, fixes 3 Form Union / Form scalar duplicate OpenAPI bugs) + shared router build cache in `routing.py` + 32 deterministic tests | `3 files, +2,132/-22` |
+| 22 | `3faa106` | `docs(lab)`: sync `HOURLY_BRIEF.md` & `MEMORY.md` with PR #13 results and track handoff | `2 files, +17/-10` |
+| 23 | `cf5cbc2` | `bench,docs(lab)`: add reproducible deep nested DI benchmark (`bench_deep_nested_di.py`, snapshot) & back-to-back `85b5392` vs post-PR #13 comparison exposing $O(K)$ unrelated-overrides regression | `3 files, +855/-4` |
+| **24** | **`76e8509`** | **`perf,fix(di)` (PR #14)**: replace $O(K)$ `overrides.copy()` / `_overrides_unchanged()` with $O(|V_{\text{route}}|)$ observed-key tracking + `observed_matched` fast path + $O(1)$ `active_stack`/`active_ids` cycle check + `dict`-subclass/`defaultdict`/duck-typed `_get_overrides_getter()` (`ent_db2000` `2,516 → 245 µs` `10.25×`, flat $O(1)$ across `K=300..2,000`) + 14 deterministic tests (`5,755 passed`) | **`2 files, +2,132/-53`** |
 
 ## 2. PR #5 Results — 200-Route Realistic App (`49dee75` vs `99f7b0d`, Interleaved Back-to-Back)
 **Root Cause Eliminated**: Pre-PR #5 real-`uvicorn` `cProfile` proved **`56.0%` (`0.479s / 0.856s`) of total ASGI CPU** was spent in `_IncludedRouter._match()` (`34,355` `APIRoute.matches`, `35,994` `_restore_fastapi_scope_key`, `9,106` `_get_routes_version` tree walks). Post-PR #5, `_IncludedRouter._match()` **completely vanished from Top-25 cumtime and Top-15 tottime**!

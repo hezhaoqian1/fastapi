@@ -8,9 +8,9 @@
 
 | Active Role | Type | Active `conversationId` | Current Track & Scope |
 | :--- | :--- | :--- | :--- |
-| **Investigator** | `DeepInvestigator` | `5c11b707-cbea-4001-a926-61c0d70e59f7` | **NEW TRACK**: OpenAPI 3.1 Schema Parity & Large-App `TypeAdapter` / Cold-OpenAPI Compilation Overhead (`fastapi/_compat/v2.py`, `fastapi/openapi/utils.py`, incl. F7 `Field(exclude=True)` & 1,000-route flat startup) |
-| **Coder** | *(spawns on PR #14 start)* | — | Previous Deep Nested DI Coder (`333c0f0a`) completed track cleanly (PR #12 + PR #13); will launch 1 fresh persistent `DeepCoder` for the new OpenAPI/`TypeAdapter` track once `5c11b707` picks PR #14 |
-| **Diff Reviewer** | `diff-reviewer` | `37e05bc5-b2ad-49d6-a0a5-20cdf576324c` | Pre-commit single-pass read-only diff review (`VERDICT: APPROVE` on PR #11, #12, #13); continuing reuse on PR #14 |
+| **Investigator** | `DeepInvestigator` | `5c11b707-cbea-4001-a926-61c0d70e59f7` | **ACTIVE TRACK**: OpenAPI 3.1 Schema Parity & Large-App `TypeAdapter` / Cold-OpenAPI Compilation Overhead (`fastapi/_compat/v2.py`, `fastapi/openapi/utils.py`, completed PR #15 blueprint + uncovered new P2 bug F8 alongside F7) |
+| **Coder** | `DeepCoder` | `4b4f7094-4c6e-4ca7-a1ec-cf40ef959bb7` | Landed PR #14 (`76e8509`, $O(|V|)$ observed-key override tracking + $O(1)$ cycle check, `5,755 passed`); persistent Coder continuing to PR #15 (`fastapi/_compat/v2.py` scalar/container `TypeAdapter` LRU + `get_definitions()` dedup) |
+| **Diff Reviewer** | `diff-reviewer` | `37e05bc5-b2ad-49d6-a0a5-20cdf576324c` | Pre-commit single-pass read-only diff review (`VERDICT: APPROVE` on PR #11, #12, #13, #14; caught `dict`-subclass `.get()` bug on PR #14!); continuing reuse on PR #15 |
 
 ### Retired Sessions Archive (Do NOT Revive)
 | Retired Slot | Former Name | Former `conversationId` | Handoff State |
