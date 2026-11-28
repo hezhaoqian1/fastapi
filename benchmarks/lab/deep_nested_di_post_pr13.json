@@ -1,0 +1,65 @@
+{
+  "meta": {
+    "fastapi": "0.165.0",
+    "fastapi_file": "D:\\oss-labs\\fastapi\\fastapi\\__init__.py",
+    "pydantic": "2.14.3",
+    "starlette": "1.7.0",
+    "python": "3.13.15"
+  },
+  "scenarios": {
+    "linear_depth15_async_4params": {
+      "startup_ms": 0.712,
+      "unique_nodes": 16,
+      "runtime_p50_us": 22.76,
+      "runtime_p95_us": 23.86
+    },
+    "linear_depth15_async_300_overrides": {
+      "startup_ms": 0.712,
+      "unique_nodes": 16,
+      "runtime_p50_us": 41.71,
+      "runtime_p95_us": 58.82
+    },
+    "linear_depth15_async_yield": {
+      "startup_ms": 0.253,
+      "unique_nodes": 16,
+      "runtime_p50_us": 64.46,
+      "runtime_p95_us": 134.64
+    },
+    "everyday_crud_8dep": {
+      "startup_ms": 0.456,
+      "unique_nodes": 9,
+      "runtime_p50_us": 28.76,
+      "runtime_p95_us": 30.56
+    },
+    "enterprise_28dep_5routes": {
+      "startup_ms": 7.458,
+      "cold_openapi_ms": 4.371,
+      "openapi_sha256": "9de825d7c9052804",
+      "unique_nodes_route0": 76,
+      "runtime_p50_us": 129.76,
+      "runtime_p95_us": 151.46,
+      "runtime_with_db_override_p50_us": 220.09,
+      "runtime_with_db_override_p95_us": 227.02
+    },
+    "diamond_depth10": {
+      "startup_ms": 0.734,
+      "cold_openapi_ms": 1.165,
+      "openapi_sha256": "3add13afbd714819",
+      "unique_nodes": 22,
+      "runtime_p50_us": 22.3,
+      "runtime_p95_us": 27.7
+    },
+    "diamond_depth10_security": {
+      "startup_ms": 0.898,
+      "unique_nodes": 22,
+      "runtime_p50_us": 30.6,
+      "runtime_p95_us": 43.2
+    },
+    "diamond_depth8_uploadfile": {
+      "startup_ms": 0.388,
+      "unique_nodes": 18,
+      "runtime_p50_us": 401.35,
+      "runtime_p95_us": 531.3
+    }
+  }
+}
