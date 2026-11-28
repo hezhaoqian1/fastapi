@@ -1031,34 +1031,77 @@ class SolvedDependency(_SolvedDependencyBase):
 _MISSING: Any = object()
 
 
-def _overrides_unchanged(overrides: Any, snap: dict[Any, Any]) -> bool:
-    if len(overrides) != len(snap):
-        return False
-    for k, v in snap.items():
-        if overrides.get(k, _MISSING) is not v:
+def _get_overrides_getter(overrides: Any) -> Callable[[Any, Any], Any]:
+    overrides_type = type(overrides)
+    if overrides_type is dict:
+        dict_get: Callable[[Any, Any], Any] = overrides.get
+        return dict_get
+    if (
+        isinstance(overrides, dict)
+        and overrides_type.get is dict.get
+        and (
+            overrides_type.__getitem__ is not dict.__getitem__
+            or overrides_type.__contains__ is not dict.__contains__
+        )
+    ):
+
+        def _dict_subclass_get(key: Any, default: Any = _MISSING) -> Any:
+            return overrides[key] if key in overrides else default
+
+        return _dict_subclass_get
+    getter: Callable[[Any, Any], Any] | None = getattr(overrides, "get", None)
+    if getter is not None:
+        return getter
+
+    def _fallback_get(key: Any, default: Any = _MISSING) -> Any:
+        try:
+            return overrides[key]
+        except KeyError:
+            return default
+
+    return _fallback_get
+
+
+def _observed_overrides_unchanged(
+    overrides: Any,
+    overrides_get: Callable[[Any, Any], Any],
+    observed: dict[Any, Any],
+    observed_matched: dict[Any, Any] | None,
+) -> bool:
+    if (
+        observed_matched is not None
+        and type(overrides) is dict
+        and len(overrides) == len(observed_matched)
+    ):
+        for k, v in observed_matched.items():
+            if overrides_get(k, _MISSING) is not v:
+                return False
+        return True
+    for k, v in observed.items():
+        if overrides_get(k, _MISSING) is not v:
             return False
     return True
 
 
 def _reset_override_state(
     solve_state: list[Any],
-    overrides: Any,
     dependency_cache: dict[DependencyCacheKey, Any],
+    call: Any,
+    exec_or_missing: Any,
 ) -> dict[Any, Any]:
-    snap: dict[Any, Any] = (
-        overrides.copy() if type(overrides) is dict else dict(overrides)
-    )
-    solve_state[1] = snap
-    solve_state[2] = set()
-    solve_state[3] = {}
+    observed: dict[Any, Any] = {call: exec_or_missing}
+    solve_state[1] = observed
+    solve_state[2] = None
+    solve_state[3] = None
     solve_state[4] = False
+    solve_state[7] = None if exec_or_missing is _MISSING else {call: exec_or_missing}
     if dependency_cache:
         skip_keys: set[DependencyCacheKey] | None = solve_state[0]
         if skip_keys is None:
             solve_state[0] = set(dependency_cache)
         else:
             skip_keys.update(dependency_cache)
-    return snap
+    return observed
 
 
 async def _solve_dependant(
@@ -1074,7 +1117,6 @@ async def _solve_dependant(
     function_astack: AsyncExitStack,
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
-    call_stack: tuple[Callable[..., Any], ...],
     solve_state: list[Any],
 ) -> tuple[
     dict[str, Any] | None,
@@ -1098,6 +1140,8 @@ async def _solve_dependant(
                 solve_state[2] = None
                 solve_state[3] = None
                 solve_state[4] = False
+                solve_state[7] = None
+                subtree_cacheable = False
                 if dependency_cache:
                     skip_keys: set[DependencyCacheKey] | None = solve_state[0]
                     if skip_keys is None:
@@ -1107,7 +1151,6 @@ async def _solve_dependant(
 
             use_sub_dependant = sub_dependant
             exec_call = call
-            next_call_stack = call_stack
             use_sub_rt = _get_dependant_runtime_cache(
                 dependant=sub_dependant,
                 uses_scopes_cache=uses_scopes_cache,
@@ -1130,28 +1173,53 @@ async def _solve_dependant(
                         values[sub_dependant.name] = cached_val
                 continue
             ovr_branch = False
-            snap_at_entry: dict[Any, Any] | None = None
+            obs_at_entry: dict[Any, Any] | None = None
             v_key: Any = None
+            exec_call_id = 0
+            active_ids: set[int] | None = None
         else:
-            if solve_state[1] is None:
-                snap = _reset_override_state(solve_state, overrides, dependency_cache)
+            observed: dict[Any, Any] | None = solve_state[1]
+            if observed is None:
+                overrides_get: Callable[[Any, Any], Any] = (
+                    solve_state[8]
+                    if solve_state[8] is not None
+                    else _get_overrides_getter(overrides)
+                )
+                solve_state[8] = overrides_get
+                exec_or_missing = overrides_get(call, _MISSING)
+                observed = _reset_override_state(
+                    solve_state, dependency_cache, call, exec_or_missing
+                )
+                subtree_cacheable = False
             else:
-                snap = solve_state[1]
-            ovr_memo_key: tuple[Any, ...] | None = None
-
-            if call in overrides:
-                exec_call = overrides[call]
-                if snap.get(call, _MISSING) is not exec_call:
-                    snap = _reset_override_state(
-                        solve_state, overrides, dependency_cache
+                overrides_get = solve_state[8]
+                exec_or_missing = overrides_get(call, _MISSING)
+                if observed.setdefault(call, exec_or_missing) is not exec_or_missing:
+                    observed = _reset_override_state(
+                        solve_state, dependency_cache, call, exec_or_missing
                     )
-                _check_dependency_cycle(exec_call, call_stack)
+                    subtree_cacheable = False
+
+            exec_call = call if exec_or_missing is _MISSING else exec_or_missing
+            exec_call_id = id(exec_call)
+            active_ids = solve_state[6]
+            if active_ids and exec_call_id in active_ids:
+                _check_dependency_cycle(exec_call, tuple(solve_state[5]))
+
+            ovr_memo_key: tuple[Any, ...] | None = None
+            if exec_or_missing is not _MISSING:
+                observed_matched: dict[Any, Any] | None = solve_state[7]
+                if observed_matched is None:
+                    solve_state[7] = {call: exec_or_missing}
+                else:
+                    observed_matched[call] = exec_or_missing
                 assert sub_dependant.path is not None
-                resolved_overrides = solve_state[3]
-                assert resolved_overrides is not None
+                resolved_overrides: dict[tuple[Any, ...], Dependant] | None = (
+                    solve_state[3]
+                )
                 ovr_memo_key = (
                     id(call),
-                    id(exec_call),
+                    exec_call_id,
                     sub_dependant.path,
                     sub_dependant.scope,
                     tuple(sub_dependant.own_oauth_scopes)
@@ -1162,7 +1230,11 @@ async def _solve_dependant(
                     else (),
                     sub_dependant.concurrency,
                 )
-                cached_ovr_dep = resolved_overrides.get(ovr_memo_key)
+                cached_ovr_dep = (
+                    resolved_overrides.get(ovr_memo_key)
+                    if resolved_overrides is not None
+                    else None
+                )
                 if cached_ovr_dep is None:
                     cached_ovr_dep = get_dependant(
                         path=sub_dependant.path,
@@ -1173,7 +1245,10 @@ async def _solve_dependant(
                         scope=sub_dependant.scope,
                         concurrency=sub_dependant.concurrency,
                     )
-                    resolved_overrides[ovr_memo_key] = cached_ovr_dep
+                    if resolved_overrides is None:
+                        solve_state[3] = {ovr_memo_key: cached_ovr_dep}
+                    else:
+                        resolved_overrides[ovr_memo_key] = cached_ovr_dep
                 use_sub_dependant = cached_ovr_dep
                 if uses_scopes_cache is None:
                     uses_scopes_cache = {}
@@ -1197,12 +1272,6 @@ async def _solve_dependant(
                     else sub_dependant_cache_key
                 )
             else:
-                exec_call = call
-                if call in snap:
-                    snap = _reset_override_state(
-                        solve_state, overrides, dependency_cache
-                    )
-                _check_dependency_cycle(exec_call, call_stack)
                 use_sub_dependant = sub_dependant
                 use_sub_rt = _get_dependant_runtime_cache(
                     dependant=sub_dependant,
@@ -1215,7 +1284,6 @@ async def _solve_dependant(
                     if (sub_oauth_scopes and not sub_dependant_cache_key[1])
                     else sub_dependant_cache_key
                 )
-            next_call_stack = (*call_stack, exec_call)
 
             if (
                 sub_dependant.use_cache
@@ -1224,7 +1292,9 @@ async def _solve_dependant(
                 and sub_dependant_cache_key in dependency_cache
             ):
                 if solve_state[4]:
-                    if _overrides_unchanged(overrides, snap):
+                    if _observed_overrides_unchanged(
+                        overrides, overrides_get, observed, solve_state[7]
+                    ):
                         solve_state[4] = False
                         if sub_dependant.name is not None:
                             cached_val = dependency_cache[sub_dependant_cache_key]
@@ -1233,9 +1303,10 @@ async def _solve_dependant(
                             else:
                                 values[sub_dependant.name] = cached_val
                         continue
-                    snap = _reset_override_state(
-                        solve_state, overrides, dependency_cache
+                    observed = _reset_override_state(
+                        solve_state, dependency_cache, call, exec_or_missing
                     )
+                    subtree_cacheable = False
                     if ovr_memo_key is not None:
                         solve_state[3] = {ovr_memo_key: use_sub_dependant}
                 else:
@@ -1246,7 +1317,7 @@ async def _solve_dependant(
                         else:
                             values[sub_dependant.name] = cached_val
                     continue
-            snap_at_entry = snap
+            obs_at_entry = observed
             ovr_branch = True
 
         if use_sub_rt.has_no_inputs and not (
@@ -1265,6 +1336,46 @@ async def _solve_dependant(
         ):
             sub_values: dict[str, Any] | None = None
             sub_cacheable = True
+        elif ovr_branch and use_sub_dependant.dependencies:
+            if active_ids is None:
+                active_stack: list[Callable[..., Any]] = [exec_call]
+                active_ids = {exec_call_id}
+                solve_state[5] = active_stack
+                solve_state[6] = active_ids
+            else:
+                active_stack = solve_state[5]
+                active_stack.append(exec_call)
+                active_ids.add(exec_call_id)
+            try:
+                (
+                    sub_values,
+                    sub_errors,
+                    background_tasks,
+                    response,
+                    sub_cacheable,
+                ) = await _solve_dependant(
+                    request=request,
+                    dependant=use_sub_dependant,
+                    body=body,
+                    background_tasks=background_tasks,
+                    response=response,
+                    overrides=overrides,
+                    dependency_cache=dependency_cache,
+                    request_astack=request_astack,
+                    function_astack=function_astack,
+                    embed_body_fields=embed_body_fields,
+                    uses_scopes_cache=uses_scopes_cache,
+                    solve_state=solve_state,
+                )
+            finally:
+                active_stack.pop()
+                active_ids.remove(exec_call_id)
+            if sub_errors:
+                if errors is None:
+                    errors = sub_errors
+                else:
+                    errors.extend(sub_errors)
+                continue
         else:
             (
                 sub_values,
@@ -1284,7 +1395,6 @@ async def _solve_dependant(
                 function_astack=function_astack,
                 embed_body_fields=embed_body_fields,
                 uses_scopes_cache=uses_scopes_cache,
-                call_stack=next_call_stack,
                 solve_state=solve_state,
             )
             if sub_errors:
@@ -1333,20 +1443,19 @@ async def _solve_dependant(
                         else await run_in_threadpool(exec_call)
                     )
 
-        if not sub_cacheable:
+        if not sub_cacheable or (ovr_branch and solve_state[1] is not obs_at_entry):
             subtree_cacheable = False
             skip_keys = solve_state[0]
             if skip_keys is None:
                 solve_state[0] = {sub_dependant_cache_key}
             else:
                 skip_keys.add(sub_dependant_cache_key)
-        elif (
-            ovr_branch
-            and sub_dependant.use_cache
-            and solve_state[1] is snap_at_entry
-            and solve_state[2] is not None
-        ):
-            solve_state[2].add(v_key)
+        elif ovr_branch and sub_dependant.use_cache:
+            ovr_verified = solve_state[2]
+            if ovr_verified is None:
+                solve_state[2] = {v_key}
+            else:
+                ovr_verified.add(v_key)
 
         if sub_dependant.name is not None:
             if values is None:
@@ -1512,6 +1621,10 @@ async def solve_dependencies(
         None,
         None,
         False,
+        list(_call_stack) if _call_stack else None,
+        {id(c) for c in _call_stack} if _call_stack else None,
+        None,
+        None,
     ]
     values, errors, background_tasks, response, _ = await _solve_dependant(
         request=request,
@@ -1525,7 +1638,6 @@ async def solve_dependencies(
         function_astack=function_astack,
         embed_body_fields=embed_body_fields,
         uses_scopes_cache=_uses_scopes_cache,
-        call_stack=_call_stack,
         solve_state=solve_state,
     )
     return SolvedDependency(
