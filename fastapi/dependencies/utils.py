@@ -12,6 +12,7 @@ from collections.abc import (
     Iterator,
     Mapping,
     Sequence,
+    Sized,
 )
 from contextlib import AsyncExitStack, contextmanager
 from copy import copy, deepcopy
@@ -56,6 +57,7 @@ from fastapi.background import BackgroundTasks
 from fastapi.concurrency import (
     _asynccontextmanager_with_shielded_exit,
     _contextmanager_with_concurrency_limit,
+    _deferred_contextmanager_in_threadpool,
     _DependencyConcurrency,
     asynccontextmanager,
     contextmanager_in_threadpool,
@@ -69,6 +71,7 @@ from fastapi.dependencies.models import (
     _get_cache_key,
     _get_computed_scope,
     _get_dependant_runtime_cache,
+    _impartial,
     _is_async_gen_callable,
     _is_coroutine_callable,
     _is_gen_callable,
@@ -672,10 +675,14 @@ async def _solve_generator(
         is_async_gen = _runtime_cache.call_kind == _CALL_ASYNC_GEN
         is_gen = _runtime_cache.call_kind == _CALL_GEN
         cm_factory = _runtime_cache.cm_factory
+        defer_sync_gen_call = _runtime_cache.sync_gen_needs_deferred_call
     else:
         is_async_gen = _is_async_gen_callable(dependant.call)
         is_gen = not is_async_gen and _is_gen_callable(dependant.call)
         cm_factory = None
+        defer_sync_gen_call = is_gen and not inspect.isgeneratorfunction(
+            _impartial(dependant.call)
+        )
     if is_async_gen:
         cm = (
             cm_factory(**sub_values)
@@ -695,11 +702,13 @@ async def _solve_generator(
             request_stack.callback(cleanup_scopes.pop, request_stack)
         cm = _asynccontextmanager_with_shielded_exit(cm, cleanup_scope)
     elif is_gen:
-        cm = contextmanager_in_threadpool(
-            cm_factory(**sub_values)
-            if cm_factory is not None
-            else contextmanager(dependant.call)(**sub_values)
+        resolved_cm_factory = (
+            cm_factory if cm_factory is not None else contextmanager(dependant.call)
         )
+        if defer_sync_gen_call:
+            cm = _deferred_contextmanager_in_threadpool(resolved_cm_factory, sub_values)
+        else:
+            cm = contextmanager_in_threadpool(resolved_cm_factory(**sub_values))
     if dependant.concurrency is not None:
         cm = _contextmanager_with_concurrency_limit(
             cm, dependant.concurrency.get_semaphore()
@@ -1091,7 +1100,7 @@ def _get_multidict_value(
                 (isinstance(value, str) and value == "") or _is_empty_file_input(value)
             )
         )
-        or (is_sequence and len(value) == 0)
+        or (is_sequence and isinstance(value, Sized) and len(value) == 0)
     ):
         # Apply defaults during validation, not while extracting request data.
         return Undefined

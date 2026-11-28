@@ -31,7 +31,7 @@ from contextlib import (
     AsyncExitStack,
     asynccontextmanager,
 )
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import (
@@ -66,6 +66,7 @@ from fastapi._form_limits import _FormLimits, _validate_form_limits
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.dependencies.models import (
     Dependant,
+    _impartial,
     _is_async_gen_callable,
     _is_coroutine_callable,
     _is_gen_callable,
@@ -265,6 +266,11 @@ def _wrap_gen_lifespan_context(
     return wrapper
 
 
+_active_default_lifespans: ContextVar[set[int] | None] = ContextVar(
+    "fastapi_active_default_lifespans", default=None
+)
+
+
 def _merge_lifespan_context(
     original_context: Lifespan[Any], nested_context: Lifespan[Any]
 ) -> Lifespan[Any]:
@@ -272,14 +278,61 @@ def _merge_lifespan_context(
     async def merged_lifespan(
         app: AppType,
     ) -> AsyncIterator[Mapping[str, Any] | None]:
-        async with original_context(app) as maybe_original_state:
-            async with nested_context(app) as maybe_nested_state:
-                if maybe_nested_state is None and maybe_original_state is None:
-                    yield None  # old ASGI compatibility
-                else:
-                    yield {**(maybe_nested_state or {}), **(maybe_original_state or {})}
+        token: Token[set[int] | None] | None = None
+        if _active_default_lifespans.get() is None:
+            token = _active_default_lifespans.set(set())
+        try:
+            async with original_context(app) as maybe_original_state:
+                async with nested_context(app) as maybe_nested_state:
+                    if token is not None:
+                        _active_default_lifespans.reset(token)
+                        token = None
+                    if maybe_nested_state is None and maybe_original_state is None:
+                        yield None  # old ASGI compatibility
+                    else:
+                        yield {
+                            **(maybe_nested_state or {}),
+                            **(maybe_original_state or {}),
+                        }
+        finally:
+            if token is not None:
+                _active_default_lifespans.reset(token)
 
     return merged_lifespan  # type: ignore[return-value]  # ty: ignore[invalid-return-type]
+
+
+class _DefaultLifespanContext(AbstractAsyncContextManager[None]):
+    __slots__ = ("_router", "_entered", "_active")
+
+    def __init__(self, router: "APIRouter") -> None:
+        self._router = router
+        self._entered = False
+        self._active: set[int] | None = None
+
+    async def __aenter__(self) -> None:
+        active = _active_default_lifespans.get()
+        if active is not None:
+            router_id = id(self._router)
+            if router_id in active:
+                return
+            active.add(router_id)
+            self._active = active
+        try:
+            await self._router._startup()
+        except BaseException:
+            if active is not None:
+                active.discard(id(self._router))
+            self._active = None
+            raise
+        self._entered = True
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        if self._entered:
+            try:
+                await self._router._shutdown()
+            finally:
+                if self._active is not None:
+                    self._active.discard(id(self._router))
 
 
 class _DefaultLifespan:
@@ -302,8 +355,8 @@ class _DefaultLifespan:
     async def __aexit__(self, *exc_info: object) -> None:
         await self._router._shutdown()
 
-    def __call__(self: _T, app: object) -> _T:
-        return self
+    def __call__(self, app: object) -> _DefaultLifespanContext:
+        return _DefaultLifespanContext(self._router)
 
 
 # Cache for endpoint context to avoid re-extracting on every error
@@ -742,6 +795,10 @@ async def run_endpoint_function(
         )
 
 
+def _invoke_with_kwargs(call: Callable[..., Any], kwargs: dict[str, Any], /) -> Any:
+    return call(**kwargs)
+
+
 def _build_response_args(
     *, status_code: int | None, solved_result: SolvedDependency
 ) -> dict[str, Any]:
@@ -783,6 +840,11 @@ def get_request_handler(
     is_coroutine = _is_coroutine_callable(dependant.call)
     is_async_gen = _is_async_gen_callable(dependant.call)
     is_gen = _is_gen_callable(dependant.call)
+    sync_stream_needs_threadpool_call = (
+        is_gen
+        and not is_async_gen
+        and not inspect.isgeneratorfunction(_impartial(dependant.call))
+    )
     is_body_form = body_field and isinstance(body_field.field_info, params.Form)
     if isinstance(response_class, DefaultPlaceholder):
         actual_response_class: type[Response] = response_class.value
@@ -914,7 +976,12 @@ def get_request_handler(
         if not errors:
             if is_sse_stream:
                 # Generator endpoint: stream as Server-Sent Events
-                sse_gen = dependant.call(**solved_result.values)
+                if sync_stream_needs_threadpool_call:
+                    sse_gen = await run_in_threadpool(
+                        _invoke_with_kwargs, dependant.call, solved_result.values
+                    )
+                else:
+                    sse_gen = dependant.call(**solved_result.values)
 
                 def _serialize_sse_item(item: Any) -> bytes:
                     if isinstance(item, ServerSentEvent):
@@ -1120,7 +1187,12 @@ def get_request_handler(
                     response.headers.raw.extend(solved_result._response.headers.raw)
             elif is_json_stream:
                 # Generator endpoint: stream as JSONL
-                jsonl_gen = dependant.call(**solved_result.values)
+                if sync_stream_needs_threadpool_call:
+                    jsonl_gen = await run_in_threadpool(
+                        _invoke_with_kwargs, dependant.call, solved_result.values
+                    )
+                else:
+                    jsonl_gen = dependant.call(**solved_result.values)
 
                 def _serialize_item(item: Any) -> bytes:
                     return _serialize_stream_data(item, request) + b"\n"
@@ -1187,7 +1259,12 @@ def get_request_handler(
                     response.headers.raw.extend(solved_result._response.headers.raw)
             elif is_async_gen or is_gen:
                 # Raw streaming with explicit response_class (e.g. StreamingResponse)
-                raw_gen = dependant.call(**solved_result.values)
+                if sync_stream_needs_threadpool_call:
+                    raw_gen = await run_in_threadpool(
+                        _invoke_with_kwargs, dependant.call, solved_result.values
+                    )
+                else:
+                    raw_gen = dependant.call(**solved_result.values)
                 raw_stream_content: Any
                 if is_async_gen:
                     raw_stream_content = _create_async_stream_content(
@@ -1316,6 +1393,12 @@ def get_websocket_app(
         assert dependant.call is not None, "dependant.call must be a function"
         with _operation(name="endpoint", function=dependant.call):
             await dependant.call(**solved_result.values)
+        if solved_result.background_tasks is not None:
+            function_stack = websocket.scope.get("fastapi_function_astack")
+            if isinstance(function_stack, AsyncExitStack):
+                await function_stack.aclose()
+            if solved_result.background_tasks.tasks:
+                await solved_result.background_tasks()
 
     return app
 
@@ -3618,20 +3701,15 @@ class _FrontendRouteGroup(BaseRoute):
             path=_join_frontend_paths(prefix, route.path).rstrip("/") + "/{path}",
         )
         if match == Match.FULL and dependant and dependant.dependencies:
-            async with self._solve_dependencies(
+            await self._handle_with_dependencies(
                 scope,
                 receive,
                 send,
+                route=route,
                 dependant=dependant,
                 dependency_overrides_provider=dependency_overrides_provider,
                 embed_body_fields=embed_body_fields,
-            ) as solved_result:
-                response = await route.app.get_response_for_scope(scope)
-                if response.background is None:
-                    response.background = solved_result.background_tasks
-                if solved_result._response is not None:
-                    response.headers.raw.extend(solved_result._response.headers.raw)
-                await response(scope, receive, send)
+            )
             return
         await route.handle(scope, receive, send)
 
@@ -3641,44 +3719,72 @@ class _FrontendRouteGroup(BaseRoute):
     # TODO: probably move this out of the Route / Route Group, same in APIRoute
     # this should probably be top level FastAPI logic, not part of APIRoute and
     # duplicated here
-    @asynccontextmanager
-    async def _solve_dependencies(
+    async def _handle_with_dependencies(
         self,
         scope: Scope,
         receive: Receive,
         send: Send,
         *,
+        route: _FrontendRoute,
         dependant: Dependant,
         dependency_overrides_provider: Any | None,
         embed_body_fields: bool,
-    ) -> AsyncIterator[SolvedDependency]:
+    ) -> None:
         request = Request(scope, receive, send)
         previous_inner_astack = scope.get("fastapi_inner_astack", _SCOPE_MISSING)
         previous_function_astack = scope.get("fastapi_function_astack", _SCOPE_MISSING)
+        response_awaited = False
         try:
             async with AsyncExitStack() as request_stack:
                 scope["fastapi_inner_astack"] = request_stack
-                async with AsyncExitStack() as function_stack:
-                    scope["fastapi_function_astack"] = function_stack
-                    solved_result = await solve_dependencies(
-                        request=request,
-                        dependant=dependant,
-                        dependency_overrides_provider=dependency_overrides_provider,
-                        async_exit_stack=request_stack,
-                        embed_body_fields=embed_body_fields,
+                response: Response | None = None
+                try:
+                    async with AsyncExitStack() as function_stack:
+                        scope["fastapi_function_astack"] = function_stack
+                        solved_result = await solve_dependencies(
+                            request=request,
+                            dependant=dependant,
+                            dependency_overrides_provider=dependency_overrides_provider,
+                            async_exit_stack=request_stack,
+                            embed_body_fields=embed_body_fields,
+                        )
+                        if solved_result.errors:
+                            raise RequestValidationError(solved_result.errors)
+                        response = await route.app.get_response_for_scope(scope)
+                        if response.background is None:
+                            response.background = solved_result.background_tasks
+                        if solved_result._response is not None:
+                            response.headers.raw.extend(
+                                solved_result._response.headers.raw
+                            )
+                finally:
+                    if previous_function_astack is _SCOPE_MISSING:
+                        scope.pop("fastapi_function_astack", None)
+                    else:
+                        scope["fastapi_function_astack"] = previous_function_astack
+                if response is None:
+                    raise FastAPIError(
+                        "Response not awaited. There's a high chance that the "
+                        "application code is raising an exception and a dependency with yield "
+                        "has a block with a bare except, or a block with except Exception, "
+                        "and is not raising the exception again. Read more about it in the "
+                        "docs: https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#dependencies-with-yield-and-except"
                     )
-                    if solved_result.errors:
-                        raise RequestValidationError(solved_result.errors)
-                    yield solved_result
+                await response(scope, receive, send)
+                response_awaited = True
+            if not response_awaited:
+                raise FastAPIError(
+                    "Response not awaited. There's a high chance that the "
+                    "application code is raising an exception and a dependency with yield "
+                    "has a block with a bare except, or a block with except Exception, "
+                    "and is not raising the exception again. Read more about it in the "
+                    "docs: https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#dependencies-with-yield-and-except"
+                )
         finally:
             if previous_inner_astack is _SCOPE_MISSING:
                 scope.pop("fastapi_inner_astack", None)
             else:
                 scope["fastapi_inner_astack"] = previous_inner_astack
-            if previous_function_astack is _SCOPE_MISSING:
-                scope.pop("fastapi_function_astack", None)
-            else:
-                scope["fastapi_function_astack"] = previous_function_astack
 
 
 class _TrackedRouteList(list[BaseRoute]):
@@ -4982,10 +5088,6 @@ class APIRouter(routing.Router):
             _IncludedRouter(original_router=router, include_context=include_context)
         )
         self._mark_routes_changed()
-        for handler in router.on_startup:
-            self.add_event_handler("startup", handler)
-        for handler in router.on_shutdown:
-            self.add_event_handler("shutdown", handler)
         self.lifespan_context = _merge_lifespan_context(
             self.lifespan_context,
             router.lifespan_context,

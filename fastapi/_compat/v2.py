@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, is_dataclass
 from dataclasses import field as dataclass_field
+from dataclasses import fields as dataclass_fields
 from enum import Enum
 from functools import lru_cache
 from typing import (
@@ -29,6 +30,7 @@ from pydantic._internal import _typing_extra as _pydantic_typing_extra
 from pydantic._internal._schema_generation_shared import (  # type: ignore[attr-defined]
     GetJsonSchemaHandler as GetJsonSchemaHandler,
 )
+from pydantic.fields import ComputedFieldInfo
 from pydantic.fields import FieldInfo as FieldInfo
 from pydantic.json_schema import GenerateJsonSchema as _GenerateJsonSchema
 from pydantic.json_schema import JsonSchemaValue as JsonSchemaValue
@@ -38,6 +40,8 @@ from pydantic_core import Url as Url
 from pydantic_core.core_schema import (
     with_info_plain_validator_function as with_info_plain_validator_function,
 )
+from typing_extensions import is_typeddict
+from typing_inspection.typing_objects import is_typealiastype
 
 RequiredParam = PydanticUndefined
 Undefined = PydanticUndefined
@@ -339,34 +343,137 @@ class ModelField:
         return id(self)
 
 
-def _annotation_has_computed_fields(
-    annotation: Any, *, known_models: set[type[BaseModel]]
-) -> bool:
-    if lenient_issubclass(annotation, BaseModel):
-        if annotation in known_models:
+def _annotation_has_computed_fields(annotation: Any, *, known_types: set[Any]) -> bool:
+    if is_typealiastype(annotation):
+        if annotation in known_types:
             return False
-        known_models.add(annotation)
+        known_types.add(annotation)
+        return _annotation_has_computed_fields(
+            annotation.__value__, known_types=known_types
+        )
+    if lenient_issubclass(annotation, BaseModel):
+        if annotation in known_types:
+            return False
+        known_types.add(annotation)
         if annotation.model_computed_fields:
             return True
         return any(
             _annotation_has_computed_fields(
-                field_info.annotation, known_models=known_models
+                field_info.annotation, known_types=known_types
             )
             for field_info in annotation.model_fields.values()
         )
+    if isinstance(annotation, type) and is_dataclass(annotation):
+        if annotation in known_types:
+            return False
+        known_types.add(annotation)
+        pydantic_decorators = annotation.__dict__.get("__pydantic_decorators__")
+        if pydantic_decorators is not None and pydantic_decorators.computed_fields:
+            return True
+        pydantic_fields = annotation.__dict__.get("__pydantic_fields__")
+        if pydantic_fields is not None:
+            return any(
+                _annotation_has_computed_fields(
+                    field_info.annotation, known_types=known_types
+                )
+                for field_info in pydantic_fields.values()
+            )
+        for base in annotation.__mro__:
+            base_decorators = base.__dict__.get("__pydantic_decorators__")
+            if base_decorators is not None and base_decorators.computed_fields:
+                return True
+            for attr_value in base.__dict__.values():
+                if isinstance(
+                    getattr(attr_value, "decorator_info", None), ComputedFieldInfo
+                ):
+                    return True
+        return any(
+            _annotation_has_computed_fields(dc_field.type, known_types=known_types)
+            for dc_field in dataclass_fields(annotation)
+        )
+    if is_typeddict(annotation):
+        if annotation in known_types:
+            return False
+        known_types.add(annotation)
+        return any(
+            _annotation_has_computed_fields(field_type, known_types=known_types)
+            for field_type in getattr(annotation, "__annotations__", {}).values()
+        )
+    origin = get_origin(annotation)
+    if origin is not None and (
+        is_typealiastype(origin)
+        or is_typeddict(origin)
+        or (isinstance(origin, type) and is_dataclass(origin))
+    ):
+        if _annotation_has_computed_fields(origin, known_types=known_types):
+            return True
     return any(
-        _annotation_has_computed_fields(arg, known_models=known_models)
+        _annotation_has_computed_fields(arg, known_types=known_types)
         for arg in get_args(annotation)
     )
 
 
+_NON_SCHEMA_CORE_KEYS = frozenset(
+    {
+        "metadata",
+        "default",
+        "expected",
+        "custom_error_context",
+        "config",
+        "function",
+        "validation_alias",
+        "discriminator",
+        "include",
+        "exclude",
+    }
+)
+
+
+def _core_schema_has_computed_fields(schema: Any, seen: set[int]) -> bool:
+    if isinstance(schema, dict):
+        schema_id = id(schema)
+        if schema_id in seen:
+            return False
+        seen.add(schema_id)
+        computed_fields = schema.get("computed_fields")
+        if isinstance(computed_fields, list) and any(
+            isinstance(cf, dict) and cf.get("type") == "computed-field"
+            for cf in computed_fields
+        ):
+            return True
+        for key, value in schema.items():
+            if key in _NON_SCHEMA_CORE_KEYS:
+                continue
+            if key in ("fields", "choices") and isinstance(value, dict):
+                value_id = id(value)
+                if value_id in seen:
+                    continue
+                seen.add(value_id)
+                if any(
+                    _core_schema_has_computed_fields(child, seen)
+                    for child in value.values()
+                ):
+                    return True
+            elif _core_schema_has_computed_fields(value, seen):
+                return True
+        return False
+    if isinstance(schema, (list, tuple)):
+        schema_id = id(schema)
+        if schema_id in seen:
+            return False
+        seen.add(schema_id)
+        return any(_core_schema_has_computed_fields(item, seen) for item in schema)
+    return False
+
+
 def _has_computed_fields(field: ModelField) -> bool:
     type_adapter_core_schema = field._type_adapter.core_schema
-    # Dataclasses can have computed fields without being BaseModel subclasses.
-    if type_adapter_core_schema.get("schema", {}).get("computed_fields", []):
+    # Dataclasses, TypedDicts, and forward refs can have computed fields
+    # without being BaseModel subclasses.
+    if _core_schema_has_computed_fields(type_adapter_core_schema, seen=set()):
         return True
     return _annotation_has_computed_fields(
-        field.field_info.annotation, known_models=set()
+        field.field_info.annotation, known_types=set()
     )
 
 

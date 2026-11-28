@@ -44,6 +44,7 @@ class _DependantRuntimeCache:
     call: Callable[..., Any] | None
     call_kind: int
     cm_factory: Callable[..., Any] | None
+    sync_gen_needs_deferred_call: bool
     oauth_scopes: tuple[str, ...]
     cache_key: DependencyCacheKey
     scope: Literal["function", "request"] | None
@@ -275,6 +276,7 @@ def _get_dependant_runtime_cache(
     if cached is not None and cached.call is call and cached.scope == dependant.scope:
         return cached
     cm_factory: Callable[..., Any] | None = None
+    sync_gen_needs_deferred_call = False
     if call is None:
         call_kind = _CALL_SYNC
     elif _is_async_gen_callable(call):
@@ -283,6 +285,7 @@ def _get_dependant_runtime_cache(
     elif _is_gen_callable(call):
         call_kind = _CALL_GEN
         cm_factory = contextmanager(call)
+        sync_gen_needs_deferred_call = not inspect.isgeneratorfunction(_impartial(call))
     elif _is_coroutine_callable(call):
         call_kind = _CALL_CORO
     else:
@@ -298,6 +301,7 @@ def _get_dependant_runtime_cache(
         call=call,
         call_kind=call_kind,
         cm_factory=cm_factory,
+        sync_gen_needs_deferred_call=sync_gen_needs_deferred_call,
         oauth_scopes=oauth_scopes,
         cache_key=(call, scopes_for_cache, computed_scope),
         scope=dependant.scope,

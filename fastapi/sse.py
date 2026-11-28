@@ -40,6 +40,8 @@ def _check_single_line(v: str | None, field_name: str) -> str | None:
 
 
 def _check_event_single_line(v: str | None) -> str | None:
+    if v is not None and "\0" in v:
+        raise ValueError("SSE 'event' must not contain null characters")
     return _check_single_line(v, "event")
 
 
@@ -229,6 +231,7 @@ def format_sse_event(
             lines.append(f": {line}")
 
     if event is not None:
+        _check_event_single_line(event)
         lines.append(f"event: {event}")
 
     if data_str is not None:
@@ -236,9 +239,12 @@ def format_sse_event(
             lines.append(f"data: {line}")
 
     if id is not None:
+        _check_id_valid(id)
         lines.append(f"id: {id}")
 
     if retry is not None:
+        if isinstance(retry, bool) or not isinstance(retry, int) or retry < 0:
+            raise ValueError("SSE 'retry' must be a non-negative integer")
         lines.append(f"retry: {retry}")
 
     lines.append("")

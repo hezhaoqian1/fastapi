@@ -1,7 +1,9 @@
+import threading
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from contextlib import asynccontextmanager as asynccontextmanager
 from types import TracebackType
-from typing import TypeVar
+from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary
 
 import anyio.to_thread
@@ -21,6 +23,33 @@ _dependency_semaphores: RunVar[
 ] = RunVar("fastapi_dependency_semaphores")
 
 
+async def _exit_contextmanager_in_threadpool(
+    cm: AbstractContextManager[Any],
+    exc_type: type[BaseException] | None,
+    exc_value: BaseException | None,
+    traceback: TracebackType | None,
+) -> bool:
+    # blocking __exit__ from running waiting on a free thread
+    # can create race conditions/deadlocks if the context manager itself
+    # has its own internal pool (e.g. a database connection pool)
+    # to avoid this we let __exit__ run without a capacity limit
+    # since we're creating a new limiter for each call, any non-zero limit
+    # works (1 is arbitrary)
+    exit_limiter = CapacityLimiter(1)
+    suppressed = False
+    with CancelScope(shield=True):
+        suppressed = bool(
+            await anyio.to_thread.run_sync(
+                cm.__exit__,
+                exc_type,
+                exc_value,
+                traceback,
+                limiter=exit_limiter,
+            )
+        )
+    return suppressed
+
+
 class _ThreadpoolContextManager(AbstractAsyncContextManager[_T]):
     __slots__ = ("_cm",)
 
@@ -28,9 +57,46 @@ class _ThreadpoolContextManager(AbstractAsyncContextManager[_T]):
         self._cm = cm
 
     async def __aenter__(self) -> _T:
-        # AnyIO cancellation waits for a running worker, but not for worker capacity.
-        # Only call __exit__ after __enter__ has succeeded.
-        return await run_in_threadpool(self._cm.__enter__)
+        # Both AnyIO cancellation (which waits for a running worker before
+        # raising) and raw asyncio.Task.cancel() (which cancels the awaited
+        # future while the worker is still inside __enter__) can prevent
+        # AsyncExitStack from registering __aexit__. Coordinate ownership via
+        # a lock so __exit__ runs exactly once whenever __enter__ succeeds.
+        lock = threading.Lock()
+        entered = False
+        abandoned_exc: BaseException | None = None
+
+        def _enter() -> _T:
+            nonlocal entered
+            with lock:
+                if abandoned_exc is not None:
+                    return cast(_T, None)
+            value = self._cm.__enter__()
+            with lock:
+                if abandoned_exc is not None:
+                    exc = abandoned_exc
+                else:
+                    entered = True
+                    return value
+            self._cm.__exit__(type(exc), exc, exc.__traceback__)
+            return value
+
+        try:
+            value = await run_in_threadpool(_enter)
+            await checkpoint_if_cancelled()
+            return value
+        except BaseException as exc:
+            with lock:
+                if entered:
+                    should_exit = True
+                else:
+                    abandoned_exc = exc
+                    should_exit = False
+            if should_exit:
+                await _exit_contextmanager_in_threadpool(
+                    self._cm, type(exc), exc, exc.__traceback__
+                )
+            raise
 
     async def __aexit__(
         self,
@@ -38,31 +104,87 @@ class _ThreadpoolContextManager(AbstractAsyncContextManager[_T]):
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> bool:
-        # blocking __exit__ from running waiting on a free thread
-        # can create race conditions/deadlocks if the context manager itself
-        # has its own internal pool (e.g. a database connection pool)
-        # to avoid this we let __exit__ run without a capacity limit
-        # since we're creating a new limiter for each call, any non-zero limit
-        # works (1 is arbitrary)
-        exit_limiter = CapacityLimiter(1)
-        suppressed = False
-        with CancelScope(shield=True):
-            suppressed = bool(
-                await anyio.to_thread.run_sync(
-                    self._cm.__exit__,
-                    exc_type,
-                    exc_value,
-                    traceback,
-                    limiter=exit_limiter,
-                )
-            )
-        return suppressed
+        return await _exit_contextmanager_in_threadpool(
+            self._cm, exc_type, exc_value, traceback
+        )
 
 
 def contextmanager_in_threadpool(
     cm: AbstractContextManager[_T],
 ) -> AbstractAsyncContextManager[_T]:
     return _ThreadpoolContextManager(cm)
+
+
+class _DeferredThreadpoolContextManager(AbstractAsyncContextManager[_T]):
+    __slots__ = ("_cm_factory", "_kwargs", "_cm")
+
+    def __init__(
+        self,
+        cm_factory: Callable[..., AbstractContextManager[_T]],
+        kwargs: dict[str, Any],
+    ) -> None:
+        self._cm_factory = cm_factory
+        self._kwargs = kwargs
+        self._cm: AbstractContextManager[_T] | None = None
+
+    async def __aenter__(self) -> _T:
+        lock = threading.Lock()
+        entered = False
+        abandoned_exc: BaseException | None = None
+
+        def _enter() -> _T:
+            nonlocal entered
+            with lock:
+                if abandoned_exc is not None:
+                    return cast(_T, None)
+            cm = self._cm_factory(**self._kwargs)
+            self._cm = cm
+            value = cm.__enter__()
+            with lock:
+                if abandoned_exc is not None:
+                    exc = abandoned_exc
+                else:
+                    entered = True
+                    return value
+            cm.__exit__(type(exc), exc, exc.__traceback__)
+            return value
+
+        try:
+            value = await run_in_threadpool(_enter)
+            await checkpoint_if_cancelled()
+            return value
+        except BaseException as exc:
+            with lock:
+                if entered:
+                    should_exit = True
+                    cm = self._cm
+                else:
+                    abandoned_exc = exc
+                    should_exit = False
+                    cm = None
+            if should_exit and cm is not None:
+                await _exit_contextmanager_in_threadpool(
+                    cm, type(exc), exc, exc.__traceback__
+                )
+            raise
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool:
+        assert self._cm is not None
+        return await _exit_contextmanager_in_threadpool(
+            self._cm, exc_type, exc_value, traceback
+        )
+
+
+def _deferred_contextmanager_in_threadpool(
+    cm_factory: Callable[..., AbstractContextManager[_T]],
+    kwargs: dict[str, Any],
+) -> AbstractAsyncContextManager[_T]:
+    return _DeferredThreadpoolContextManager(cm_factory, kwargs)
 
 
 class _ShieldedExitAsyncContextManager(AbstractAsyncContextManager[_T]):
