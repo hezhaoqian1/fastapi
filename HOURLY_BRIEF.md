@@ -170,3 +170,24 @@ Every single workload bucket sped up in unison by cutting `2.69×` AnyIO `_run_c
   3. **P1 OpenAPI 3.1 `@computed_field` Loss (`fastapi/_compat/v2.py`)**: Under `separate_input_output_schemas=False`, `_core_schema_has_computed_fields` + `typing_extensions.is_typeddict` + own `__dict__` inspection preserve `@computed_field` for Pydantic dataclasses in containers/unions, mixed stdlib/Pydantic subclasses, `typing_extensions.TypedDict`, generic `TypedDict`, PEP 695 `TypeAliasType`, and PEP 563 forward refs (immune to `CustomErrorSchema` & `TaggedUnionSchema` edge cases).
   4. **P0 Multipart Form 500 Crash (`fastapi/dependencies/utils.py:1103`)**: Guarded `len(value) == 0` with `isinstance(value, Sized)` so uploading a file part for `Form()` `Json[list[...]]` returns HTTP 422 instead of 500 `TypeError`.
 - **Full Suite**: **5,625 passed** (5,247 native + **378** `tests/lab/`), 41 skipped, 1 xfailed, **0 failed (126.80s)**; `mypy`/`ty`/`ruff` 0 errors; read-only `diff-reviewer` **`VERDICT: APPROVE`**.
+
+## 8. Deep Nested Provider Benchmark & PR #12 / #13 / #14 / #15 Final Numbers (`07:56+08:00`)
+- **Reproducible Benchmark**: [benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | Snapshot: [deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)
+- **Back-to-Back Verified Numbers (`85b5392` pre-DI-track → `cf5cbc2` PR #12+13 → `76e8509` PR #14, isolated worktree `fastapi.__file__` verified)**:
+
+| Scenario | Startup `85b5392 → HEAD` | Unique Nodes | Runtime p50 `85b5392 → PR #12+13 → PR #14` | OpenAPI SHA |
+| :--- | ---: | ---: | ---: | :---: |
+| `linear_depth15_async_4params` | `0.84 → 0.71 ms` (**1.2×**) | `16 → 16` | `20.55 → 23.32 → 23.34 µs` (0 regression) | — |
+| `linear_depth15_async_300_overrides` | `0.84 → 0.71 ms` (**1.2×**) | `16 → 16` | `25.61 → 34.04 → 33.33 µs` (flat $O(1)$) | — |
+| `linear_depth15_async_2000_overrides` | — | `16 → 16` | `25.89 → 38.65 → 33.10 µs` ($O(K)\to O(1)$) | — |
+| `linear_depth15_async_yield` | `0.34 → 0.25 ms` (**1.3×**) | `16 → 16` | `57.96 → 63.32 → 62.64 µs` (`1.0×`) | — |
+| `everyday_crud_8dep` | `1.06 → 0.46 ms` (**2.3×**) | `30 → 9` | `38.87 → 28.76 µs` (**1.4×**) | — |
+| `enterprise_28dep_5routes` | `189.76 → 7.46 ms` (**25.4×**) | `980 → 76` | `810.10 → 129.76 µs` (**6.2×**) | **EXACT** |
+| `enterprise_28dep_5routes` *(1 DB override)* | — | — | `2,347.97 → 227.87 → 223.67 µs` (**10.5×**) | — |
+| `enterprise_28dep_5routes` *(DB + 2,000 unrelated)* | — | — | `2,354.03 → 2,516.03 → 245.43 µs` (**10.25× vs PR #12+13**) | — |
+| `diamond_depth10` | `253.36 → 0.73 ms` (**345.2×**) | `2,048 → 22` | `11,273.70 → 22.30 µs` (**505.5×**) | **EXACT** |
+| `diamond_depth10_security` | `409.18 → 0.90 ms` (**455.7×**) | `2,048 → 22` | `8,280.90 → 30.60 µs` (**270.6×**) | — |
+| `diamond_depth8_uploadfile` | `93.42 → 0.39 ms` (**240.8×**) | `512 → 18` | `296,010.55 → 401.35 µs` (**737.5×**) | — |
+
+- **PR #15 (`87e7546`, OpenAPI 3.1 / `TypeAdapter` LRU + `get_definitions()` dedup)**: 500-route large app cold startup `275.10 → 192.25 ms` (**1.43×**) / cold OpenAPI `250.01 → 182.59 ms` (**1.37×**); 500-route flat scalar cold startup `1,376.05 → 385.42 ms` (**3.57×**) / cold OpenAPI `528.45 → 193.66 ms` (**2.73×**), OpenAPI SHA-256 **EXACT**; full suite **`5,771 passed, 41 skipped, 1 xfailed, 0 failed`**, `diff-reviewer` **`APPROVE`**.
+- **Next Point (PR #16)**: Read-only `5c11b707` finalizing F7 + F8 OpenAPI 3.1 exactness blueprint (`git status` 0 files).
