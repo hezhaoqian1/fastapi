@@ -74,6 +74,7 @@ from fastapi.dependencies.models import (
 )
 from fastapi.dependencies.utils import (
     SolvedDependency,
+    _DependantBuildCache,
     _get_body_field,
     _get_flat_body_params,
     _should_embed_body_fields,
@@ -1683,11 +1684,25 @@ def _build_dependant_with_parameterless_dependencies(
     call: Callable[..., Any],
     dependencies: Sequence[params.Depends],
 ) -> tuple[Dependant, list[ModelField], bool]:
-    dependant = get_dependant(path=path, call=call, scope="function")
+    build_cache = (
+        _DependantBuildCache(get_path_param_names(path) if "{" in path else set())
+        if dependencies
+        else None
+    )
+    dependant = get_dependant(
+        path=path,
+        call=call,
+        scope="function",
+        _build_cache=build_cache,
+    )
     for depends in dependencies[::-1]:
         dependant.dependencies.insert(
             0,
-            get_parameterless_sub_dependant(depends=depends, path=path),
+            get_parameterless_sub_dependant(
+                depends=depends,
+                path=path,
+                _build_cache=build_cache,
+            ),
         )
     body_params = _get_flat_body_params(dependant)
     embed_body_fields = _should_embed_body_fields(body_params)
@@ -2561,6 +2576,7 @@ class _EffectiveRouteContext:
                     if "{" in context.path_format
                     else frozenset()
                 )
+                router_build_cache: _DependantBuildCache | None = None
                 for dep_index, depends in enumerate(include_context.dependencies):
                     cached_entry = (
                         _router_dep_cache.get((dep_index, path_param_names_fs))
@@ -2575,8 +2591,14 @@ class _EffectiveRouteContext:
                         if dep_has_body:
                             router_deps_have_body = True
                     else:
+                        if router_build_cache is None:
+                            router_build_cache = _DependantBuildCache(
+                                set(path_param_names_fs)
+                            )
                         sub_dep = get_parameterless_sub_dependant(
-                            depends=depends, path=context.path_format
+                            depends=depends,
+                            path=context.path_format,
+                            _build_cache=router_build_cache,
                         )
                         dep_has_body = bool(_get_flat_body_params(sub_dep))
                         if _router_dep_cache is not None:

@@ -153,7 +153,105 @@ def ensure_multipart_is_installed() -> None:
             raise RuntimeError(multipart_not_installed_error) from None
 
 
-def get_parameterless_sub_dependant(*, depends: params.Depends, path: str) -> Dependant:
+_SubtreeKey = tuple[
+    int,
+    tuple[str, ...] | None,
+    tuple[str, ...] | None,
+    Literal["function", "request"] | None,
+]
+_ExactKey = tuple[_SubtreeKey, str | None, bool, int | None]
+_SubDepSpec = tuple[
+    str,
+    Callable[..., Any],
+    tuple[str, ...],
+    bool,
+    Literal["function", "request"] | None,
+    _DependencyConcurrency | None,
+]
+_CallAnalysis = tuple[Dependant, bool, tuple[_SubDepSpec, ...]]
+
+
+class _DependantBuildCache:
+    __slots__ = (
+        "path_param_names",
+        "call_analysis",
+        "sub_dependants",
+        "exact_sub_dependants",
+    )
+
+    def __init__(self, path_param_names: set[str]) -> None:
+        self.path_param_names: set[str] = path_param_names
+        self.call_analysis: dict[int, _CallAnalysis] = {}
+        self.sub_dependants: dict[_SubtreeKey, Dependant] = {}
+        self.exact_sub_dependants: dict[_ExactKey, Dependant] = {}
+
+
+def _clone_dependant_from_template(
+    template: Dependant,
+    *,
+    dependencies: list[Dependant],
+    name: str | None,
+    own_oauth_scopes: list[str] | None,
+    parent_oauth_scopes: list[str] | None,
+    use_cache: bool,
+    path: str | None,
+    scope: Literal["function", "request"] | None,
+    concurrency: _DependencyConcurrency | None,
+) -> Dependant:
+    return Dependant(
+        path_params=list(template.path_params),
+        query_params=list(template.query_params),
+        header_params=list(template.header_params),
+        cookie_params=list(template.cookie_params),
+        body_params=list(template.body_params),
+        dependencies=dependencies,
+        name=name,
+        call=template.call,
+        request_param_name=template.request_param_name,
+        websocket_param_name=template.websocket_param_name,
+        http_connection_param_name=template.http_connection_param_name,
+        response_param_name=template.response_param_name,
+        background_tasks_param_name=template.background_tasks_param_name,
+        security_scopes_param_name=template.security_scopes_param_name,
+        own_oauth_scopes=(
+            list(own_oauth_scopes) if own_oauth_scopes is not None else None
+        ),
+        parent_oauth_scopes=(
+            list(parent_oauth_scopes) if parent_oauth_scopes is not None else None
+        ),
+        use_cache=use_cache,
+        path=path,
+        scope=scope,
+        concurrency=concurrency,
+    )
+
+
+def _clone_dependant_for_edge(
+    template: Dependant,
+    *,
+    name: str | None,
+    use_cache: bool,
+    concurrency: _DependencyConcurrency | None,
+) -> Dependant:
+    return _clone_dependant_from_template(
+        template,
+        dependencies=list(template.dependencies),
+        name=name,
+        own_oauth_scopes=template.own_oauth_scopes,
+        parent_oauth_scopes=template.parent_oauth_scopes,
+        use_cache=use_cache,
+        path=template.path,
+        scope=template.scope,
+        concurrency=concurrency,
+    )
+
+
+def get_parameterless_sub_dependant(
+    *,
+    depends: params.Depends,
+    path: str,
+    _build_cache: _DependantBuildCache | None = None,
+) -> Dependant:
     assert callable(depends.dependency), (
         "A parameter-less dependency must have a callable dependency"
     )
@@ -166,14 +264,29 @@ def get_parameterless_sub_dependant(*, depends: params.Depends, path: str) -> De
         scope=depends.scope,
         concurrency=depends._concurrency,
         own_oauth_scopes=own_oauth_scopes,
+        _build_cache=_build_cache,
+        _allow_cache=_build_cache is not None,
     )
 
 
 def _get_flat_body_params(dependant: Dependant) -> list[ModelField]:
     body_params: list[ModelField] = []
+    visited_call_ids: set[int] = set()
+    visited_dependant_ids: set[int] = set()
     dependants = [dependant]
     while dependants:
         current_dependant = dependants.pop()
+        call = current_dependant.call
+        if call is not None:
+            call_id = id(call)
+            if call_id in visited_call_ids:
+                continue
+            visited_call_ids.add(call_id)
+        else:
+            dep_id = id(current_dependant)
+            if dep_id in visited_dependant_ids:
+                continue
+            visited_dependant_ids.add(dep_id)
         body_params.extend(current_dependant.body_params)
         dependants.extend(reversed(current_dependant.dependencies))
     return body_params
@@ -343,8 +456,97 @@ def get_dependant(
     scope: Literal["function", "request"] | None = None,
     concurrency: _DependencyConcurrency | None = None,
     _call_stack: tuple[Callable[..., Any], ...] = (),
+    _build_cache: _DependantBuildCache | None = None,
+    _allow_cache: bool = False,
 ) -> Dependant:
     _check_dependency_cycle(call, _call_stack)
+    call_id = 0
+    subtree_key: _SubtreeKey | None = None
+    exact_key: _ExactKey | None = None
+    if _build_cache is not None:
+        call_id = id(call)
+        own_key = tuple(own_oauth_scopes) if own_oauth_scopes is not None else None
+        parent_key = (
+            tuple(parent_oauth_scopes) if parent_oauth_scopes is not None else None
+        )
+        subtree_key = (call_id, own_key, parent_key, scope)
+        conc_key = id(concurrency) if concurrency is not None else None
+        exact_key = (subtree_key, name, use_cache, conc_key)
+        if _allow_cache:
+            cached_exact = _build_cache.exact_sub_dependants.get(exact_key)
+            if (
+                cached_exact is not None
+                and cached_exact.call is call
+                and cached_exact.concurrency is concurrency
+            ):
+                return cached_exact
+        cached_sub = _build_cache.sub_dependants.get(subtree_key)
+        if cached_sub is not None and cached_sub.call is call:
+            cloned = _clone_dependant_for_edge(
+                cached_sub,
+                name=name,
+                use_cache=use_cache,
+                concurrency=concurrency,
+            )
+            if _allow_cache:
+                _build_cache.exact_sub_dependants[exact_key] = cloned
+            return cloned
+        analyzed = _build_cache.call_analysis.get(call_id)
+        if analyzed is not None and analyzed[0].call is call:
+            template, cached_is_gen, cached_specs = analyzed
+            dependencies: list[Dependant] = []
+            if cached_specs:
+                next_call_stack = (*_call_stack, call)
+                current_scopes = (parent_oauth_scopes or []) + (own_oauth_scopes or [])
+                for (
+                    spec_name,
+                    spec_call,
+                    spec_own_scopes,
+                    spec_use_cache,
+                    spec_scope,
+                    spec_concurrency,
+                ) in cached_specs:
+                    if (
+                        spec_scope == "function"
+                        and cached_is_gen
+                        and (not scope or scope == "request")
+                    ):
+                        call_name = getattr(call, "__name__", "<unnamed_callable>")
+                        raise DependencyScopeError(
+                            f'The dependency "{call_name}" has a scope of '
+                            '"request", it cannot depend on dependencies with scope "function".'
+                        )
+                    dependencies.append(
+                        get_dependant(
+                            path=path,
+                            call=spec_call,
+                            name=spec_name,
+                            own_oauth_scopes=list(spec_own_scopes),
+                            parent_oauth_scopes=list(current_scopes),
+                            use_cache=spec_use_cache,
+                            scope=spec_scope,
+                            concurrency=spec_concurrency,
+                            _call_stack=next_call_stack,
+                            _build_cache=_build_cache,
+                            _allow_cache=True,
+                        )
+                    )
+            dependant = _clone_dependant_from_template(
+                template,
+                dependencies=dependencies,
+                name=name,
+                own_oauth_scopes=own_oauth_scopes,
+                parent_oauth_scopes=parent_oauth_scopes,
+                use_cache=use_cache,
+                path=path,
+                scope=scope,
+                concurrency=concurrency,
+            )
+            if _allow_cache:
+                _build_cache.sub_dependants[subtree_key] = dependant
+                _build_cache.exact_sub_dependants[exact_key] = dependant
+            return dependant
+
     next_call_stack = (*_call_stack, call)
     dependant = Dependant(
         call=call,
@@ -357,9 +559,16 @@ def get_dependant(
         parent_oauth_scopes=parent_oauth_scopes,
     )
     current_scopes = (parent_oauth_scopes or []) + (own_oauth_scopes or [])
-    path_param_names = get_path_param_names(path)
+    path_param_names = (
+        _build_cache.path_param_names
+        if _build_cache is not None
+        else (get_path_param_names(path) if "{" in path else set())
+    )
+    build_cache = _build_cache
     endpoint_signature = get_typed_signature(call)
     signature_params = endpoint_signature.parameters
+    is_gen_for_scope_check: bool | None = None
+    sub_dep_specs: list[_SubDepSpec] | None = [] if _build_cache is not None else None
     for param_name, param in signature_params.items():
         param_details = analyze_param(
             param_name=param_name,
@@ -368,37 +577,50 @@ def get_dependant(
             path_param_names=path_param_names,
         )
         if param_details.depends is not None:
-            assert param_details.depends.dependency
-            if (
-                (
-                    _is_gen_callable(dependant.call)
-                    or _is_async_gen_callable(dependant.call)
-                )
-                and _get_computed_scope(dependant=dependant) == "request"
-                and param_details.depends.scope == "function"
-            ):
-                assert dependant.call
-                call_name = getattr(dependant.call, "__name__", "<unnamed_callable>")
-                raise DependencyScopeError(
-                    f'The dependency "{call_name}" has a scope of '
-                    '"request", it cannot depend on dependencies with scope "function".'
-                )
+            dep_call = param_details.depends.dependency
+            assert dep_call
+            if param_details.depends.scope == "function":
+                if is_gen_for_scope_check is None:
+                    is_gen_for_scope_check = _is_gen_callable(
+                        call
+                    ) or _is_async_gen_callable(call)
+                if is_gen_for_scope_check and (not scope or scope == "request"):
+                    call_name = getattr(call, "__name__", "<unnamed_callable>")
+                    raise DependencyScopeError(
+                        f'The dependency "{call_name}" has a scope of '
+                        '"request", it cannot depend on dependencies with scope "function".'
+                    )
             sub_own_oauth_scopes: list[str] = []
             if isinstance(param_details.depends, params.Security):
                 if param_details.depends.scopes:
                     sub_own_oauth_scopes = list(param_details.depends.scopes)
+            if build_cache is None:
+                build_cache = _DependantBuildCache(path_param_names)
             sub_dependant = get_dependant(
                 path=path,
-                call=param_details.depends.dependency,
+                call=dep_call,
                 name=param_name,
                 own_oauth_scopes=sub_own_oauth_scopes,
-                parent_oauth_scopes=current_scopes,
+                parent_oauth_scopes=list(current_scopes),
                 use_cache=param_details.depends.use_cache,
                 scope=param_details.depends.scope,
                 concurrency=param_details.depends._concurrency,
                 _call_stack=next_call_stack,
+                _build_cache=build_cache,
+                _allow_cache=True,
             )
             dependant.dependencies.append(sub_dependant)
+            if sub_dep_specs is not None:
+                sub_dep_specs.append(
+                    (
+                        param_name,
+                        dep_call,
+                        tuple(sub_own_oauth_scopes),
+                        param_details.depends.use_cache,
+                        param_details.depends.scope,
+                        param_details.depends._concurrency,
+                    )
+                )
             continue
         if _add_non_field_param_to_dependency(
             param_name=param_name,
@@ -415,6 +637,17 @@ def get_dependant(
             dependant.body_params.append(param_details.field)
         else:
             add_param_to_fields(field=param_details.field, dependant=dependant)
+    if _build_cache is not None:
+        assert sub_dep_specs is not None
+        _build_cache.call_analysis[call_id] = (
+            dependant,
+            bool(is_gen_for_scope_check),
+            tuple(sub_dep_specs),
+        )
+        if _allow_cache:
+            assert subtree_key is not None and exact_key is not None
+            _build_cache.sub_dependants[subtree_key] = dependant
+            _build_cache.exact_sub_dependants[exact_key] = dependant
     return dependant
 
 
