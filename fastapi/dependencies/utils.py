@@ -778,6 +778,328 @@ class SolvedDependency(_SolvedDependencyBase):
         return self.__class__(**params)
 
 
+async def _solve_dependant(
+    *,
+    request: Request | WebSocket,
+    dependant: Dependant,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_cache: dict[DependencyCacheKey, Any],
+    request_astack: AsyncExitStack,
+    function_astack: AsyncExitStack,
+    embed_body_fields: bool,
+    uses_scopes_cache: _UsesScopesCache | None,
+    call_stack: tuple[Callable[..., Any], ...],
+) -> tuple[
+    dict[str, Any] | None,
+    list[Any] | None,
+    StarletteBackgroundTasks | None,
+    Response | None,
+]:
+    values: dict[str, Any] | None = None
+    errors: list[Any] | None = None
+    for sub_dependant in dependant.dependencies:
+        call = sub_dependant.call
+        assert call is not None
+        use_sub_dependant = sub_dependant
+        next_call_stack = call_stack
+        if overrides:
+            if call in overrides:
+                call = overrides[call]
+                _check_dependency_cycle(call, call_stack)
+                assert sub_dependant.path is not None
+                use_sub_dependant = get_dependant(
+                    path=sub_dependant.path,
+                    call=call,
+                    name=sub_dependant.name,
+                    own_oauth_scopes=sub_dependant.own_oauth_scopes,
+                    parent_oauth_scopes=sub_dependant.parent_oauth_scopes,
+                    scope=sub_dependant.scope,
+                    concurrency=sub_dependant.concurrency,
+                )
+            else:
+                _check_dependency_cycle(call, call_stack)
+            next_call_stack = (*call_stack, call)
+
+        if use_sub_dependant is sub_dependant:
+            sub_rt = _get_dependant_runtime_cache(
+                dependant=sub_dependant,
+                uses_scopes_cache=uses_scopes_cache,
+            )
+            if sub_rt.has_no_inputs and not (
+                sub_dependant.dependencies
+                or sub_dependant.path_params
+                or sub_dependant.query_params
+                or sub_dependant.header_params
+                or sub_dependant.cookie_params
+                or sub_dependant.body_params
+                or sub_dependant.request_param_name
+                or sub_dependant.websocket_param_name
+                or sub_dependant.http_connection_param_name
+                or sub_dependant.response_param_name
+                or sub_dependant.background_tasks_param_name
+                or sub_dependant.security_scopes_param_name
+            ):
+                sub_values: dict[str, Any] | None = None
+            else:
+                (
+                    sub_values,
+                    sub_errors,
+                    background_tasks,
+                    response,
+                ) = await _solve_dependant(
+                    request=request,
+                    dependant=sub_dependant,
+                    body=body,
+                    background_tasks=background_tasks,
+                    response=response,
+                    overrides=overrides,
+                    dependency_cache=dependency_cache,
+                    request_astack=request_astack,
+                    function_astack=function_astack,
+                    embed_body_fields=embed_body_fields,
+                    uses_scopes_cache=uses_scopes_cache,
+                    call_stack=next_call_stack,
+                )
+                if sub_errors:
+                    if errors is None:
+                        errors = sub_errors
+                    else:
+                        errors.extend(sub_errors)
+                    continue
+            sub_dependant_cache_key = sub_rt.cache_key
+            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
+                solved = dependency_cache[sub_dependant_cache_key]
+            elif sub_rt.call_kind >= _CALL_GEN:
+                use_astack = (
+                    function_astack
+                    if sub_dependant.scope == "function"
+                    else request_astack
+                )
+                solved = await _solve_generator(
+                    request=request,
+                    dependant=sub_dependant,
+                    stack=use_astack,
+                    sub_values=sub_values if sub_values is not None else {},
+                    _runtime_cache=sub_rt,
+                )
+            elif sub_rt.call_kind == _CALL_CORO:
+                if sub_dependant.concurrency is None:
+                    solved = await (call(**sub_values) if sub_values else call())
+                else:
+                    async with sub_dependant.concurrency.get_semaphore():
+                        solved = await (call(**sub_values) if sub_values else call())
+            else:
+                if sub_dependant.concurrency is None:
+                    solved = (
+                        await run_in_threadpool(call, **sub_values)
+                        if sub_values
+                        else await run_in_threadpool(call)
+                    )
+                else:
+                    async with sub_dependant.concurrency.get_semaphore():
+                        solved = (
+                            await run_in_threadpool(call, **sub_values)
+                            if sub_values
+                            else await run_in_threadpool(call)
+                        )
+        else:
+            (
+                sub_values,
+                sub_errors,
+                background_tasks,
+                response,
+            ) = await _solve_dependant(
+                request=request,
+                dependant=use_sub_dependant,
+                body=body,
+                background_tasks=background_tasks,
+                response=response,
+                overrides=overrides,
+                dependency_cache=dependency_cache,
+                request_astack=request_astack,
+                function_astack=function_astack,
+                embed_body_fields=embed_body_fields,
+                uses_scopes_cache=uses_scopes_cache,
+                call_stack=next_call_stack,
+            )
+            if sub_errors:
+                if errors is None:
+                    errors = sub_errors
+                else:
+                    errors.extend(sub_errors)
+                continue
+            if uses_scopes_cache is None:
+                uses_scopes_cache = {}
+            raw_cache_key = _get_cache_key(
+                dependant=use_sub_dependant,
+                uses_scopes_cache=uses_scopes_cache,
+            )
+            sub_dependant_cache_key = (
+                sub_dependant.call,
+                raw_cache_key[1],
+                raw_cache_key[2],
+            )
+            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
+                solved = dependency_cache[sub_dependant_cache_key]
+            elif _is_gen_callable(use_sub_dependant.call) or _is_async_gen_callable(
+                use_sub_dependant.call
+            ):
+                use_astack = (
+                    function_astack
+                    if sub_dependant.scope == "function"
+                    else request_astack
+                )
+                solved = await _solve_generator(
+                    request=request,
+                    dependant=use_sub_dependant,
+                    stack=use_astack,
+                    sub_values=sub_values if sub_values is not None else {},
+                )
+            elif _is_coroutine_callable(use_sub_dependant.call):
+                if use_sub_dependant.concurrency is None:
+                    solved = await (call(**sub_values) if sub_values else call())
+                else:
+                    async with use_sub_dependant.concurrency.get_semaphore():
+                        solved = await (call(**sub_values) if sub_values else call())
+            else:
+                if use_sub_dependant.concurrency is None:
+                    solved = (
+                        await run_in_threadpool(call, **sub_values)
+                        if sub_values
+                        else await run_in_threadpool(call)
+                    )
+                else:
+                    async with use_sub_dependant.concurrency.get_semaphore():
+                        solved = (
+                            await run_in_threadpool(call, **sub_values)
+                            if sub_values
+                            else await run_in_threadpool(call)
+                        )
+        if sub_dependant.name is not None:
+            if values is None:
+                values = {sub_dependant.name: solved}
+            else:
+                values[sub_dependant.name] = solved
+        if sub_dependant_cache_key not in dependency_cache:
+            dependency_cache[sub_dependant_cache_key] = solved
+    if dependant.path_params:
+        path_values, path_errors = request_params_to_args(
+            dependant.path_params, request.path_params
+        )
+        if path_values:
+            if values is None:
+                values = path_values
+            else:
+                values.update(path_values)
+        if path_errors:
+            if errors is None:
+                errors = path_errors
+            else:
+                errors.extend(path_errors)
+    if dependant.query_params:
+        query_values, query_errors = request_params_to_args(
+            dependant.query_params,
+            request.query_params,
+        )
+        if query_values:
+            if values is None:
+                values = query_values
+            else:
+                values.update(query_values)
+        if query_errors:
+            if errors is None:
+                errors = query_errors
+            else:
+                errors.extend(query_errors)
+    if dependant.header_params:
+        header_values, header_errors = request_params_to_args(
+            dependant.header_params,
+            request.headers,
+        )
+        if header_values:
+            if values is None:
+                values = header_values
+            else:
+                values.update(header_values)
+        if header_errors:
+            if errors is None:
+                errors = header_errors
+            else:
+                errors.extend(header_errors)
+    if dependant.cookie_params:
+        cookie_values, cookie_errors = request_params_to_args(
+            dependant.cookie_params,
+            request.cookies,
+        )
+        if cookie_values:
+            if values is None:
+                values = cookie_values
+            else:
+                values.update(cookie_values)
+        if cookie_errors:
+            if errors is None:
+                errors = cookie_errors
+            else:
+                errors.extend(cookie_errors)
+    if dependant.body_params:
+        (
+            body_values,
+            body_errors,
+        ) = await request_body_to_args(  # body_params checked above
+            body_fields=dependant.body_params,
+            received_body=body,
+            embed_body_fields=embed_body_fields,
+        )
+        if body_values:
+            if values is None:
+                values = body_values
+            else:
+                values.update(body_values)
+        if body_errors:
+            if errors is None:
+                errors = body_errors
+            else:
+                errors.extend(body_errors)
+    if dependant.http_connection_param_name:
+        if values is None:
+            values = {}
+        values[dependant.http_connection_param_name] = request
+    if dependant.request_param_name and isinstance(request, Request):
+        if values is None:
+            values = {}
+        values[dependant.request_param_name] = request
+    elif dependant.websocket_param_name and isinstance(request, WebSocket):
+        if values is None:
+            values = {}
+        values[dependant.websocket_param_name] = request
+    if dependant.background_tasks_param_name:
+        if background_tasks is None:
+            background_tasks = BackgroundTasks()
+        if values is None:
+            values = {}
+        values[dependant.background_tasks_param_name] = background_tasks
+    if dependant.response_param_name:
+        if response is None:
+            response = _create_empty_response()
+        if values is None:
+            values = {}
+        values[dependant.response_param_name] = response
+    if dependant.security_scopes_param_name:
+        rt = _get_dependant_runtime_cache(
+            dependant=dependant,
+            uses_scopes_cache=uses_scopes_cache,
+        )
+        if values is None:
+            values = {}
+        values[dependant.security_scopes_param_name] = SecurityScopes(
+            scopes=list(rt.oauth_scopes)
+        )
+    return values, errors, background_tasks, response
+
+
 async def solve_dependencies(
     *,
     request: Request | WebSocket,
@@ -802,194 +1124,30 @@ async def solve_dependencies(
     assert isinstance(function_astack, AsyncExitStack), (
         "fastapi_function_astack not found in request scope"
     )
-    values: dict[str, Any] = {}
-    errors: list[Any] = []
     if dependency_cache is None:
         dependency_cache = {}
-    for sub_dependant in dependant.dependencies:
-        sub_dependant.call = cast(Callable[..., Any], sub_dependant.call)
-        call = sub_dependant.call
-        use_sub_dependant = sub_dependant
-        next_call_stack = _call_stack
-        if dependency_overrides_provider and (
-            overrides := dependency_overrides_provider.dependency_overrides
-        ):
-            original_call = sub_dependant.call
-            if original_call in overrides:
-                call = overrides[original_call]
-                _check_dependency_cycle(call, _call_stack)
-                assert sub_dependant.path is not None
-                use_sub_dependant = get_dependant(
-                    path=sub_dependant.path,
-                    call=call,
-                    name=sub_dependant.name,
-                    own_oauth_scopes=sub_dependant.own_oauth_scopes,
-                    parent_oauth_scopes=sub_dependant.parent_oauth_scopes,
-                    scope=sub_dependant.scope,
-                    concurrency=sub_dependant.concurrency,
-                )
-            else:
-                _check_dependency_cycle(call, _call_stack)
-            next_call_stack = (*_call_stack, call)
-
-        solved_result = await solve_dependencies(
-            request=request,
-            dependant=use_sub_dependant,
-            body=body,
-            background_tasks=background_tasks,
-            response=response,
-            dependency_overrides_provider=dependency_overrides_provider,
-            dependency_cache=dependency_cache,
-            async_exit_stack=async_exit_stack,
-            embed_body_fields=embed_body_fields,
-            _uses_scopes_cache=_uses_scopes_cache,
-            _call_stack=next_call_stack,
-        )
-        background_tasks = solved_result.background_tasks
-        response = solved_result._response
-        if solved_result.errors:
-            errors.extend(solved_result.errors)
-            continue
-        if use_sub_dependant is sub_dependant:
-            sub_rt = _get_dependant_runtime_cache(
-                dependant=sub_dependant,
-                uses_scopes_cache=_uses_scopes_cache,
-            )
-            sub_dependant_cache_key = sub_rt.cache_key
-            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
-                solved = dependency_cache[sub_dependant_cache_key]
-            elif sub_rt.call_kind >= _CALL_GEN:
-                use_astack = (
-                    function_astack
-                    if sub_dependant.scope == "function"
-                    else request_astack
-                )
-                solved = await _solve_generator(
-                    request=request,
-                    dependant=sub_dependant,
-                    stack=use_astack,
-                    sub_values=solved_result.values,
-                    _runtime_cache=sub_rt,
-                )
-            elif sub_rt.call_kind == _CALL_CORO:
-                if sub_dependant.concurrency is None:
-                    solved = await call(**solved_result.values)
-                else:
-                    async with sub_dependant.concurrency.get_semaphore():
-                        solved = await call(**solved_result.values)
-            else:
-                if sub_dependant.concurrency is None:
-                    solved = await run_in_threadpool(call, **solved_result.values)
-                else:
-                    async with sub_dependant.concurrency.get_semaphore():
-                        solved = await run_in_threadpool(call, **solved_result.values)
-        else:
-            if _uses_scopes_cache is None:
-                _uses_scopes_cache = {}
-            raw_cache_key = _get_cache_key(
-                dependant=use_sub_dependant,
-                uses_scopes_cache=_uses_scopes_cache,
-            )
-            sub_dependant_cache_key = (
-                sub_dependant.call,
-                raw_cache_key[1],
-                raw_cache_key[2],
-            )
-            if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
-                solved = dependency_cache[sub_dependant_cache_key]
-            elif _is_gen_callable(use_sub_dependant.call) or _is_async_gen_callable(
-                use_sub_dependant.call
-            ):
-                use_astack = (
-                    function_astack
-                    if sub_dependant.scope == "function"
-                    else request_astack
-                )
-                solved = await _solve_generator(
-                    request=request,
-                    dependant=use_sub_dependant,
-                    stack=use_astack,
-                    sub_values=solved_result.values,
-                )
-            elif _is_coroutine_callable(use_sub_dependant.call):
-                if use_sub_dependant.concurrency is None:
-                    solved = await call(**solved_result.values)
-                else:
-                    async with use_sub_dependant.concurrency.get_semaphore():
-                        solved = await call(**solved_result.values)
-            else:
-                if use_sub_dependant.concurrency is None:
-                    solved = await run_in_threadpool(call, **solved_result.values)
-                else:
-                    async with use_sub_dependant.concurrency.get_semaphore():
-                        solved = await run_in_threadpool(call, **solved_result.values)
-        if sub_dependant.name is not None:
-            values[sub_dependant.name] = solved
-        if sub_dependant_cache_key not in dependency_cache:
-            dependency_cache[sub_dependant_cache_key] = solved
-    if dependant.path_params:
-        path_values, path_errors = request_params_to_args(
-            dependant.path_params, request.path_params
-        )
-        values.update(path_values)
-        errors.extend(path_errors)
-    if dependant.query_params:
-        query_values, query_errors = request_params_to_args(
-            dependant.query_params,
-            request.query_params,
-        )
-        values.update(query_values)
-        errors.extend(query_errors)
-    if dependant.header_params:
-        header_values, header_errors = request_params_to_args(
-            dependant.header_params,
-            request.headers,
-        )
-        values.update(header_values)
-        errors.extend(header_errors)
-    if dependant.cookie_params:
-        cookie_values, cookie_errors = request_params_to_args(
-            dependant.cookie_params,
-            request.cookies,
-        )
-        values.update(cookie_values)
-        errors.extend(cookie_errors)
-    if dependant.body_params:
-        (
-            body_values,
-            body_errors,
-        ) = await request_body_to_args(  # body_params checked above
-            body_fields=dependant.body_params,
-            received_body=body,
-            embed_body_fields=embed_body_fields,
-        )
-        values.update(body_values)
-        errors.extend(body_errors)
-    if dependant.http_connection_param_name:
-        values[dependant.http_connection_param_name] = request
-    if dependant.request_param_name and isinstance(request, Request):
-        values[dependant.request_param_name] = request
-    elif dependant.websocket_param_name and isinstance(request, WebSocket):
-        values[dependant.websocket_param_name] = request
-    if dependant.background_tasks_param_name:
-        if background_tasks is None:
-            background_tasks = BackgroundTasks()
-        values[dependant.background_tasks_param_name] = background_tasks
-    if dependant.response_param_name:
-        if response is None:
-            response = _create_empty_response()
-        values[dependant.response_param_name] = response
-    if dependant.security_scopes_param_name:
-        rt = _get_dependant_runtime_cache(
-            dependant=dependant,
-            uses_scopes_cache=_uses_scopes_cache,
-        )
-        values[dependant.security_scopes_param_name] = SecurityScopes(
-            scopes=list(rt.oauth_scopes)
-        )
+    overrides = (
+        dependency_overrides_provider.dependency_overrides
+        if dependency_overrides_provider and dependant.dependencies
+        else None
+    )
+    values, errors, background_tasks, response = await _solve_dependant(
+        request=request,
+        dependant=dependant,
+        body=body,
+        background_tasks=background_tasks,
+        response=response,
+        overrides=overrides,
+        dependency_cache=dependency_cache,
+        request_astack=request_astack,
+        function_astack=function_astack,
+        embed_body_fields=embed_body_fields,
+        uses_scopes_cache=_uses_scopes_cache,
+        call_stack=_call_stack,
+    )
     return SolvedDependency(
-        values=values,
-        errors=errors,
+        values=values if values is not None else {},
+        errors=errors if errors is not None else [],
         background_tasks=background_tasks,
         response=response,
         dependency_cache=dependency_cache,
@@ -1021,7 +1179,33 @@ def _is_json_field(field: ModelField) -> bool:
     return any(type(item) is Json for item in field.field_info.metadata)
 
 
+_ParamModelEntry = tuple[
+    ModelField,
+    "_ParamFieldMeta",
+    tuple[tuple[str, str], ...],
+    str | None,
+    str | None,
+    str | None,
+]
+
+
 @dataclass(frozen=True, slots=True)
+class _ParamModelPlan:
+    model: type[BaseModel]
+    core_schema: Any
+    model_config: dict[str, Any]
+    default_convert_underscores: bool
+    has_field_metadata: bool
+    entries: tuple[_ParamModelEntry, ...]
+    own_names: frozenset[str]
+    single_processed_keys: frozenset[str] | None
+    header_aliases_static: dict[str, str] | None
+    skip_extras: bool
+    loc_by_alias: bool
+    extra_in_allow_forbid: bool
+
+
+@dataclass(slots=True)
 class _ParamFieldMeta:
     field_info: FieldInfo
     config: ConfigDict | None
@@ -1032,12 +1216,14 @@ class _ParamFieldMeta:
     aliases_default: tuple[tuple[str, str], ...]
     aliases_convert_underscores: tuple[tuple[str, str], ...]
     in_value: str | None
+    param_model_plan: _ParamModelPlan | None = None
+    param_model_header_plan: _ParamModelPlan | None = None
 
 
 def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
-    meta = field._param_meta
+    meta: _ParamFieldMeta | None = field._param_meta
     if (
-        isinstance(meta, _ParamFieldMeta)
+        meta is not None
         and meta.field_info is field.field_info
         and meta.config is field.config
         and meta.field_name == field.name
@@ -1067,6 +1253,22 @@ def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
     return meta
 
 
+def _classify_received_params(
+    received_params: Mapping[str, Any],
+) -> tuple[bool, bool, bool]:
+    params_type = type(received_params)
+    if params_type is QueryParams:
+        return False, True, False
+    if params_type is Headers:
+        return True, True, False
+    if params_type is dict:
+        return False, False, False
+    is_headers = isinstance(received_params, Headers)
+    is_multidict = is_headers or isinstance(received_params, ImmutableMultiDict)
+    is_form_data = isinstance(received_params, FormData)
+    return is_headers, is_multidict, is_form_data
+
+
 def _is_empty_file_input(value: Any) -> bool:
     # Browsers send an empty filename and content when no file is selected.
     return isinstance(value, UploadFile) and value.filename == "" and value.size == 0
@@ -1078,37 +1280,42 @@ def _get_multidict_value(
     alias: str,
     *,
     _meta: _ParamFieldMeta | None = None,
+    _is_multidict: bool | None = None,
+    _is_form_data: bool | None = None,
 ) -> Any:
     if _meta is None:
         _meta = _get_param_field_meta(field)
     is_sequence = _meta.is_sequence
-    if (
-        (not _meta.is_json)
-        and is_sequence
-        and isinstance(values, (ImmutableMultiDict, Headers))
-    ):
-        value = values.getlist(alias)
-        if isinstance(values, FormData):
-            value = [item for item in value if not _is_empty_file_input(item)]
+    if (not _meta.is_json) and is_sequence:
+        if _is_multidict is None:
+            _is_multidict = isinstance(values, (ImmutableMultiDict, Headers))
+        if _is_multidict and (getlist := getattr(values, "getlist", None)) is not None:
+            value = getlist(alias)
+            if _is_form_data is None:
+                _is_form_data = isinstance(values, FormData)
+            if _is_form_data:
+                value = [item for item in value if not _is_empty_file_input(item)]
+        else:
+            value = values.get(alias, None)
     else:
         value = values.get(alias, None)
+    if value is None:
+        # Apply defaults during validation, not while extracting request data.
+        return Undefined
+    if _is_form_data is None:
+        _is_form_data = isinstance(values, FormData)
     if (
-        value is None
-        or (
-            isinstance(values, FormData)
-            and (
-                (isinstance(value, str) and value == "") or _is_empty_file_input(value)
-            )
-        )
-        or (is_sequence and isinstance(value, Sized) and len(value) == 0)
-    ):
+        _is_form_data
+        and ((isinstance(value, str) and value == "") or _is_empty_file_input(value))
+    ) or (is_sequence and isinstance(value, Sized) and len(value) == 0):
         # Apply defaults during validation, not while extracting request data.
         return Undefined
     return value
 
 
 def _get_multidict_extras(
-    received_params: Mapping[str, Any], processed_keys: set[str]
+    received_params: Mapping[str, Any],
+    processed_keys: set[str] | frozenset[str],
 ) -> Iterator[tuple[str, Any]]:
     if isinstance(received_params, ImmutableMultiDict):
         # Unlike items(), multi_items() preserves duplicate query and form keys.
@@ -1131,24 +1338,64 @@ def _get_multidict_extras(
         yield key, values[0] if len(values) == 1 else values
 
 
-def _request_param_model_to_args(
+def _get_param_model_plan(
     model_field: ModelField,
+    model_field_meta: _ParamFieldMeta,
     model: type[BaseModel],
-    received_params: Mapping[str, Any],
-) -> tuple[Any, list[Any]]:
-    fields_to_extract = get_cached_model_fields(model)
-    default_convert_underscores = getattr(
-        model_field.field_info, "convert_underscores", True
+    *,
+    is_headers: bool,
+    default_convert_underscores: bool,
+) -> _ParamModelPlan:
+    core_schema = getattr(model, "__pydantic_core_schema__", None)
+    has_field_metadata = bool(model_field.field_info.metadata)
+    cached = (
+        model_field_meta.param_model_header_plan
+        if is_headers
+        else model_field_meta.param_model_plan
     )
-    params_to_process: dict[str, Any] = {}
-    header_aliases: dict[str, str] = {}
+    if (
+        cached is not None
+        and cached.model is model
+        and cached.core_schema is core_schema
+        and cached.model_config == model.model_config
+        and cached.default_convert_underscores == default_convert_underscores
+        and cached.has_field_metadata == has_field_metadata
+    ):
+        return cached
 
-    processed_keys = set()
-    own_names: set[str] = set()
-    is_headers = isinstance(received_params, Headers)
+    fields_to_extract = get_cached_model_fields(model)
+    entries_list: list[_ParamModelEntry] = []
+    own_names_set: set[str] = set()
+    static_processed_keys_set: set[str] = set()
+    header_aliases_map: dict[str, str] = {}
+    all_single_alias = True
+    has_non_str_validation_alias = False
+    has_field_without_config = False
 
     for field in fields_to_extract:
         field_meta = _get_param_field_meta(field)
+        if field.config is None:
+            has_field_without_config = True
+        else:
+            fresh_aliases_default = tuple(
+                _get_param_aliases(field, convert_underscores=False)
+            )
+            fresh_aliases_convert = tuple(
+                _get_param_aliases(field, convert_underscores=True)
+            )
+            if (
+                field_meta.aliases_default != fresh_aliases_default
+                or field_meta.aliases_convert_underscores != fresh_aliases_convert
+            ):
+                field._param_meta = None
+                field_meta = _get_param_field_meta(field)
+        validation_alias = field.field_info.validation_alias
+        if validation_alias is not None and not isinstance(validation_alias, str):
+            if not (
+                isinstance(validation_alias, AliasChoices)
+                and all(isinstance(choice, str) for choice in validation_alias.choices)
+            ):
+                has_non_str_validation_alias = True
         convert_underscores = is_headers and getattr(
             field.field_info, "convert_underscores", default_convert_underscores
         )
@@ -1157,47 +1404,248 @@ def _request_param_model_to_args(
             if convert_underscores
             else field_meta.aliases_default
         )
-        own_names.update(name.lower() if is_headers else name for _, name in aliases)
+        for _, name in aliases:
+            own_names_set.add(name.lower() if is_headers else name)
         if len(aliases) == 1:
-            alias, request_alias = aliases[0]
-        else:
-            alias, request_alias = next(
-                (pair for pair in aliases if pair[1] in received_params), aliases[0]
+            single_alias: str | None = aliases[0][0]
+            single_request_alias: str | None = aliases[0][1]
+            assert single_alias is not None and single_request_alias is not None
+            header_loc_alias: str | None = (
+                single_request_alias
+                if is_headers and single_alias != single_request_alias
+                else None
             )
-        # Only reshape the selected alias. Unused choices can be extra fields
-        # or aliases used by other fields with different types.
-        value = _get_multidict_value(
-            field, received_params, alias=request_alias, _meta=field_meta
-        )
-        if value is not Undefined:
-            params_to_process[alias] = value
-        if is_headers:
-            processed_keys.add(request_alias.lower())
-            for validation_alias, header_alias in aliases:
-                if validation_alias != header_alias:
-                    # Do not accept an unconverted field name as an extra header.
-                    processed_keys.add(validation_alias.lower())
-            if alias != request_alias:
-                header_aliases[field.name] = request_alias
+            if all_single_alias:
+                if is_headers:
+                    static_processed_keys_set.add(single_request_alias.lower())
+                    if single_alias != single_request_alias:
+                        static_processed_keys_set.add(single_alias.lower())
+                    if header_loc_alias is not None:
+                        header_aliases_map[field.name] = header_loc_alias
+                else:
+                    static_processed_keys_set.add(single_request_alias)
         else:
-            processed_keys.add(request_alias)
+            all_single_alias = False
+            single_alias = None
+            single_request_alias = None
+            header_loc_alias = None
+        entries_list.append(
+            (
+                field,
+                field_meta,
+                aliases,
+                single_alias,
+                single_request_alias,
+                header_loc_alias,
+            )
+        )
 
-    # Let each model apply its extra policy to all remaining inputs.
-    params_to_process.update(_get_multidict_extras(received_params, processed_keys))
+    model_config_snapshot: dict[str, Any] = dict(model.model_config)
+    extra_policy = model_config_snapshot.get("extra", "ignore")
+    pydantic_decorators = getattr(model, "__pydantic_decorators__", None)
+    has_model_or_root_validators = (
+        pydantic_decorators is None
+        or bool(pydantic_decorators.model_validators)
+        or bool(pydantic_decorators.root_validators)
+    )
+    inner_schema = core_schema.get("schema") if isinstance(core_schema, dict) else None
+    is_plain_model_schema = (
+        isinstance(core_schema, dict)
+        and core_schema.get("type") == "model"
+        and not core_schema.get("custom_init")
+        and not core_schema.get("root_model")
+        and isinstance(inner_schema, dict)
+        and inner_schema.get("type") == "model-fields"
+        and inner_schema.get("extra_behavior", "ignore") in (None, "ignore")
+        and not inner_schema.get("extras_schema")
+    )
+    model_validates_by_name = bool(
+        model_config_snapshot.get("validate_by_alias") is False
+        or model_config_snapshot.get(
+            "validate_by_name", model_config_snapshot.get("populate_by_name", False)
+        )
+    )
+    single_processed_keys = (
+        frozenset(static_processed_keys_set) if all_single_alias else None
+    )
+    skip_extras = (
+        extra_policy == "ignore"
+        and model_field.field_info.annotation is model
+        and not has_field_metadata
+        and not has_model_or_root_validators
+        and is_plain_model_schema
+        and not has_non_str_validation_alias
+        and not (model_validates_by_name and has_field_without_config)
+        and single_processed_keys is not None
+    )
+    plan = _ParamModelPlan(
+        model=model,
+        core_schema=core_schema,
+        model_config=model_config_snapshot,
+        default_convert_underscores=default_convert_underscores,
+        has_field_metadata=has_field_metadata,
+        entries=tuple(entries_list),
+        own_names=frozenset(own_names_set),
+        single_processed_keys=single_processed_keys,
+        header_aliases_static=(
+            header_aliases_map if all_single_alias and header_aliases_map else None
+        ),
+        skip_extras=skip_extras,
+        loc_by_alias=bool(model_config_snapshot.get("loc_by_alias", True)),
+        extra_in_allow_forbid=extra_policy in ("allow", "forbid"),
+    )
+    if is_headers:
+        model_field_meta.param_model_header_plan = plan
+    else:
+        model_field_meta.param_model_plan = plan
+    return plan
 
-    field_info = model_field.field_info
-    assert isinstance(field_info, params.Param), "Params must be subclasses of Param"
-    loc: tuple[str, ...] = (field_info.in_.value,)
+
+def _request_param_model_to_args(
+    model_field: ModelField,
+    model: type[BaseModel],
+    received_params: Mapping[str, Any],
+    *,
+    _meta: _ParamFieldMeta | None = None,
+    _is_headers: bool | None = None,
+    _is_multidict: bool | None = None,
+    _is_form_data: bool | None = None,
+) -> tuple[Any, list[Any]]:
+    if _meta is None:
+        _meta = _get_param_field_meta(model_field)
+    if _is_headers is None or _is_multidict is None or _is_form_data is None:
+        is_headers, is_multidict, is_form_data = _classify_received_params(
+            received_params
+        )
+    else:
+        is_headers = _is_headers
+        is_multidict = _is_multidict
+        is_form_data = _is_form_data
+
+    default_convert_underscores = getattr(
+        model_field.field_info, "convert_underscores", True
+    )
+    plan = _get_param_model_plan(
+        model_field,
+        _meta,
+        model,
+        is_headers=is_headers,
+        default_convert_underscores=default_convert_underscores,
+    )
+    params_to_process: dict[str, Any] = {}
+
+    if plan.single_processed_keys is not None:
+        for (
+            field,
+            field_meta,
+            _aliases,
+            single_alias,
+            single_request_alias,
+            _header_loc_alias,
+        ) in plan.entries:
+            assert single_alias is not None and single_request_alias is not None
+            value = _get_multidict_value(
+                field,
+                received_params,
+                alias=single_request_alias,
+                _meta=field_meta,
+                _is_multidict=is_multidict,
+                _is_form_data=is_form_data,
+            )
+            if value is not Undefined:
+                params_to_process[single_alias] = value
+        header_aliases = plan.header_aliases_static
+        if not plan.skip_extras:
+            # Let each model apply its extra policy to all remaining inputs.
+            params_to_process.update(
+                _get_multidict_extras(received_params, plan.single_processed_keys)
+            )
+    else:
+        header_aliases_dynamic: dict[str, str] = {}
+        processed_keys: set[str] = set()
+        for (
+            field,
+            field_meta,
+            aliases,
+            single_alias,
+            single_request_alias,
+            _header_loc_alias,
+        ) in plan.entries:
+            if single_alias is not None and single_request_alias is not None:
+                alias = single_alias
+                request_alias = single_request_alias
+            else:
+                alias, request_alias = next(
+                    (pair for pair in aliases if pair[1] in received_params),
+                    aliases[0],
+                )
+            # Only reshape the selected alias. Unused choices can be extra fields
+            # or aliases used by other fields with different types.
+            value = _get_multidict_value(
+                field,
+                received_params,
+                alias=request_alias,
+                _meta=field_meta,
+                _is_multidict=is_multidict,
+                _is_form_data=is_form_data,
+            )
+            if value is not Undefined:
+                params_to_process[alias] = value
+            if is_headers:
+                processed_keys.add(request_alias.lower())
+                for validation_alias, header_alias in aliases:
+                    if validation_alias != header_alias:
+                        # Do not accept an unconverted field name as an extra header.
+                        processed_keys.add(validation_alias.lower())
+                if alias != request_alias:
+                    header_aliases_dynamic[field.name] = request_alias
+            else:
+                processed_keys.add(request_alias)
+        header_aliases = header_aliases_dynamic if header_aliases_dynamic else None
+        if not plan.skip_extras:
+            # Let each model apply its extra policy to all remaining inputs.
+            params_to_process.update(
+                _get_multidict_extras(received_params, processed_keys)
+            )
+
+    assert _meta.in_value is not None, "Params must be subclasses of Param"
+    loc: tuple[str, ...] = (_meta.in_value,)
     value = params_to_process
-    if field_info.annotation is not model and not (
-        own_names.intersection(received_params)
-        or (model.model_config.get("extra") in ("allow", "forbid") and value)
+    if model_field.field_info.annotation is not model and not (
+        plan.own_names.intersection(received_params)
+        or (plan.extra_in_allow_forbid and value)
     ):
         value = Undefined
     v_, errors_ = _validate_value_with_model_field(
         field=model_field, value=value, values={}, loc=loc
     )
-    if header_aliases and model.model_config.get("loc_by_alias", True):
+    if errors_ and plan.skip_extras and plan.single_processed_keys is not None:
+        extras_loaded = False
+        extras_items: list[tuple[str, Any]] | None = None
+        for error in errors_:
+            err_input = error.get("input")
+            if err_input is params_to_process:
+                if not extras_loaded:
+                    params_to_process.update(
+                        _get_multidict_extras(
+                            received_params, plan.single_processed_keys
+                        )
+                    )
+                    extras_loaded = True
+            elif (
+                error.get("type") == "missing"
+                and len(error["loc"]) == 2
+                and isinstance(err_input, dict)
+            ):
+                if extras_items is None:
+                    extras_items = list(
+                        _get_multidict_extras(
+                            received_params, plan.single_processed_keys
+                        )
+                    )
+                if extras_items:
+                    err_input.update(extras_items)
+    if errors_ and header_aliases and plan.loc_by_alias:
         # Report the header names without changing model aliases or schema.
         for error in errors_:
             error_loc = error["loc"]
@@ -1218,11 +1666,18 @@ def request_params_to_args(
     errors: list[Any] = []
     if not fields:
         return values, errors
+    is_headers, is_multidict, is_form_data = _classify_received_params(received_params)
     for field in fields:
         meta = _get_param_field_meta(field)
         if meta.param_model is not None:
             v_, errors_ = _request_param_model_to_args(
-                field, meta.param_model, received_params
+                field,
+                meta.param_model,
+                received_params,
+                _meta=meta,
+                _is_headers=is_headers,
+                _is_multidict=is_multidict,
+                _is_form_data=is_form_data,
             )
         else:
             aliases = meta.aliases_default
@@ -1233,7 +1688,12 @@ def request_params_to_args(
                     (pair for pair in aliases if pair[1] in received_params), aliases[0]
                 )
             value = _get_multidict_value(
-                field, received_params, alias=alias, _meta=meta
+                field,
+                received_params,
+                alias=alias,
+                _meta=meta,
+                _is_multidict=is_multidict,
+                _is_form_data=is_form_data,
             )
             assert meta.in_value is not None, "Params must be subclasses of Param"
             loc = (meta.in_value, alias)

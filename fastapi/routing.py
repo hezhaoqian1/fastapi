@@ -2272,7 +2272,6 @@ class _EffectiveRouteContext:
             )
 
         response_fields: dict[int | str, ModelField] = {}
-        orig_responses = route.responses
         orig_response_fields = route.response_fields
         for additional_status_code, response in context.responses.items():
             assert isinstance(response, dict), "An additional response must be a dict"
@@ -2283,11 +2282,11 @@ class _EffectiveRouteContext:
                 )
                 response_name = f"Response_{additional_status_code}_{context.unique_id}"
                 orig_field = orig_response_fields.get(additional_status_code)
-                orig_resp = orig_responses.get(additional_status_code)
                 if (
                     orig_field is not None
-                    and isinstance(orig_resp, dict)
-                    and orig_resp.get("model") is model
+                    and orig_field.field_info.annotation is model
+                    and orig_field.field_info.alias is None
+                    and orig_field.mode == "serialization"
                 ):
                     response_fields[additional_status_code] = (
                         _clone_model_field_with_name(orig_field, response_name)

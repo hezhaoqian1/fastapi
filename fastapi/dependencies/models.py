@@ -48,6 +48,7 @@ class _DependantRuntimeCache:
     oauth_scopes: tuple[str, ...]
     cache_key: DependencyCacheKey
     scope: Literal["function", "request"] | None
+    has_no_inputs: bool
 
 
 @dataclass(slots=True)
@@ -297,6 +298,20 @@ def _get_dependant_runtime_cache(
         else ()
     )
     computed_scope = dependant.scope or ("request" if call_kind >= _CALL_GEN else "")
+    has_no_inputs = not (
+        dependant.dependencies
+        or dependant.path_params
+        or dependant.query_params
+        or dependant.header_params
+        or dependant.cookie_params
+        or dependant.body_params
+        or dependant.request_param_name
+        or dependant.websocket_param_name
+        or dependant.http_connection_param_name
+        or dependant.response_param_name
+        or dependant.background_tasks_param_name
+        or dependant.security_scopes_param_name
+    )
     runtime_cache = _DependantRuntimeCache(
         call=call,
         call_kind=call_kind,
@@ -305,6 +320,7 @@ def _get_dependant_runtime_cache(
         oauth_scopes=oauth_scopes,
         cache_key=(call, scopes_for_cache, computed_scope),
         scope=dependant.scope,
+        has_no_inputs=has_no_inputs,
     )
     dependant._runtime_cache = runtime_cache
     return runtime_cache

@@ -126,6 +126,28 @@ def generate_encoders_by_class_tuples(
 encoders_by_class_tuples = generate_encoders_by_class_tuples(ENCODERS_BY_TYPE)
 
 _PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool, type(None)})
+_DIRECT_EXACT_ENCODER_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        bytes,
+        datetime.date,
+        datetime.datetime,
+        datetime.time,
+        datetime.timedelta,
+        Decimal,
+        IPv4Address,
+        IPv4Interface,
+        IPv4Network,
+        IPv6Address,
+        IPv6Interface,
+        IPv6Network,
+        Pattern,
+        SecretBytes,
+        SecretStr,
+        UUID,
+        Url,
+        AnyUrl,
+    }
+)
 _SEQUENCE_TYPES = (list, set, frozenset, GeneratorType, tuple, deque)
 
 
@@ -193,6 +215,11 @@ def _encode_dict(
                         None,
                         sqlalchemy_safe,
                     )
+                elif (
+                    val_type in _DIRECT_EXACT_ENCODER_TYPES
+                    and (direct_encoder := ENCODERS_BY_TYPE.get(val_type)) is not None
+                ):
+                    encoded_dict[encoded_key] = direct_encoder(value)
                 else:
                     encoded_dict[encoded_key] = _jsonable_encoder(
                         value,
@@ -234,8 +261,14 @@ def _encode_dict(
                     None,
                     sqlalchemy_safe,
                 )
-            if type(value) in _PRIMITIVE_TYPES:
+            val_type = type(value)
+            if val_type in _PRIMITIVE_TYPES:
                 encoded_dict[encoded_key] = value
+            elif (
+                val_type in _DIRECT_EXACT_ENCODER_TYPES
+                and (direct_encoder := ENCODERS_BY_TYPE.get(val_type)) is not None
+            ):
+                encoded_dict[encoded_key] = direct_encoder(value)
             else:
                 encoded_dict[encoded_key] = _jsonable_encoder(
                     value,
@@ -316,16 +349,21 @@ def _encode_sequence(
                     sqlalchemy_safe,
                 )
                 if item_type is dict
-                else _jsonable_encoder(
-                    item,
-                    include,
-                    exclude,
-                    by_alias,
-                    exclude_unset,
-                    exclude_defaults,
-                    exclude_none,
-                    None,
-                    sqlalchemy_safe,
+                else (
+                    direct_encoder(item)
+                    if item_type in _DIRECT_EXACT_ENCODER_TYPES
+                    and (direct_encoder := ENCODERS_BY_TYPE.get(item_type)) is not None
+                    else _jsonable_encoder(
+                        item,
+                        include,
+                        exclude,
+                        by_alias,
+                        exclude_unset,
+                        exclude_defaults,
+                        exclude_none,
+                        None,
+                        sqlalchemy_safe,
+                    )
                 )
             )
             for item in obj
@@ -391,6 +429,12 @@ def _jsonable_encoder(
             custom_encoder,
             sqlalchemy_safe,
         )
+    if (
+        custom_encoder is None
+        and obj_type in _DIRECT_EXACT_ENCODER_TYPES
+        and (direct_encoder := ENCODERS_BY_TYPE.get(obj_type)) is not None
+    ):
+        return direct_encoder(obj)
     if isinstance(obj, BaseModel):
         obj_dict = obj.model_dump(
             mode="json",
