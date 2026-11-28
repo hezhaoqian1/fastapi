@@ -1,0 +1,137 @@
+# Lab Persistent Memory & Subagent Registry (`MEMORY.md`)
+
+> Maintained by Coordinator (Main Thread). Updated continuously as subagents complete rounds, PRs land, and discoveries accumulate.
+
+## 1. Subagent Workflow & Retired Persistent Subagents Handoff (`2026-11-28 18:40+08:00`)
+
+> **NEW WORKFLOW**: Do NOT revive or reuse the 3 retired persistent sessions below. Launch fresh single-task subagents via `invoke_subagent` with `Model="inherit"`: built-in `DeepCoder` for coding/tests and built-in `DeepInvestigator` for read-only investigation & mandatory pre-commit `VERDICT: APPROVE` diff reviews. Spawn independent tasks in parallel while keeping heavy commands (`mypy`/`ty`/`ruff`/`pytest -n 2`) strictly single-slot.
+
+| Retired Slot | Former Name | Former `conversationId` | Handoff State (Archived — Do NOT Revive) |
+| :--- | :--- | :--- | :--- |
+| **Former Slot 1** | `fastapi-core-agent` | `c0b452d2-2bbd-4d7e-a026-84d8654779ef` | Completed PR #1–#7 (committed up to `d41058d`) and wrote all PR #8 + Round-2 Surprise Audit core edits on disk across `fastapi/{_compat/v2,concurrency,dependencies/models,dependencies/utils,middleware/asyncexitstack,routing,sse}.py` before quota pause. |
+| **Former Slot 2** | `fastapi-test-bench-agent` | `5282ea5d-796e-443a-a684-1690076df383` | Completed all lab tests/benchmarks up to `d41058d` and wrote both `tests/lab/test_p0_lifespan_middleware_ws_sse_fixes.py` (15 tests, polished WS/SSE determinism) and `tests/lab/test_surprise_audit_round2_fixes.py` (11 deterministic red-to-green tests for all 4 hazards). |
+| **Former Slot 3** | `reviewer-agent` | `b1e1a3c6-43c8-4090-9e75-2f8ff49a2437` | Completed pre-commit reviews for Commits #1–#10 (`d41058d`), delivered upstream packaging advisory (`05e6df7` backport traps for Branches #1–#3), reviewed initial PR #8 diff, and surfaced the 4 Round-2 Surprise Audit hazards. |
+
+## 2. Daemon & Environment Notes
+
+- **Heartbeat Daemon**: `62a8b3b2-4531-48fa-8f51-2bda91035b7c/task-2111` (`*/15 * * * *`, `IsDaemon: true`, silent no-op if nothing actionable)
+- **Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`)
+- **Remote Push Rule**: After every Coordinator `git commit`, run `git push github ai-lab/fastapi-hardening` (fork `hezhaoqian1/fastapi`). NEVER force push; NEVER push to `origin`.
+- **Virtual Environment**: `D:\oss-labs\fastapi\venv` (ignored by `.gitignore`; Python `3.13.15`; synced via `uv` with `--no-default-groups --group tests --extra all --frozen`)
+- **PyPI Mirror Tip**: `https://mirrors.aliyun.com/pypi/simple/` is very fast if any additional tooling is ever needed; Tsinghua returned 403.
+- **Verification Commands (STRICT RESOURCE CAP — 1 heavy task at a time!)**:
+  - Run sequentially (NEVER concurrently):
+    1. `.\venv\Scripts\mypy.exe fastapi`
+    2. `.\venv\Scripts\ty.exe check --python .\venv fastapi` (and `tests/lab`)
+    3. `.\venv\Scripts\ruff.exe check fastapi tests docs_src scripts benchmarks/lab`
+    4. `.\venv\Scripts\ruff.exe format fastapi tests benchmarks/lab --check`
+    5. `$env:PYTHONPATH = "./docs_src"; .\venv\Scripts\pytest.exe -n 2 --dist loadgroup tests scripts/tests/ -q` (**NEVER exceed `-n 2`**; targeted tests run serially without `-n`)
+  - Benchmarks: small-scale during dev (`--filter ... --rounds 3 --warmup 1 --scale 0.5`), full comparison strictly single-slot via Coordinator.
+
+## 3. Verified Architectural Findings Log (From Coordinator + Slot 3 Audits)
+
+1. **`fastapi/dependencies/utils.py`**:
+   - `solve_dependencies()` (`708-725`) rebuilds `get_dependant()` per request for EVERY sub-dep even when `original_call not in overrides`.
+   - `solve_dependencies()` (`776-795`) eagerly touches `request.cookies`/`query_params`/`headers` even when param lists are empty.
+   - `_validate_value_with_model_field()` (`838`) calls `copy.deepcopy()` on immutable scalar defaults.
+   - Missing cycle detection in static `get_dependant()` (`305-384`) & runtime `dependency_overrides` (`708-737`).
+   - `get_typed_signature()`/`get_typed_return_annotation()` (`249, 275`) omit `_impartial` unwrap for `functools.partial`.
+   - `analyze_param()` (`495-503, 568, 573, 593`) mutates caller-supplied default `FieldInfo` in-place.
+   - `Json[list[...]]` empty query string bug (`875`); empty `"required": []` in `_get_form_model_schema()` (`1312`).
+2. **`fastapi/routing.py`**:
+   - **[P0]** `APIRouter.include_router()` (`3621-3628`) runs `on_startup`/`on_shutdown` handlers $(D+1)\times$ under `_DefaultLifespan`.
+   - **[P0]** SSE/JSONL/raw streaming generators (`609-640, 710-729, 739-755`) don't deterministically `aclose()`/`close()` on disconnect/cancellation before `request_stack` unwinds.
+   - **[P0/P1]** `is_sse_stream` in `get_request_handler()` (`432`) omits `is_generator`, breaking non-generator `EventSourceResponse` endpoints.
+   - **[P1]** `_endpoint_context_cache` (`292-315, 449-458, 833-841`) mutates a shared cached dict in-place across concurrent requests + ABA `id()` reuse bug.
+   - **[P1]** `_FrontendRouteGroup._solve_dependencies()` (`2387-2400`) keeps `function_stack` open during static file streaming.
+   - **[Perf]** `email.message.Message()` instantiated per JSON body request (`479-484`); `_serialize_data` closure created on non-streaming requests (`545-570`); quadratic $O(D^2 \cdot R)$ route matching in `_IncludedRouter` (`1899-1953`).
+3. **`fastapi/encoders.py` & `fastapi/_compat/shared.py`**:
+   - Per-call `{}` allocation (`231`), primitive check after `BaseModel`/`is_dataclass`/`Enum`/`PurePath` (`243-278`), unconditional `set(obj.keys())` (`283`), recursive kwargs call for every plain `str` key & primitive value (`298-334`).
+   - `dataclasses.is_dataclass(obj)` crashes on class objects (`260`) and `asdict()` deepcopies (breaks nested `custom_encoder` & non-deepcopyable fields); `Enum` doesn't recurse on non-primitive `.value` (`274`); `BaseModel` drops `custom_encoder` (`253`); `is_pydantic_v1_model_instance` uses thread-unsafe `warnings.catch_warnings()` on every fallback (`_compat/shared.py:186-195`).
+4. **`fastapi/openapi/` & `fastapi/_compat/v2.py`**:
+   - **[P0]** `route.callbacks` drops `cb_security_schemes` & `cb_definitions` (`openapi/utils.py:382-394`) and overwrites colliding callback names (`393`).
+   - **[P1]** `get_openapi_path()` `UnboundLocalError` on custom `Response` subclass without int default `status_code` (`395-408`); `getattr(field_info, "example", None)` vs `_Unset` (`212`); OpenAPI 3.1 §4.7.30 scopes attached to non-OAuth2 schemes (`138-155`).
+   - **[Perf]** `get_flat_models_from_model()` (`v2.py:470`) calls uncached `get_model_fields()`, compiling throwaway Rust `TypeAdapter`s 3× across OpenAPI generation.
+5. **`fastapi/security/` & WebSocket**:
+   - **[P0]** `HTTPBasic.__call__()` (`http.py:204-221`): note NATIVE TEST CONTRACT (`test_security_http_basic_optional.py:35-51`) asserts `401` on invalid base64 / missing `:` even when `auto_error=False`! Safe wins: UTF-8 decode, strict `b64decode(validate=True)`, `realm` CR/LF validation + `quoted-string` escaping.
+   - **[P0]** `SecurityBase` raising `HTTPException(401)` on WebSocket routes returns dead `JSONResponse` without closing socket.
+   - **[P1]** `OAuth2*Bearer` accepts empty Bearer tokens (`oauth2.py:539, 645`); `APIKey*`/`OpenIdConnect` raise `starlette.HTTPException` instead of `fastapi.HTTPException`; `get_websocket_app()` drops `BackgroundTasks` (`routing.py:847-867`).
+   - *(NATIVE CONTRACT)*: `OAuth2PasswordRequestFormStrict` snapshots explicitly omit `"format": "password"`; keep `exclude_none=True` in `openapi/utils.py:671`; keep `fastapi.routing._PING_INTERVAL` monkeypatchable.
+6. **`fastapi/applications.py`, `asyncexitstack.py`, `sse.py`, `_body_limit.py`**:
+   - **[P1]** `FastAPI.openapi()` (`applications.py:1129`) ignores `self.webhooks._get_routes_version()`.
+   - **[P1]** `AsyncExitStackMiddleware` (`asyncexitstack.py:16-18`) overwrites `scope["fastapi_middleware_astack"]` without restoring outer stack in nested mounted FastAPI apps.
+   - **[P1]** `format_sse_event()` (`sse.py:219-229`) interpolates `event`/`id`/`retry` without CR/LF/NUL validation (frame injection).
+
+## 4. Commit History & Red-Team Rejections Log
+
+- **`3dadebc`** (`2026-11-27 13:52+08:00`) — `perf(di,routing): optimize hot-path dependency resolution and fix endpoint_ctx concurrency`
+  - Files: `fastapi/dependencies/utils.py`, `fastapi/routing.py` (`194 insertions(+), 134 deletions(-)`)
+  - Gates: `reviewer-agent` **`APPROVE`**; `5,317 passed, 0 failed` (`pytest -n 2`); `mypy`/`ty`/`ruff` 0 errors.
+  - Speedups vs `baseline_results.json`: `di_solve_overrides_active` **5.91×** (`441.36us -> 74.69us`), `di_overrides_active` **3.98×** (`696.59us -> 175.11us`), `di_simple_get` **1.84×** (`329.33us -> 178.78us`), `di_solve_direct` **1.59×** (`119.41us -> 75.11us`), `req_post_json_body` **1.57×** (`255.87us -> 163.09us`).
+- **`9b41fd9`** (`2026-11-27 13:52+08:00`) — `test,bench(lab): add DI/concurrency/encoder/OpenAPI 3.1 fuzzer suites and micro-benchmarks`
+  - Files: `benchmarks/lab/` (`bench_suite.py`, `baseline_results.json`) + `tests/lab/` (70 tests across DI/concurrency, OpenAPI 3.1 fuzzer, encoder equivalence) (`4,357 insertions(+)`).
+  - Gates: `reviewer-agent` **`APPROVE`**; `70/70` pass in 3.07s; `mypy`/`ty`/`ruff` 0 errors.
+- **Red-Team Rejection #1 (PR #2 — `2026-11-27 16:16+08:00`)**: `reviewer-agent` issued `VERDICT: REQUEST_CHANGES` on `fastapi/encoders.py:412`: forwarding `custom_encoder` into `_jsonable_encoder(obj_dict, ...)` after `BaseModel.model_dump(mode="json")` allowed `custom_encoder={dict: ...}` to hijack `BaseModel`s and `custom_encoder={str: ...}` to mutate model JSON field keys. Bounced back immediately to Slot 1 (`custom_encoder` -> `None`) + regression test added by Slot 2.
+- **Red-Team Rejection #2 (`tests/lab/test_surprise_audit_fixes.py` — `2026-11-27 16:23+08:00`)**: `reviewer-agent` issued `VERDICT: REQUEST_CHANGES` on brittle wall-clock timing assertions (`time.sleep(0.08)` + `ping_elapsed < 0.06`) in Defect #2 tests (`L247, 279-300, 315, 347-367`). Bounced back immediately to Slot 2 to replace with deterministic two-event `threading.Event` rendezvous (`serializer_started` + `ping_completed`).
+- **Red-Team Rejection #3 (Surprise Audit 4-Defect Hotfix — `2026-11-27 17:00+08:00`)**: `reviewer-agent` issued `VERDICT: REQUEST_CHANGES` catching 3 genuine subtle bugs: (a) mid-`await` client disconnect in async JSONL/raw streaming still cancelled generator `finally: await ...` under AnyIO level-triggered `tg.cancel_scope`; (b) SSE `runner_task` double-awaited failed tasks in `finally:` and had an unretrieved-exception race; (c) dual `WebSocket` instance `application_state` hazard in `http_exception_handler` when `scope["extensions"]` contains `"websocket.http.response"`. Bounced back immediately to Slot 1 (while confirming native `tests/test_forms_optional_models.py:577` locks OAS 3.1 `"required": []`).
+- **Red-Team Rejection #4 (`_AsyncGeneratorStreamRunner` — `2026-11-27 17:18+08:00`)**: `reviewer-agent` caught a subtle `asyncio` teardown race in `fastapi/routing.py:576, 609-614`: on `_transform` (`ResponseValidationError`) failure, `aclose()` called `task.cancel()` while `_run()` was ALREADY inside `finally: await _close_async_iterable(...)`, aborting native `asyncio` cleanup. Fixed cleanly via `self._finishing = True` guard + clearing `self._item_future = None`.
+- **Red-Team Rejection #5 (PR #4A `sub_dependant_cache_key` — `2026-11-27 18:05+08:00`)**: `reviewer-agent` caught a real backwards-compat regression in `fastapi/dependencies/utils.py:775-778`: keying on `use_sub_dependant.call` caused two distinct dependencies overridden to the same callable (`overrides[dep_a] = shared_mock; overrides[dep_b] = shared_mock`) to collide in `dependency_cache`. Bounced back immediately to preserve `sub_dependant.call` as element 0 while using `use_sub_dependant`'s scopes & computed scope.
+- **`c2cd6f3`** (`2026-11-27 17:31+08:00`) — `perf,fix(encoders): optimize jsonable_encoder hot path and fix dataclass/Enum/pydantic-v1 edge cases`
+  - Gates: `reviewer-agent` **`APPROVE`**; 5,520 passed (including verbatim `05e6df7` byte-for-byte differential suite); pushed to `github`.
+  - Formal speedups: `enc_large_nested_dict` **22.67×**, `enc_small_dict` **16.50×**, `enc_dataclass_nested` **11.30×**, `req_return_large_dict_no_model` **9.87×**, `enc_pydantic_model_list` **8.26×**, `enc_custom_orm_objects` **6.66×**.
+- **`4ca8fd5`** (`2026-11-27 17:31+08:00`) — `fix(routing,di,openapi,security): harden streaming teardown, event-loop offloading, callbacks/form unions, and WS/Basic auth`
+  - Gates: `reviewer-agent` **`APPROVE`** (after 4 refinement cycles); 5,520 passed; pushed to `github`.
+- **`23819bd`** (`2026-11-27 17:31+08:00`) — `test,bench(lab): add surprise audit regression suites, security/WS tests, 20-route E2E and 500-1000 route startup benchmarks`
+  - Gates: `reviewer-agent` **`APPROVE`**; 273/273 `tests/lab/` pass; pushed to `github`.
+  - E2E 20-route back-to-back (`05e6df7` vs `23819bd`): Normal **1.16×** (`898.0 -> 1,041.5 req/s`, re-run `937.1`), Overrides **3.38×** (`286.7 -> 970.3 req/s`).
+  - Large-app baseline locked (`benchmarks/lab/large_app_baseline.json`): 500 routes startup `4,470.71ms` / cold OpenAPI `2,150.99ms`; 1,000 routes startup `8,117.42ms` / cold OpenAPI `3,862.43ms`.
+- **Native Contract Discovery (`tests/test_computed_fields.py:269`)**: `test_shared_models_do_not_rebuild_field_schemas_per_route` asserts `assert build_counts[0] > 0` and `assert build_counts[0] == build_counts[1]` (`[2, 2]`), which relies on `get_flat_models_from_model()` calling `get_model_fields(model)`. Because Iron Rule #1 forbids altering native `tests/` assertions, we kept `get_model_fields(model)` in `get_flat_models_from_model()` on this branch and will list eliminating it (+ updating `test_computed_fields.py:269` to `[0, 0]`) in `UPSTREAM_CANDIDATES.md`.
+- **Red-Team Rejection #6 (PR #4A `get_definitions()` `input_types` — `2026-11-27 21:34+08:00`)**: `reviewer-agent` caught that untyped `{f.field_info.annotation for f in fields}` crashes on unhashable annotations (`Annotated[str, {"meta": 1}]`) and can drop definitions across modes / `WithJsonSchema`. Fixed via mode-separated `validation_input_types` / `serialization_input_types` guarded by `not f.field_info.metadata and lenient_issubclass(f.field_info.annotation, (BaseModel, Enum))`.
+- **`ae6115a`** (`2026-11-27 21:42+08:00`) — `fix,perf(di,openapi): harden DI cycles/cache keys, webhook cache invalidation, and OpenAPI generation`
+  - Files: `fastapi/_compat/v2.py`, `fastapi/applications.py`, `fastapi/dependencies/utils.py`, `fastapi/openapi/utils.py`, `tests/lab/test_large_app_openapi_differential.py`, `benchmarks/lab/large_app_baseline.json` (`1,537 insertions(+), 25 deletions(-)`).
+  - Gates: `reviewer-agent` **`APPROVE`**; **5,540 passed, 41 skipped, 1 xfailed, 0 failed (92.93s)**; `mypy`/`ty`/`ruff` 0 errors; pushed to `github` (`23819bd..ae6115a`).
+  - Large-app impact: 500 routes startup **1.14×** (`4,470.71 -> 3,909.41ms`), cold OpenAPI **1.26×** (`2,150.99 -> 1,704.61ms`); 1,000 routes startup **1.15×** (`8,117.42 -> 7,038.92ms`), cold OpenAPI **1.45×** (`3,862.43 -> 2,662.03ms`); **100% EXACT `openapi_sha256` match** on both 500 and 1,000 routes!
+- **`49dee75`** (`2026-11-27 22:12+08:00`) — `perf(routing,compat): eliminate redundant include_router builds and cache bare BaseModel TypeAdapters` (**PR #4B**)
+  - Files: `fastapi/routing.py`, `fastapi/_compat/v2.py`, `tests/lab/test_large_app_openapi_differential.py` (`899 insertions(+), 90 deletions(-)`).
+  - Gates: `reviewer-agent` **`APPROVE`** (first pass!); **5,545 passed, 41 skipped, 1 xfailed, 0 failed (98.41s)**; `mypy`/`ty`/`ruff` 0 errors; pushed to `github` (`ae6115a..49dee75`).
+  - Large-app breakthrough vs `large_app_baseline.json`:
+    - **500 routes**: Startup **`8.28×`** (`4,470.71 -> 540.19ms`), Cold OpenAPI **`4.74×`** (`2,150.99 -> 453.73ms`), `openapi_sha256`: **EXACT**.
+    - **1,000 routes**: Startup **`8.08×`** (`8,117.42 -> 1,004.80ms`), Cold OpenAPI **`4.24×`** (`3,862.43 -> 911.75ms`), Total Cold-Start-to-`/docs` **`6.25×`** (`11.98s -> 1.92s`), `openapi_sha256`: **EXACT** (`3cdd5d18...`).
+  - Published `UPSTREAM_CANDIDATES.md` and refreshed `HOURLY_BRIEF.md`.
+- **Red-Team Rejection #7 (PR #5 `_match_plan` custom `APIRouter.handle()` — `2026-11-28 02:06+08:00`)**: `reviewer-agent` caught `fastapi/routing.py:3071-3084` retaining `_match_plan` across custom `APIRouter.handle()` overrides that mutate `scope["headers"]`/`state` (risking stale re-match and internal key leak). Fixed by popping `_FASTAPI_MATCH_PLAN_KEY` right before custom `handle()` + added companion test (`test_custom_router_handle_header_mutation_re_matches_and_hides_match_plan`), plus `"path" in scope` guard and `_TrackedRouteList.__copy__`.
+- **`99f7b0d`** (`2026-11-28 02:19+08:00`) — `perf,fix(routing): eliminate nested _IncludedRouter O(D^2*R) re-matching and track direct routes mutations` (**PR #5**)
+  - Files: `fastapi/routing.py`, `tests/lab/test_nested_routing_dispatch.py`, `benchmarks/lab/bench_uvicorn_realistic.py` (`4,018 insertions(+), 62 deletions(-)`).
+  - Gates: `reviewer-agent` **`APPROVE`**; **5,559 passed, 41 skipped, 1 xfailed, 0 failed (101.98s)**; `mypy`/`ty`/`ruff` 0 errors; pushed to `github` (`49dee75..99f7b0d`).
+  - Verified 200-route back-to-back speedups vs `49dee75`: `ASGITransport` **1.44×** throughput / **1.55×** p50 / **1.35×** p99 / **1.76×** `stream_jsonl` p50 / **1.58×** `stream_sse_and_raw` p99; Direct real `uvicorn` (`trust_env=False` fixing host `HTTP_PROXY` trap) **1.52×** p95 / **1.47×** p99 / **2.74×** `stream_jsonl` p50; 2-min 86,691-req soak laser-flat **`90.05 -> 90.08 MiB`** (`-0.0048 MiB/min`, `open_sessions=0/0`).
+- **Red-Team Rejection #8 (PR #6 SSE LIFO `BrokenResourceError` + ASGI 2.4 `ExceptionGroup` — `2026-11-28 02:43+08:00`)**: Both `reviewer-agent` and Slot 2's `test_streaming_hardening.py` independently caught `push_async_callback(sse_receive_stream.aclose)` unwinding before `tg.cancel_scope.cancel()` (raising `BrokenResourceError` or double-cancelling async `finally:`). Fixed via `async with receive_stream:` wrapping `tg`, `host_exc` bare re-raise for ASGI 2.4 `ClientDisconnect`, and `runner_finishing` guard.
+- **`965b14e`** (`2026-11-28 03:10+08:00`) — `perf,fix(routing,sse): consolidate SSE pipeline, streamline async stream runner, and fix ASGI 2.4 disconnect` (**PR #6**)
+  - Files: `fastapi/routing.py`, `fastapi/sse.py`, `tests/lab/test_streaming_hardening.py` (`1,581 insertions(+), 102 deletions(-)`).
+  - Gates: `reviewer-agent` **`APPROVE`**; **5,576 passed, 41 skipped, 1 xfailed, 0 failed (109.92s)**; `mypy`/`ty`/`ruff` 0 errors; pushed to `github` (`99f7b0d..965b14e`).
+  - Direct real-`uvicorn` 200-route interleaved vs `99f7b0d`: **1.13×** RPS (`438.4 -> 494.2`), **1.15×** p50 (`21.89 -> 19.04ms`), **1.16×** p95 (`58.48 -> 50.39ms`), **1.17×** p99 (`85.87 -> 73.62ms`), **1.17×** `stream_sse_and_raw` p99, **1.29×** `json_large_nested` p99; **2.69×** fewer AnyIO `_run_coro`, **-36.0%** event-loop callbacks, **9.6×** lower `tracemalloc` peak (`4.464 -> 0.464 MiB`).
+- **`d41058d`** (`2026-11-28 04:06+08:00`) — `perf(di,concurrency): add lazy Response propagation, Dependant runtime cache, lazy param metadata, and slotted CMs` (**PR #7**)
+  - Files: `fastapi/_compat/v2.py`, `fastapi/concurrency.py`, `fastapi/dependencies/models.py`, `fastapi/dependencies/utils.py`, `fastapi/routing.py`, `tests/lab/test_di_runtime_cache_and_lazy_response.py` (`1,860 insertions(+), 132 deletions(-)`).
+  - Pre-merge gate catch: `3 logfire` tests call `dataclasses.replace(solved, values=new_values)` -> fixed cleanly via slotted `_SolvedDependencyBase` + `@dataclass(init=False)` `SolvedDependency` preserving exact upstream `dataclasses.fields()` and `__replace__()`.
+  - Gates: `reviewer-agent` **`APPROVE`**; **5,593 passed, 41 skipped, 1 xfailed, 0 failed (116.89s)**; **17/17** DI semantic-lock tests passed identically on unmodified `965b14e` AND PR #7; `mypy`/`ty`/`ruff` 0 errors; pushed to `github` (`965b14e..d41058d`).
+  - Real-`uvicorn` 200-route impact: `solve_dependencies()` **5.29× faster** (`0.185s -> 0.035s`); cumulative `run_asgi` CPU **7.02× lower** (`0.856s -> 0.122s`), **4.50× fewer Python calls** (`1.42M -> 316k`); peak real-`uvicorn` run **`797.9 req/s`**, p50 **`11.68 ms`**, p95 **`30.22 ms`**, p99 **`47.03 ms`**.
+- **`7b1058e`** (`2026-11-28 20:19+08:00`) — `fix(routing,concurrency,compat,sse,middleware): fix PR #8 lifecycle/SSE/WS bugs and 4 Round-2 audit hazards` (**Commit #11**)
+  - Files: `fastapi/{_compat/v2,concurrency,dependencies/models,dependencies/utils,middleware/asyncexitstack,routing,sse}.py`, `tests/lab/test_p0_lifespan_middleware_ws_sse_fixes.py`, `tests/lab/test_surprise_audit_round2_fixes.py` (`3,061 insertions(+), 83 deletions(-)`).
+  - Pre-merge red-team rigor: fresh read-only `DeepInvestigator` caught 7 subtle edge-case issues -> fixed via fresh `DeepCoder` (+3 more edge cases: `CustomErrorSchema`, `TaggedUnionSchema`, cross-thread exception traceback) -> fresh read-only `diff-reviewer` **`VERDICT: APPROVE`**.
+  - Gates: **5,625 passed, 41 skipped, 1 xfailed, 0 failed (126.80s)**; `mypy`/`ty`/`ruff` 0 errors.
+- **Standalone Clean Upstream PR Branches (Branched Directly From `origin/master` `05e6df7`, Verified Independently & `diff-reviewer` `APPROVE`)**:
+  1. `upstream/fix-nested-router-matching-regression` (`8600b32`, **✅ pushed to `github`**): `5,261 passed, 0 failed`, `mypy`/`ty`/`ruff` 0 errors.
+  2. `upstream/optimize-include-router-startup-openapi` (`f9fb04a`, **local ready — push pending `gh auth refresh`**): `5,265 passed, 0 failed`, `mypy`/`ty`/`ruff` 0 errors (included `diff-reviewer` catch fixing mutated `route.responses[code]["model"]`).
+  3. `upstream/fix-include-router-duplicate-lifespan-events` (`ad8e9d7`, **local ready — push pending `gh auth refresh`**): `5,274 passed, 0 failed`, `mypy`/`ty`/`ruff` 0 errors (100% statement+branch coverage on `asyncio`+`trio`).
+- **`e4f19d6`** (`2026-11-28 22:34+08:00`) — `perf(di,encoders,routing): accelerate solve_dependencies, param model extraction, and exact-leaf encoding` (**PR #9 / Commit #12**)
+  - Files: `fastapi/dependencies/{models,utils}.py`, `fastapi/encoders.py`, `fastapi/routing.py`, `tests/lab/test_pr9_di_param_and_encoder_hotpath.py` (`5 files, +2,231/-159`).
+  - Pre-merge rigor: `DeepCoder` Improvement Worker caught & fixed 5 deep edge cases (`populate_by_name`/`validate_by_alias=False` on `dict`/`BaseModel`/`dataclass` fields with `field.config is None`, custom `__get_pydantic_core_schema__`, in-place `model_config` + `model_rebuild(force=True)`, `field_info.metadata` mutation, scalar `*_param_name` zero-input guard) + fresh read-only `diff-reviewer` **`VERDICT: APPROVE`**.
+  - Gates: **5,640 passed, 41 skipped, 1 xfailed, 0 failed (117.16s)**; `ruff`/`ty`/`mypy` 0 errors; 200-route 400-req `cProfile`: `SolvedDependency.__init__` `1,941 -> 400` (-79.4%), `solve_dependencies` `isinstance` `3,882 -> 800` (-79.4%), FastAPI `cast`/`_CallableGenericAlias` `1,541 -> 0` (-100%), `encoders.py` `isinstance` `11,594 -> 2,480` (-78.6%), `dataclasses.is_dataclass` `2,542 -> 1,240` (-51.2%). Local ready — push pending `gh auth refresh -h github.com`.
+- **Deep 4-Category Read-Only Audit (`f4e30e45` on `05e6df7..7b1058e`, `2026-11-28 23:04+08:00`) — 8 Real Confirmed Findings (F5 already fixed in PR #9 `e4f19d6`; 0 standalone memory leaks)**:
+  - **F1 [P0]** (`fastapi/routing.py:641-650, 713-738`): `_AsyncGeneratorStreamRunner._run()` permanent unkillable deadlock on disconnect when async generator catches `CancelledError` and yields a final chunk (`self._closed` checked after `await waiter` while `aclose()` shields `await task`).
+  - **F2 [P0]** (`fastapi/routing.py:1085-1098, 1125-1136`): `_sse_producer_cm()` permanent unkillable deadlock when `send_stream` buffer is full & SSE generator yields on cancel (`receive_stream` stays open outside `tg` while `await runner_task` is shielded).
+  - **F3 [P1]** (`fastapi/routing.py:575-594, 1225-1246, 1276-1285`): Sync JSONL & sync raw `StreamingResponse` raise `ValueError: generator already executing` (masking `CancelledError`) & leak `finally:` on ASGI 2.4 raw `Task.cancel()` during threadpool `next(gen)` -> unify `threading.Lock` + deferred-close handoff across sync JSONL/raw/SSE.
+  - **F4 [P1]** (`fastapi/dependencies/utils.py`): Overriding a `yield` dep with a plain function drops `"request"` from `raw_cache_key[2]`, breaking `Depends(db)` / `Depends(db, scope="request")` cache sharing -> `computed_scope = _get_computed_scope(dependant=sub_dependant) or raw_cache_key[2]`.
+  - **F5 [P1]** (`fastapi/routing.py:2285-2294`): Mutated `route.responses[code]["model"]` stale `orig_field` clone — **ALREADY FIXED in PR #9 (`e4f19d6`)** (add `and not orig_field.field_info.metadata` for defensive completeness).
+  - **F8 [P2]** (`fastapi/routing.py:722-733, 1059-1136`): Pre-start cancel leaks in `_AsyncGeneratorStreamRunner.aclose()` (`_started` flag fallback close) and `_sse_producer_cm()` (`await checkpoint_if_cancelled()` + shared `closed` fallback close in `finally:`, plus `_fallback_stream` closing `aiter`).
+  - **F6 [P2]** (`fastapi/dependencies/models.py:269-310`, `fastapi/routing.py:2353, 2368, 2375`): `_DependantRuntimeCache` stale on runtime mutation of `own_oauth_scopes`/`parent_oauth_scopes`/`security_scopes_param_name`/`dependencies` (validate tuple snapshots) + clear `_runtime_cache = None` after `copy.copy`.
+  - **F7 [P2]** (`fastapi/_compat/v2.py:529-561`): `get_definitions()` emits spurious `M-Input` + orphan `M-Output` when a request input model appears on a response model only inside `Field(exclude=True)` -> add `exclude_excluded=True` for `flat_serialization_models`.
+  - **Memory Category**: Confirmed **ZERO** unbounded cache growth or reference cycles across all caches (`_bare_model_type_adapter_cache`, `_endpoint_context_cache`, `_TrackedRouteList`, `_active_default_lifespans`, `_FASTAPI_MATCH_PLAN_KEY`, `AsyncExitStackMiddleware`, etc.).

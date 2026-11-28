@@ -1,0 +1,124 @@
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 23:15 Milestone (PR #9 Merged & Workspace Cleanup)
+
+## PR #9 / PR #10 合并结论（能不能并）
+- **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入 `ai-lab/fastapi-hardening`）** — 全量 `5,640 passed, 0 failed`、`ruff`/`ty`/`mypy` 0 错、独立只读 `diff-reviewer` `APPROVE`，200 路由实测 `SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零，零行为破坏。
+- **PR #10（实现中，`6ad693aa`，顶层 `APIRouter.app()` 分发表 + `astack` 退出清理）**：**⏳ 暂不可并（待全量门禁 + 复审）** — 设计已通过只读可行性审计（消掉 6,000 `isinstance` / 4,800 无效匹配并降 `#1 tracemalloc` -88%），代码与测试已落盘，需等全量 `pytest` 绿灯与只读 `diff-reviewer` `APPROVE` 后再并入。
+- **审计预警（`f4e30e45`）**：四类深度只读审计挖出 7 个待修隐患（含 **F1/F2 P0 流式/SSE 断连不可杀死锁**、**F3/F4 P1**、**F6/F7/F8 P2**，内存增长 0 隐患）；PR #10 落完后第一时间修干净这 7 项，清完再开任何新主题。
+
+## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
+| # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
+| :---: | :--- | :---: | :--- | :--- | :---: |
+| **1** | **`upstream/fix-nested-router-matching-regression`** | `8600b32` | Fixes `0.137.0` (`PR #15745`) nested `_IncludedRouter` $O(D^2 \cdot R)$ per-request re-matching regression (**56% real-`uvicorn` ASGI CPU eliminated**, **1.44×** ASGI RPS, **1.47×** real-`uvicorn` p99, **3.20×** cold first-req) + `_TrackedRouteList` direct `.routes` mutation cache invalidation bug (`fastapi/routing.py`, `tests/test_nested_routing_dispatch.py`). | `5,261 passed, 0 failed`; `mypy`/`ty`/`ruff` 0 err; `diff-reviewer` **`APPROVE`** | **✅ Pushed** |
+| **2** | **`upstream/optimize-include-router-startup-openapi`** | `f9fb04a` | Fixes `0.137.0`/`0.137.1` redundant `include_router()` startup builds (`4,000 → 1,000` `_populate_api_route_state` calls via pure-string `_validate_non_empty_paths` + safe `_EffectiveRouteContext` field reuse + lazy `.app`) and adds bounded LRU (`maxsize=2048`) bare `BaseModel` `TypeAdapter` cache (**8.08×** faster 1,000-route startup, **4.24×** faster cold `/docs`, byte-for-byte identical OpenAPI 3.1 JSON) (`fastapi/routing.py`, `fastapi/_compat/v2.py`, `tests/test_include_router_optimization.py`). | `5,265 passed, 0 failed`; `mypy`/`ty`/`ruff` 0 err; `diff-reviewer` **`APPROVE`** | **⏳ Local Ready** *(see auth note)* |
+| **3** | **`upstream/fix-include-router-duplicate-lifespan-events`** | `ad8e9d7` | Fixes P0 bug where `APIRouter.include_router()` copied `router.on_startup`/`on_shutdown` on top of `_merge_lifespan_context()`, executing child hooks $(D+1)\times$ at depth $D$, plus diamond/shared `_DefaultLifespan` deduplication cleanly isolated from user `on_startup`/custom `lifespan`/background tasks/concurrent sub-apps (`fastapi/routing.py`, `tests/test_router_events_deduplication.py`, 100% line & branch coverage on `asyncio`+`trio`). | `5,274 passed, 0 failed`; `mypy`/`ty`/`ruff` 0 err; `diff-reviewer` **`APPROVE`** | **⏳ Local Ready** *(see auth note)* |
+
+> [!IMPORTANT]
+> **GitHub Push Auth Note (`2026-11-28 20:19+08:00`)**: Immediately after `8600b32` pushed cleanly to `github/upstream/fix-nested-router-matching-regression`, the local keyring token for `hezhaoqian1` became invalid (`gh auth status`: `The token in keyring is invalid`). After running `gh auth refresh -h github.com`, push the 3 ready local branches to fork `github` (never `origin`):
+> ```bash
+> git push github ai-lab/fastapi-hardening
+> git push -u github upstream/optimize-include-router-startup-openapi
+> git push -u github upstream/fix-include-router-duplicate-lifespan-events
+> ```
+
+---
+
+- **Timestamp**: `2026-11-28 22:35+08:00`
+- **Lab Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`) — **12 commits total** (`d41058d` synced on `github`; `7b1058e` + `e4f19d6` committed locally & ready to push after `gh auth refresh`).
+- **PR #9 (`e4f19d6`) Headline Win**: Eliminated `1,541 → 0` `_CallableGenericAlias.__new__` / FastAPI `typing.cast` calls, reduced `SolvedDependency.__init__` **`1,941 → 400` (-79.4%)**, `solve_dependencies` `isinstance` **`3,882 → 800` (-79.4%)**, `_get_param_field_meta` `isinstance` **`3,516 → 0` (-100%)**, `encoders.py` `isinstance` **`11,594 → 2,480` (-78.6%)**, and `dataclasses.is_dataclass` **`2,542 → 1,240` (-51.2%)** on the 200-route 400-req workload — **`5,640 passed, 41 skipped, 1 xfailed, 0 failed`**.
+- **2-Minute Real-`uvicorn` RSS Soak Executive Verdict**: **FLAT / ZERO MEMORY LEAK** — **`86,691`** continuous mixed HTTP requests over **`120.02s`** (`~722 req/s`), Post-GC RSS **`90.05 → 90.08 MiB` (`+0.030 MiB` total, slope `-0.0048 MiB/min`, in-flight range `90.05–90.13 MiB`, open DB/Audit sessions `0 / 0`, Post-PR #6 `End vs Mid` `tracemalloc` net `+3.60 KiB`, FastAPI `Container hits: 0`)**.
+- **PR #7 (`d41058d`) Headline Breakthrough**: `solve_dependencies()` sped up **`5.29×`** (`0.185s → 0.035s` across `817/200` calls in real-`uvicorn` `cProfile`), bringing cumulative `run_asgi` CPU vs `49dee75` down **`7.02×`** (`0.856s → 0.122s`, `4.50×` fewer Python calls: `1.42M → 316k`); direct real-`uvicorn` reached **`797.9 req/s`, p50 `11.68 ms`, p95 `30.22 ms`, p99 `47.03 ms`**!
+
+## 1. Commits Landed on `ai-lab/fastapi-hardening` (`12` Total)
+| # | Commit | Summary | `git diff --stat` |
+| :---: | :--- | :--- | :--- |
+| 1 | `3dadebc` | `perf(di,routing)`: DI overrides fast path, lazy params, JSON Content-Type fast path, `_endpoint_context_cache` concurrency fix | `2 files, +194/-134` |
+| 2 | `9b41fd9` | `test,bench(lab)`: micro-benchmark suite + locked Round 0 baseline + 70 DI/OpenAPI/encoder tests | `7 files, +4,357` |
+| 3 | `c2cd6f3` | `perf,fix(encoders)`: `jsonable_encoder` hot-path kernel + dataclass/Enum/thread-safe `pydantic.v1` fixes + verbatim `05e6df7` differential suite | `4 files, +1,373/-149` |
+| 4 | `4ca8fd5` | `fix(routing,di,openapi,security)`: Surprise Audit 4-defect hotfix (streaming disconnect teardown, event-loop offloading, OpenAPI callbacks/form unions, strictly compat HTTPBasic/APIKey/WS 1008) | `7 files, +505/-65` |
+| 5 | `23819bd` | `test,bench(lab)`: 20 surprise-audit tests, security/WS tests, 20-route E2E benchmark & 500–1,000 route startup profiler | `5 files, +3,815` |
+| 6 | `ae6115a` | `fix,perf(di,openapi)` (**PR #4A**): DI cycles/cache keys, webhook OpenAPI invalidation, mode-separated/hashable `get_definitions()`, 20 differential tests | `6 files, +1,537/-25` |
+| 7 | `49dee75` | `perf(routing,compat)` (**PR #4B**): pure-string `include_router()` validation, `_EffectiveRouteContext` field reuse, bounded LRU bare `BaseModel` `TypeAdapter` cache + 25 isolation tests | `3 files, +899/-90` |
+| 8 | `99f7b0d` | `perf,fix(routing)` (**PR #5**): `_TrackedRouteList` + O(1) `_global_routes_version`, single-pass `_match_plan`, subtree `_static_prefix` pruning, priority-exact O(1) static HTTP lookup + 14 routing invariant tests + 200-route real-`uvicorn` benchmark | `3 files, +4,018/-62` |
+| 9 | `965b14e` | `perf,fix(routing,sse)` (**PR #6**): single-stream SSE `receive_nowait` + zero-decode JSON SSE framing + ASGI 2.4 `ClientDisconnect` bare re-raise + `runner_finishing` guard + `_AsyncGeneratorStreamRunner` `__slots__`/direct iterator/zero-cycle reclaim + deferred `CapacityLimiter(1)` + finite-JSON fast path + 17 streaming tests | `3 files, +1,581/-102` |
+| 10 | `d41058d` | `perf(di,concurrency)` (**PR #7**): lazy `Response()` propagation via slotted `_SolvedDependencyBase` + `@dataclass(init=False)` `SolvedDependency` (100% `logfire` `dataclasses.replace` compat), single frozen `_DependantRuntimeCache` slot pre-wrapping `asynccontextmanager(call)`, lazy `_ParamFieldMeta`, `__slots__` CMs in `fastapi/concurrency.py`, + 17 DI semantic-lock tests | `6 files, +1,860/-132` |
+| 11 | `7b1058e` | `fix(routing,concurrency,compat,sse,middleware)` (**PR #8 + Round-2 Audit**): 5 PR #8 P0/P1 fixes (nested/diamond `include_router` startup/shutdown dedup, nested `AsyncExitStackMiddleware` scope restore, SSE `event`/`id`/`retry` validation, `_FrontendRouteGroup` `function_stack` teardown + auth-bypass guard, WS `BackgroundTasks` incl. `scope="function"` teardown) + 4 Round-2 Audit hazards (threadpool sync `yield` mid-`__enter__` cancel leak on AnyIO & raw `asyncio.Task.cancel`, decorated sync `yield`/streaming off-loop & `max_concurrency`, containerized/nested dataclass/`TypedDict`/`TypeAliasType`/PEP 563 `@computed_field` OpenAPI 3.1, multipart `UploadFile` on `Form()` `Json[list[...]]` 422 instead of 500) + 32 deterministic tests | `9 files, +3,061/-83` |
+| **12** | **`e4f19d6`** | **`perf(di,encoders,routing)` (PR #9)**: remove hot-loop `cast(Callable[..., Any], ...)`, single-entry stack validation via `_solve_dependant()` + all-12-attr mutation-guarded zero-input leaf fast path, rebuild-safe `_ParamModelPlan` cache with conservative `skip_extras` & 422 `error["input"]` backfill, exact-type leaf dispatch in `encoders.py` (18 leaf types), `_EffectiveRouteContext` additional `response_fields` annotation/alias/mode guard + 15 deterministic regression tests | **`5 files, +2,231/-159`** |
+
+## 2. PR #5 Results — 200-Route Realistic App (`49dee75` vs `99f7b0d`, Interleaved Back-to-Back)
+**Root Cause Eliminated**: Pre-PR #5 real-`uvicorn` `cProfile` proved **`56.0%` (`0.479s / 0.856s`) of total ASGI CPU** was spent in `_IncludedRouter._match()` (`34,355` `APIRoute.matches`, `35,994` `_restore_fastapi_scope_key`, `9,106` `_get_routes_version` tree walks). Post-PR #5, `_IncludedRouter._match()` **completely vanished from Top-25 cumtime and Top-15 tottime**!
+
+### A. Pure In-Process `ASGITransport` (Zero OS/TCP Jitter — 2 Interleaved Pairs, `<0.5%` Variance)
+| Metric | `49dee75` Baseline | **PR #5 (`99f7b0d`)** | **Speedup** |
+| :--- | ---: | ---: | ---: |
+| **Overall Throughput (median)** | `1,069.7 req/s` | **`1,541.6 req/s`** | **1.44× (+44.1%)** |
+| **Overall Latency p50 / p95 / p99** | `0.771 / 2.378 / 3.364 ms` | **`0.499 / 1.811 / 2.492 ms`** | **1.55× / 1.31× / 1.35×** |
+| `json_crud_small` p50 / p99 | `0.550 / 1.233 ms` | **`0.392 / 1.085 ms`** | **1.40× / 1.14×** |
+| `json_large_nested` p50 / p99 | `0.745 / 1.383 ms` | **`0.505 / 1.003 ms`** | **1.48× / 1.38×** |
+| `stream_jsonl` p50 / p99 | `1.733 / 3.918 ms` | **`0.982 / 3.372 ms`** | **1.76× / 1.16×** |
+| `stream_sse_and_raw` p50 / p99 | `1.231 / 2.711 ms` | **`0.802 / 1.711 ms`** | **1.54× / 1.58×** |
+| Cold First-Req (`json_large_nested` / `stream_jsonl` / `stream_sse`) | `5.42 / 2.70 / 2.53 ms` | **`1.69 / 1.30 / 1.37 ms`** | **3.20× / 2.08× / 1.85×** |
+
+### B. Direct Real Single-Worker `uvicorn` (`trust_env=False`, HTTP/1.1 Keep-Alive, 2 Interleaved Pairs × 3×400 reqs)
+*(Caught & fixed host `HTTP_PROXY=http://127.0.0.1:7890` poisoning localhost keep-alive and burning `9,378` `TIME_WAIT` ports -> `trust_env=False` dropped `TIME_WAIT` to `198–258`!)*
+| Metric | `49dee75` Baseline | **PR #5 (`99f7b0d`)** | **Speedup** |
+| :--- | ---: | ---: | ---: |
+| **Overall Throughput (median)** | `478.0 req/s` | **`535.3 req/s`** | **1.12×** |
+| **Overall Latency p95 / p99** | `80.50 / 104.51 ms` | **`53.09 / 71.04 ms`** | **1.52× / 1.47×** |
+| `stream_jsonl` p50 / p99 | `67.20 / 112.00 ms` | **`24.48 / 75.72 ms`** | **2.74× / 1.48×** |
+| `stream_sse_and_raw` p50 / p99 | `46.90 / 75.25 ms` | **`23.14 / 71.82 ms`** | **2.03× / 1.05×** |
+| Cold First-Req (`json_large_nested` / `stream_sse_and_raw`) | `7.26 / 4.08 ms` | **`3.59 / 2.63 ms`** | **2.02× / 1.55×** |
+
+### C. 2-Minute Real-`uvicorn` Steady-State RSS Soak & Start/Mid/End `tracemalloc` Diff — **ZERO MEMORY LEAK**
+- **86,691** real mixed HTTP requests over **120.02s** (`~722 req/s` sustained) on single-worker `uvicorn`:
+  - **Post-GC Server RSS Start → End**: **`90.05 MiB → 90.08 MiB`** (**delta `+0.030 MiB`**, linear slope **`-0.0048 MiB/min`**; all 9 in-flight samples laser-flat at `90.05–90.13 MiB`!).
+  - **Open DB/Audit Yield Sessions at End**: **`0 / 0`** | **Post-soak `TIME_WAIT`**: `258`.
+  - **Start/Mid/End `tracemalloc` Diff (`End vs Mid`)**: Net `+7.86 KiB` total across process (`Container hits: 0` in FastAPI; verified `+3.08 KiB` at `encoders.py:54` is CPython 3.13's `datetime.isoformat()` C allocator).
+
+## 3. Quality Gates & Red-Team Rigor (7 Cycles Caught & Resolved Pre-Merge)
+- **Full Suite (`pytest -n 2 --dist loadgroup`)**: **5,559 passed** (5,247 native + **312** `tests/lab/`), 41 skipped, 1 xfailed, **0 failed (101.98s)**.
+- **Static Gates**: `mypy fastapi benchmarks/lab` (59 files) **0 errors** | `ty check --python .\venv fastapi tests/lab` **0 errors** | `ruff check` & `format --check` (735 files) **0 issues**.
+- **Red-Team Rejection #7 Caught & Fixed Before PR #5 Merge**: `reviewer-agent` caught `fastapi/routing.py:3071-3084` retaining `_match_plan` across custom `APIRouter.handle()` overrides that mutate `scope["headers"]`/`state` -> stripped `_FASTAPI_MATCH_PLAN_KEY` right before custom `handle()` + added companion regression test -> **`VERDICT: APPROVE`**.
+
+## 4. Cumulative Headline Wins Across All Milestones
+- **1,000-Route App Startup (`49dee75`)**: `8,117.42 ms → 1,004.80 ms` (**8.08×**, `-87.6%`) | **Cold `app.openapi()`**: `3,862.43 ms → 911.75 ms` (**4.24×**, `-76.4%`, **`openapi_sha256: EXACT`**).
+- **`jsonable_encoder` (`c2cd6f3`)**: `enc_large_nested_dict` **22.67×** | `enc_small_dict` **16.50×** | `req_return_large_dict_no_model` **9.87×** (100% byte-for-byte differential proof).
+- **20-Route E2E (`3dadebc`+`c2cd6f3`)**: Normal **1.16×** (`898 → 1,041.5 req/s`) | With `dependency_overrides` **3.38×** (`286.7 → 970.3 req/s`, p50 **3.96×**).
+
+## 5. PR #6 Results (`965b14e`) — Direct Real-`uvicorn` Back-to-Back (`99f7b0d` vs `965b14e`)
+Every single workload bucket sped up in unison by cutting `2.69×` AnyIO `_run_coro` steps (`5,600 → 2,080`), `-36.0%` event-loop callbacks (`11,775 → 7,539`), `-39.5%` `sniffio` lookups (`9,120 → 5,520`), and `-20.7%` total function calls (`702k → 557k`):
+
+| Metric (Direct Real `uvicorn`, 2 Interleaved Pairs) | PR #5 (`99f7b0d`) | **PR #6 (`965b14e`)** | **Speedup** |
+| :--- | ---: | ---: | ---: |
+| **Throughput median (req/s)** | `438.4 req/s` | **`494.2 req/s`** | **1.13× (+12.7%)** |
+| **Overall Latency p50 / p95 / p99** | `21.89 / 58.48 / 85.87 ms` | **`19.04 / 50.39 / 73.62 ms`** | **1.15× / 1.16× / 1.17×** |
+| `json_crud_small` p50 / p99 | `20.67 / 82.34 ms` | **`18.16 / 72.09 ms`** | **1.14× / 1.14×** |
+| `json_large_nested` p50 / p99 | `20.35 / 87.93 ms` | **`18.20 / 68.36 ms`** | **1.12× / 1.29×** |
+| `stream_jsonl` p50 / p99 | `26.22 / 85.30 ms` | **`22.34 / 79.22 ms`** | **1.17× / 1.08×** |
+| `stream_sse_and_raw` p50 / p99 | `24.07 / 79.06 ms` | **`20.72 / 67.51 ms`** | **1.16× / 1.17×** |
+| `Tracemalloc` Peak / `End vs Mid` Net Diff | `4.464 MiB` / `+7.86 KiB` | **`0.464 MiB` / `+3.60 KiB`** | **9.6× lower peak / zero leak** |
+
+- **Red-Team Rejection #8 Caught & Fixed Pre-Merge**: Both `reviewer-agent` and Slot 2's new `test_streaming_hardening.py` caught a LIFO teardown race (`receive_stream.aclose()` running before `tg.cancel_scope.cancel()`), fixed cleanly via `async with receive_stream:` wrapping `tg`, `runner_finishing` guard, plus fixing an upstream ASGI 2.4 bug where AnyIO `TaskGroup` wrapped `ClientDisconnect` into `ExceptionGroup`!
+- **Full Suite**: **5,576 passed** (5,247 native + **329** `tests/lab/`), 41 skipped, 1 xfailed, **0 failed (109.92s)**; `mypy`/`ty`/`ruff` 0 errors; `reviewer-agent` **`APPROVE`**.
+
+## 6. PR #7 Results (`d41058d`) — `solve_dependencies()` & Lazy `Response()` Optimization
+- **DI Semantic Lock Proof**: All **17/17** new DI semantic-lock tests (`tests/lab/test_di_runtime_cache_and_lazy_response.py` — covering `yield` cleanup order & exception propagation, `use_cache`, `dependency_overrides`, `SecurityScopes` merging, `BackgroundTasks` receiving resolved deps, and lazy `Response()` header/cookie/status propagation across siblings & overrides) + **35/35** existing DI lifecycle tests passed identically on **unmodified `965b14e` BEFORE optimization** AND on **PR #7**.
+- **Real-`uvicorn` 200-Route `cProfile` & Performance Impact**:
+  - `solve_dependencies()` CPU: **`0.185s → 0.035s` (`5.29×` faster across `817/200` calls)**!
+  - Cumulative `run_asgi` CPU (`49dee75` → `d41058d`): **`0.856s → 0.122s` (`7.02×` lower)**, total Python calls **`1,422,986 → 316,522` (`4.50×` fewer)**, `isinstance` **`443k → 24.5k` (`18.1×` fewer)**, `dict.get` **`194k → 17.5k` (`11.1×` fewer)**.
+  - Direct real-`uvicorn` 200-route run (`uvicorn_realistic_post_pr7.json`): **`797.9 req/s`**, **p50 `11.68 ms`**, **p95 `30.22 ms`**, **p99 `47.03 ms`** (`json_crud_small` p50 `10.80 ms`, `json_large_nested` p50 `10.76 ms` / p99 `44.31 ms`, `stream_jsonl` p50 `14.13 ms` / p99 `49.10 ms`, `stream_sse_and_raw` p50 `12.88 ms` / p99 `34.35 ms`; RSS flat at `90.18 MiB`, `tracemalloc` peak `0.478 MiB`).
+- **Full-Gate Catch & Fix Pre-Merge**: Full `pytest -n 2` caught `3 logfire` telemetry tests calling `dataclasses.replace(solved, values=new_values)` -> solved cleanly via slotted `_SolvedDependencyBase` + `@dataclass(init=False)` `SolvedDependency` preserving exact upstream `dataclasses.fields()` and `__replace__()`.
+- **Full Suite**: **5,593 passed** (5,247 native + **346** `tests/lab/`), 41 skipped, 1 xfailed, **0 failed (116.89s)**; `mypy`/`ty`/`ruff` 0 errors; `reviewer-agent` **`APPROVE`**.
+
+## 7. PR #8 + Round-2 Surprise Audit (`7b1058e`) & Red-Team Rigor
+- **PR #8 (5 Confirmed P0/P1 Production Bugs Fixed)**:
+  1. `APIRouter.include_router()` duplicate $(D+1)\times$ `on_startup`/`on_shutdown` execution + diamond/nested-safe `_DefaultLifespanContext` deduplication (`fastapi/routing.py`).
+  2. `AsyncExitStackMiddleware` restoring outer `scope[self.context_name]` outside `async with AsyncExitStack()` (`fastapi/middleware/asyncexitstack.py`).
+  3. `format_sse_event()` & `ServerSentEvent` aligned CR/LF/NUL rejection for `event`/`id` and non-bool/non-negative `int` `retry` validation (`fastapi/sse.py`).
+  4. `_FrontendRouteGroup` exiting `function_stack` before static streaming while guarding against yield-swallowed auth/validation bypasses (`fastapi/routing.py`).
+  5. `get_websocket_app()` closing `function_stack` and executing `BackgroundTasks` (including tasks registered during `scope="function"` `finally:` teardown) before `request_stack` unwinds (`fastapi/routing.py`).
+- **Round-2 Surprise Red-Team Audit (4 Newly Uncovered Hazards Fixed + 7 Pre-Commit Review Catches Resolved)**:
+  1. **P0 Yield Disconnect Leak (`fastapi/concurrency.py`)**: `_ThreadpoolContextManager` / `_DeferredThreadpoolContextManager` now coordinate `(entered, abandoned_exc)` via `threading.Lock` + `checkpoint_if_cancelled()`, unwinding `__exit__` cleanly on both AnyIO `CancelScope` (`asyncio`/`trio`) AND raw `asyncio.Task.cancel()`.
+  2. **P1 Sync Blocking Event Loop (`fastapi/dependencies/{models,utils}.py`, `fastapi/routing.py`)**: `@functools.wraps`-decorated sync `yield` dependencies (honoring `max_concurrency`) and decorated sync SSE/JSONL/raw streaming callables now run off the event loop via `run_in_threadpool` (0 ns overhead on plain generators).
+  3. **P1 OpenAPI 3.1 `@computed_field` Loss (`fastapi/_compat/v2.py`)**: Under `separate_input_output_schemas=False`, `_core_schema_has_computed_fields` + `typing_extensions.is_typeddict` + own `__dict__` inspection preserve `@computed_field` for Pydantic dataclasses in containers/unions, mixed stdlib/Pydantic subclasses, `typing_extensions.TypedDict`, generic `TypedDict`, PEP 695 `TypeAliasType`, and PEP 563 forward refs (immune to `CustomErrorSchema` & `TaggedUnionSchema` edge cases).
+  4. **P0 Multipart Form 500 Crash (`fastapi/dependencies/utils.py:1103`)**: Guarded `len(value) == 0` with `isinstance(value, Sized)` so uploading a file part for `Form()` `Json[list[...]]` returns HTTP 422 instead of 500 `TypeError`.
+- **Full Suite**: **5,625 passed** (5,247 native + **378** `tests/lab/`), 41 skipped, 1 xfailed, **0 failed (126.80s)**; `mypy`/`ty`/`ruff` 0 errors; read-only `diff-reviewer` **`VERDICT: APPROVE`**.

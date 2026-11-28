@@ -1,0 +1,93 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-11-27T15:56:57.852471+00:00",
+    "python_version": "3.13.15",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "fastapi_version": "0.165.0",
+    "pydantic_version": "2.14.3",
+    "starlette_version": "1.7.0",
+    "httpx_version": "0.28.1",
+    "routes": 200,
+    "workers": 1,
+    "concurrency": 12,
+    "requests_per_round": 400,
+    "warmup_requests": 40,
+    "rounds": 3,
+    "soak_seconds": 0.0,
+    "profile_bucket_requested": null,
+    "profile_bucket_resolved": null,
+    "total_wall_seconds": 4.18
+  },
+  "cold_start": {
+    "server_boot_ms": 1871.93,
+    "first_request_ms": {
+      "json_crud_small": 6.791,
+      "json_large_nested": 5.769,
+      "stream_jsonl": 3.041,
+      "stream_sse_and_raw": 2.866,
+      "openapi_json": 134.828,
+      "docs_html": 1.582
+    }
+  },
+  "overall": {
+    "throughput_req_per_sec_median": 574.9,
+    "throughput_req_per_sec_mean": 576.3,
+    "round_throughputs_req_per_sec": [
+      584.6,
+      569.4,
+      574.9
+    ],
+    "round_wall_seconds": [
+      0.6843,
+      0.7024,
+      0.6958
+    ],
+    "count": 1200,
+    "p50_ms": 12.683,
+    "p95_ms": 59.008,
+    "p99_ms": 80.128,
+    "mean_ms": 19.96
+  },
+  "by_bucket": {
+    "json_crud_small": {
+      "count": 558,
+      "p50_ms": 9.074,
+      "p95_ms": 33.216,
+      "p99_ms": 52.905,
+      "mean_ms": 12.434
+    },
+    "json_large_nested": {
+      "count": 279,
+      "p50_ms": 8.842,
+      "p95_ms": 27.668,
+      "p99_ms": 44.566,
+      "mean_ms": 12.008
+    },
+    "stream_jsonl": {
+      "count": 183,
+      "p50_ms": 45.674,
+      "p95_ms": 82.47,
+      "p99_ms": 85.265,
+      "mean_ms": 43.844
+    },
+    "stream_sse_and_raw": {
+      "count": 180,
+      "p50_ms": 33.223,
+      "p95_ms": 53.024,
+      "p99_ms": 58.278,
+      "mean_ms": 31.333
+    }
+  },
+  "memory": {
+    "rss_before_warmup_mib": 83.42,
+    "rss_after_warmup_mib": 89.9,
+    "rss_after_rounds_mib": [
+      89.91,
+      90.05,
+      90.09
+    ],
+    "rss_peak_mib": 90.09,
+    "tracemalloc": null
+  },
+  "soak": null
+}

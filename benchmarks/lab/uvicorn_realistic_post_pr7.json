@@ -1,0 +1,293 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-11-27T20:05:09.854657+00:00",
+    "python_version": "3.13.15",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "fastapi_version": "0.165.0",
+    "pydantic_version": "2.14.3",
+    "starlette_version": "1.7.0",
+    "httpx_version": "0.28.1",
+    "routes": 200,
+    "workers": 1,
+    "concurrency": 12,
+    "requests_per_round": 300,
+    "warmup_requests": 30,
+    "rounds": 2,
+    "soak_seconds": 0.0,
+    "profile_bucket_requested": "all",
+    "profile_bucket_resolved": "all",
+    "total_wall_seconds": 3.99
+  },
+  "cold_start": {
+    "server_boot_ms": 1896.98,
+    "first_request_ms": {
+      "json_crud_small": 7.983,
+      "json_large_nested": 3.326,
+      "stream_jsonl": 3.038,
+      "stream_sse_and_raw": 2.096,
+      "openapi_json": 144.937,
+      "docs_html": 1.573
+    }
+  },
+  "overall": {
+    "throughput_req_per_sec_median": 797.9,
+    "throughput_req_per_sec_mean": 797.9,
+    "round_throughputs_req_per_sec": [
+      815.7,
+      780.0
+    ],
+    "round_wall_seconds": [
+      0.3678,
+      0.3846
+    ],
+    "count": 600,
+    "p50_ms": 11.679,
+    "p95_ms": 30.215,
+    "p99_ms": 47.027,
+    "mean_ms": 14.126
+  },
+  "by_bucket": {
+    "json_crud_small": {
+      "count": 278,
+      "p50_ms": 10.804,
+      "p95_ms": 29.295,
+      "p99_ms": 47.443,
+      "mean_ms": 13.913
+    },
+    "json_large_nested": {
+      "count": 138,
+      "p50_ms": 10.758,
+      "p95_ms": 31.036,
+      "p99_ms": 44.31,
+      "mean_ms": 13.67
+    },
+    "stream_jsonl": {
+      "count": 92,
+      "p50_ms": 14.127,
+      "p95_ms": 28.492,
+      "p99_ms": 49.098,
+      "mean_ms": 15.809
+    },
+    "stream_sse_and_raw": {
+      "count": 92,
+      "p50_ms": 12.881,
+      "p95_ms": 28.286,
+      "p99_ms": 34.352,
+      "mean_ms": 13.769
+    }
+  },
+  "memory": {
+    "rss_before_warmup_mib": 83.15,
+    "rss_after_warmup_mib": 90.16,
+    "rss_after_rounds_mib": [
+      90.18,
+      90.18
+    ],
+    "rss_peak_mib": 90.18,
+    "tracemalloc": {
+      "current_mib": 0.145,
+      "peak_mib": 0.478,
+      "top_allocations": [
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\contextlib.py:486",
+          "size_kib": 26.72,
+          "count": 72
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\locks.py:168",
+          "size_kib": 8.91,
+          "count": 24
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\fastapi\\routing.py:166",
+          "size_kib": 8.25,
+          "count": 11
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\threading.py:297",
+          "size_kib": 5.94,
+          "count": 16
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\fastapi\\encoders.py:54",
+          "size_kib": 5.62,
+          "count": 115
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\venv\\Lib\\site-packages\\uvicorn\\protocols\\http\\httptools_impl.py:173",
+          "size_kib": 5.27,
+          "count": 107
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\venv\\Lib\\site-packages\\uvicorn\\protocols\\http\\httptools_impl.py:245",
+          "size_kib": 4.8,
+          "count": 85
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\_weakrefset.py:88",
+          "size_kib": 4.73,
+          "count": 6
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\windows_events.py:59",
+          "size_kib": 4.37,
+          "count": 26
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\windows_events.py:488",
+          "size_kib": 4.03,
+          "count": 1
+        }
+      ],
+      "mid_vs_start_net_kib": 143.03,
+      "mid_vs_start_net_count": 1102,
+      "mid_vs_start": [
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\contextlib.py:486",
+          "size_diff_kib": 26.72,
+          "size_kib": 26.72,
+          "count_diff": 72,
+          "count": 72
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\locks.py:168",
+          "size_diff_kib": 8.91,
+          "size_kib": 8.91,
+          "count_diff": 24,
+          "count": 24
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\fastapi\\routing.py:166",
+          "size_diff_kib": 8.25,
+          "size_kib": 8.25,
+          "count_diff": 11,
+          "count": 11
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\threading.py:297",
+          "size_diff_kib": 5.94,
+          "size_kib": 5.94,
+          "count_diff": 16,
+          "count": 16
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\base_events.py:817",
+          "size_diff_kib": 5.16,
+          "size_kib": 5.16,
+          "count_diff": 44,
+          "count": 44
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\venv\\Lib\\site-packages\\uvicorn\\protocols\\http\\httptools_impl.py:173",
+          "size_diff_kib": 5.15,
+          "size_kib": 5.15,
+          "count_diff": 105,
+          "count": 105
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\_weakrefset.py:88",
+          "size_diff_kib": 4.73,
+          "size_kib": 4.73,
+          "count_diff": 6,
+          "count": 6
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\windows_events.py:59",
+          "size_diff_kib": 4.05,
+          "size_kib": 4.05,
+          "count_diff": 21,
+          "count": 21
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\windows_events.py:488",
+          "size_diff_kib": 4.03,
+          "size_kib": 4.03,
+          "count_diff": 1,
+          "count": 1
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\venv\\Lib\\site-packages\\uvicorn\\protocols\\http\\httptools_impl.py:242",
+          "size_diff_kib": 3.89,
+          "size_kib": 3.89,
+          "count_diff": 94,
+          "count": 94
+        }
+      ],
+      "end_vs_mid_net_kib": 5.58,
+      "end_vs_mid_net_count": 121,
+      "end_vs_mid": [
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\base_events.py:817",
+          "size_diff_kib": -2.93,
+          "size_kib": 2.23,
+          "count_diff": -25,
+          "count": 19
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\fastapi\\encoders.py:54",
+          "size_diff_kib": 2.83,
+          "size_kib": 5.62,
+          "count_diff": 58,
+          "count": 115
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\venv\\Lib\\site-packages\\uvicorn\\protocols\\http\\httptools_impl.py:245",
+          "size_diff_kib": 1.65,
+          "size_kib": 4.8,
+          "count_diff": 29,
+          "count": 85
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\events.py:38",
+          "size_diff_kib": -0.75,
+          "size_kib": 0.94,
+          "count_diff": -12,
+          "count": 15
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\fastapi\\dependencies\\utils.py:867",
+          "size_diff_kib": 0.47,
+          "size_kib": 1.99,
+          "count_diff": 4,
+          "count": 17
+        },
+        {
+          "location": "D:\\oss-labs\\fastapi\\fastapi\\encoders.py:171",
+          "size_diff_kib": 0.47,
+          "size_kib": 0.59,
+          "count_diff": 4,
+          "count": 5
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\base_events.py:820",
+          "size_diff_kib": -0.47,
+          "size_kib": 0.16,
+          "count_diff": 0,
+          "count": 1
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\proactor_events.py:323",
+          "size_diff_kib": 0.44,
+          "size_kib": 1.5,
+          "count_diff": 7,
+          "count": 24
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\asyncio\\windows_events.py:59",
+          "size_diff_kib": 0.31,
+          "size_kib": 4.37,
+          "count_diff": 5,
+          "count": 26
+        },
+        {
+          "location": "C:\\Users\\hezha\\AppData\\Local\\Programs\\Python\\Python313\\Lib\\tracemalloc.py:560",
+          "size_diff_kib": 0.31,
+          "size_kib": 0.63,
+          "count_diff": 1,
+          "count": 2
+        }
+      ]
+    }
+  },
+  "soak": null
+}
