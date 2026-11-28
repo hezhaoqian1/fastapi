@@ -2,15 +2,22 @@
 
 > Maintained by Coordinator (Main Thread). Updated continuously as subagents complete rounds, PRs land, and discoveries accumulate.
 
-## 1. Subagent Workflow & Retired Persistent Subagents Handoff (`2026-11-28 18:40+08:00`)
+## 1. Active Persistent Subagent Roles (`2026-11-29 01:49+08:00`)
 
-> **NEW WORKFLOW**: Do NOT revive or reuse the 3 retired persistent sessions below. Launch fresh single-task subagents via `invoke_subagent` with `Model="inherit"`: built-in `DeepCoder` for coding/tests and built-in `DeepInvestigator` for read-only investigation & mandatory pre-commit `VERDICT: APPROVE` diff reviews. Spawn independent tasks in parallel while keeping heavy commands (`mypy`/`ty`/`ruff`/`pytest -n 2`) strictly single-slot.
+> **PERSISTENT-PER-ROLE RULE**: Keep **one persistent session per role** and reuse it via `send_message` continuously (NEVER replace just to "refresh state" — re-reading the codebase is pure waste). Replace a role's session ONLY when: (1) its context window is nearly full, (2) it produces zero useful output for 2 consecutive rounds, or (3) the role's track is completely finished and switching tracks. Write a handoff entry to `MEMORY.md` ONLY when actually replacing a session — not on every round.
 
-| Retired Slot | Former Name | Former `conversationId` | Handoff State (Archived — Do NOT Revive) |
+| Active Role | Type | Active `conversationId` | Current Track & Scope |
 | :--- | :--- | :--- | :--- |
-| **Former Slot 1** | `fastapi-core-agent` | `c0b452d2-2bbd-4d7e-a026-84d8654779ef` | Completed PR #1–#7 (committed up to `d41058d`) and wrote all PR #8 + Round-2 Surprise Audit core edits on disk across `fastapi/{_compat/v2,concurrency,dependencies/models,dependencies/utils,middleware/asyncexitstack,routing,sse}.py` before quota pause. |
-| **Former Slot 2** | `fastapi-test-bench-agent` | `5282ea5d-796e-443a-a684-1690076df383` | Completed all lab tests/benchmarks up to `d41058d` and wrote both `tests/lab/test_p0_lifespan_middleware_ws_sse_fixes.py` (15 tests, polished WS/SSE determinism) and `tests/lab/test_surprise_audit_round2_fixes.py` (11 deterministic red-to-green tests for all 4 hazards). |
-| **Former Slot 3** | `reviewer-agent` | `b1e1a3c6-43c8-4090-9e75-2f8ff49a2437` | Completed pre-commit reviews for Commits #1–#10 (`d41058d`), delivered upstream packaging advisory (`05e6df7` backport traps for Branches #1–#3), reviewed initial PR #8 diff, and surfaced the 4 Round-2 Surprise Audit hazards. |
+| **Coder** | `DeepCoder` | `333c0f0a-95f7-4d88-9452-19628b32cea8` | Deep Nested DI Provider Overhead — currently implementing PR #12 (pre-recursion `dependency_cache` short-circuit + O(1) F4/F6) |
+| **Investigator** | `DeepInvestigator` | `4337cf0b-6e72-452c-8684-5dd67707a4c8` | Deep Nested DI Provider Overhead — completed runtime DAG audit (PR #12); now auditing Point #2 (startup `get_dependant()` DAG memoization & `_get_flat_body_params` dedup) |
+| **Diff Reviewer** | `diff-reviewer` | `37e05bc5-b2ad-49d6-a0a5-20cdf576324c` | Pre-commit single-pass read-only diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`); approved PR #11, ready to reuse on PR #12 |
+
+### Retired Sessions Archive (Do NOT Revive)
+| Retired Slot | Former Name | Former `conversationId` | Handoff State |
+| :--- | :--- | :--- | :--- |
+| **Former Slot 1** | `fastapi-core-agent` | `c0b452d2-2bbd-4d7e-a026-84d8654779ef` | Completed PR #1–#7 (`d41058d`) and initial PR #8 edits before quota pause. |
+| **Former Slot 2** | `fastapi-test-bench-agent` | `5282ea5d-796e-443a-a684-1690076df383` | Completed PR #1–#7 lab suites and initial PR #8 test files. |
+| **Former Slot 3** | `reviewer-agent` | `b1e1a3c6-43c8-4090-9e75-2f8ff49a2437` | Completed pre-commit reviews for Commits #1–#10 and Round-2 Audit findings. |
 
 ## 2. Daemon & Environment Notes
 
@@ -144,3 +151,5 @@
   - Files: `fastapi/routing.py`, `tests/lab/test_pr11_streaming_disconnect_deadlocks.py` (`2 files, +2,272/-154`).
   - Pre-merge rigor: Fixed all 4 confirmed streaming/SSE findings from `f4e30e45` (**F1 [P0]**, **F2 [P0]**, **F3 [P1]**, **F8a/F8b [P2]**) + 7 extra concurrency/cancellation bugs caught by `DeepCoder` Improvement Worker (double `Task.cancel()` `asyncio.shield`, sync `aclose()` & cancel-handler error propagation, concurrent `aclose()` waiting, outer `anyio.CancelScope` vs raw `Task.cancel()` on sync SSE, `_sse_with_keepalive` `ClosedResourceError`, iter-vs-next close check, `__aiter__()` failure cleanup); fresh read-only `diff-reviewer` (`37e05bc5`) **`VERDICT: APPROVE`**.
   - Gates: **5,694 passed, 41 skipped, 1 xfailed, 0 failed (121.61s)**; `ruff`/`ty`/`mypy` 0 errors. Local ready — push pending `gh auth refresh -h github.com`.
+
+**Subagent Policy (2026-11-29)**: 每个角色一个长期会话，**不按时间轮换**；只有上下文吃紧、连续两轮零产出、角色换赛道这三种情况才换，换之前在 MEMORY.md 写交接。详见 `D:oss-labsSUBAGENT_POLICY.md`。
