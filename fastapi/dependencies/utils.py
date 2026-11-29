@@ -2143,6 +2143,80 @@ def _extract_fast_empty_query(
 
 
 @dataclass(frozen=True, slots=True)
+class _FastSingleBodySpec:
+    field: ModelField
+    field_info: Any
+    field_name: str
+    type_adapter: Any
+    expected_annotation: Any
+    expected_embed: Any
+
+
+_DEFAULT_MODEL_FIELD_VALIDATE = ModelField.validate
+
+
+def _compile_fast_single_body(
+    body_params: list[ModelField] | None,
+) -> _FastSingleBodySpec | None:
+    if not body_params or len(body_params) != 1:
+        return None
+    field = body_params[0]
+    if type(field) is not ModelField:
+        return None
+    fi = field.field_info
+    if isinstance(fi, params.Form):
+        return None
+    if _should_embed_body_fields(body_params) or _get_form_models(field):
+        return None
+    return _FastSingleBodySpec(
+        field=field,
+        field_info=fi,
+        field_name=field.name,
+        type_adapter=field._type_adapter,
+        expected_annotation=fi.annotation,
+        expected_embed=getattr(fi, "embed", None),
+    )
+
+
+def _extract_fast_single_body(
+    spec: _FastSingleBodySpec,
+    body: Any,
+    embed_body_fields: bool,
+    out_vals: dict[str, Any],
+) -> tuple[bool, list[Any] | None]:
+    if (
+        embed_body_fields
+        or body is Undefined
+        or isinstance(body, FormData)
+        or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+        or request_body_to_args is not _DEFAULT_REQUEST_BODY_TO_ARGS
+    ):
+        return False, None
+    f = spec.field
+    fi = spec.field_info
+    if (
+        f.field_info is not fi
+        or f.name != spec.field_name
+        or f._type_adapter is not spec.type_adapter
+        or fi.annotation is not spec.expected_annotation
+        or getattr(fi, "embed", None) is not spec.expected_embed
+        or "validate" in f.__dict__
+    ):
+        return False, None
+    try:
+        out_vals[spec.field_name] = spec.type_adapter.validate_python(
+            body, from_attributes=True
+        )
+        return True, None
+    except ValidationError as exc:
+        out_vals[spec.field_name] = None
+        return True, _regenerate_error_with_loc(
+            errors=exc.errors(include_url=False),
+            loc_prefix=("body",),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _PlanNode:
     dep: Dependant
     call: Callable[..., Any]
@@ -2159,6 +2233,7 @@ class _PlanNode:
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
     fast_headers: tuple[_FastHeaderSpec, ...] | None
+    fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
     websocket_param_name: str | None
@@ -2181,6 +2256,7 @@ class _RootPlan:
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
     fast_headers: tuple[_FastHeaderSpec, ...] | None
+    fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
     websocket_param_name: str | None
@@ -2369,6 +2445,7 @@ def _compile_solve_plan(
                     fast_path=_compile_fast_path(path_p),
                     fast_empty_query=_compile_fast_empty_query(query_p),
                     fast_headers=_compile_fast_headers(header_p),
+                    fast_single_body=_compile_fast_single_body(body_p),
                     http_connection_param_name=http_nm,
                     request_param_name=req_nm,
                     websocket_param_name=ws_nm,
@@ -2408,11 +2485,13 @@ def _compile_solve_plan(
     r_fast_path = _compile_fast_path(r_path)
     r_fast_empty_query = _compile_fast_empty_query(r_query)
     r_fast_headers = _compile_fast_headers(r_header)
+    r_fast_single_body = _compile_fast_single_body(r_body)
     if (
         not steps
         and r_fast_path is None
         and r_fast_empty_query is None
         and r_fast_headers is None
+        and r_fast_single_body is None
     ):
         return None
     if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
@@ -2440,6 +2519,7 @@ def _compile_solve_plan(
         fast_path=r_fast_path,
         fast_empty_query=r_fast_empty_query,
         fast_headers=r_fast_headers,
+        fast_single_body=r_fast_single_body,
         http_connection_param_name=r_http,
         request_param_name=r_req,
         websocket_param_name=r_ws,
@@ -2745,18 +2825,42 @@ async def _execute_compiled_plan(
                     else:
                         errs.extend(ce)
             if step.body_params is not None:
-                bv, be = await request_body_to_args(
-                    body_fields=step.body_params,
-                    received_body=body,
-                    embed_body_fields=embed_body_fields,
-                )
-                if bv:
-                    step_vals.update(bv)
-                if be:
-                    if errs is None:
-                        errs = be
+                if step.fast_single_body is not None:
+                    handled, fbe = _extract_fast_single_body(
+                        step.fast_single_body, body, embed_body_fields, step_vals
+                    )
+                    if handled:
+                        if fbe:
+                            if errs is None:
+                                errs = fbe
+                            else:
+                                errs.extend(fbe)
                     else:
-                        errs.extend(be)
+                        bv, be = await request_body_to_args(
+                            body_fields=step.body_params,
+                            received_body=body,
+                            embed_body_fields=embed_body_fields,
+                        )
+                        if bv:
+                            step_vals.update(bv)
+                        if be:
+                            if errs is None:
+                                errs = be
+                            else:
+                                errs.extend(be)
+                else:
+                    bv, be = await request_body_to_args(
+                        body_fields=step.body_params,
+                        received_body=body,
+                        embed_body_fields=embed_body_fields,
+                    )
+                    if bv:
+                        step_vals.update(bv)
+                    if be:
+                        if errs is None:
+                            errs = be
+                        else:
+                            errs.extend(be)
             if step.http_connection_param_name is not None:
                 step_vals[step.http_connection_param_name] = request
             if step.request_param_name is not None and isinstance(request, Request):
@@ -2954,15 +3058,33 @@ async def _execute_compiled_plan(
         if ce:
             root_errs.extend(ce)
     if root.body_params is not None:
-        bv, be = await request_body_to_args(
-            body_fields=root.body_params,
-            received_body=body,
-            embed_body_fields=embed_body_fields,
-        )
-        if bv:
-            root_vals.update(bv)
-        if be:
-            root_errs.extend(be)
+        if root.fast_single_body is not None:
+            handled, fbe = _extract_fast_single_body(
+                root.fast_single_body, body, embed_body_fields, root_vals
+            )
+            if handled:
+                if fbe:
+                    root_errs.extend(fbe)
+            else:
+                bv, be = await request_body_to_args(
+                    body_fields=root.body_params,
+                    received_body=body,
+                    embed_body_fields=embed_body_fields,
+                )
+                if bv:
+                    root_vals.update(bv)
+                if be:
+                    root_errs.extend(be)
+        else:
+            bv, be = await request_body_to_args(
+                body_fields=root.body_params,
+                received_body=body,
+                embed_body_fields=embed_body_fields,
+            )
+            if bv:
+                root_vals.update(bv)
+            if be:
+                root_errs.extend(be)
     if root.http_connection_param_name is not None:
         root_vals[root.http_connection_param_name] = request
     if root.request_param_name is not None and isinstance(request, Request):
@@ -3027,6 +3149,7 @@ async def solve_dependencies(
             or dependant.path_params
             or dependant.query_params
             or dependant.header_params
+            or dependant.body_params
         )
         and (overrides is None or (type(overrides) is dict and not overrides))
     ):
@@ -3944,6 +4067,9 @@ async def request_body_to_args(
         else:
             values[field.name] = v_
     return values, errors
+
+
+_DEFAULT_REQUEST_BODY_TO_ARGS = request_body_to_args
 
 
 def _get_form_model_schema(

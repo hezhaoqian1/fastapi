@@ -152,6 +152,25 @@ from starlette.websockets import WebSocket, WebSocketState
 from typing_extensions import deprecated
 
 _SCOPE_MISSING = object()
+_DEFAULT_STARLETTE_REQUEST_JSON: Any = Request.json
+_DEFAULT_STARLETTE_REQUEST_BODY: Any = Request.body
+_STARLETTE_REQUESTS_NS: dict[str, Any] = (
+    _DEFAULT_STARLETTE_REQUEST_JSON.__globals__
+    if isinstance(_DEFAULT_STARLETTE_REQUEST_JSON, types.FunctionType)
+    else {}
+)
+_CAN_FAST_PARSE_REQUEST_JSON: bool = (
+    isinstance(_DEFAULT_STARLETTE_REQUEST_JSON, types.FunctionType)
+    and isinstance(_DEFAULT_STARLETTE_REQUEST_BODY, types.FunctionType)
+    and _DEFAULT_STARLETTE_REQUEST_JSON.__globals__
+    is _DEFAULT_STARLETTE_REQUEST_BODY.__globals__
+    and _STARLETTE_REQUESTS_NS.get("__name__") == "starlette.requests"
+    and "json" in _STARLETTE_REQUESTS_NS
+    and _DEFAULT_STARLETTE_REQUEST_JSON.__qualname__ == "Request.json"
+    and not hasattr(_DEFAULT_STARLETTE_REQUEST_JSON, "__wrapped__")
+    and _DEFAULT_STARLETTE_REQUEST_BODY.__qualname__ == "Request.body"
+    and not hasattr(_DEFAULT_STARLETTE_REQUEST_BODY, "__wrapped__")
+)
 
 
 # Copy of starlette.routing.request_response modified to include the
@@ -1461,11 +1480,32 @@ def get_request_handler(
                     if body_bytes:
                         json_body: Any = Undefined
                         content_type_value = request.headers.get("content-type")
-                        if not content_type_value:
-                            if not actual_strict_content_type:
+                        should_parse_json = (
+                            not actual_strict_content_type
+                            if not content_type_value
+                            else (
+                                content_type_value == "application/json"
+                                or _is_json_content_type(content_type_value)
+                            )
+                        )
+                        if should_parse_json:
+                            if (
+                                _CAN_FAST_PARSE_REQUEST_JSON
+                                and type(request) is Request
+                                and Request.json is _DEFAULT_STARLETTE_REQUEST_JSON
+                                and Request.body is _DEFAULT_STARLETTE_REQUEST_BODY
+                                and _STARLETTE_REQUESTS_NS.get("json") is json
+                                and "json" not in request.__dict__
+                                and "body" not in request.__dict__
+                            ):
+                                req_dict = request.__dict__
+                                if "_json" in req_dict:
+                                    json_body = req_dict["_json"]
+                                else:
+                                    json_body = json.loads(body_bytes)
+                                    req_dict["_json"] = json_body
+                            else:
                                 json_body = await request.json()
-                        elif _is_json_content_type(content_type_value):
-                            json_body = await request.json()
                         if json_body is not Undefined:
                             body = json_body
                         else:
