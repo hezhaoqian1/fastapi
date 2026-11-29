@@ -217,36 +217,33 @@ def request_response(
                             try:
                                 response = await f(request)
                             except BaseException as exc:
-                                fn_dict = function_stack.__dict__
                                 try:
-                                    fn_needs_aexit = (
-                                        bool(fn_dict["_exit_callbacks"])
-                                        or "__aexit__" in fn_dict
-                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    fn_has_callbacks = bool(
+                                        function_stack.__dict__["_exit_callbacks"]
                                     )
                                 except KeyError:
-                                    fn_needs_aexit = True
-                                if fn_needs_aexit:
-                                    if not await function_stack.__aexit__(
-                                        type(exc), exc, exc.__traceback__
+                                    fn_has_callbacks = True
+                                if fn_has_callbacks:
+                                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                        function_stack,
+                                        type(exc),
+                                        exc,
+                                        exc.__traceback__,
                                     ):
                                         raise
                                 else:
                                     raise
                             else:
-                                fn_dict = function_stack.__dict__
                                 try:
-                                    fn_needs_aexit = (
-                                        bool(fn_dict["_exit_callbacks"])
-                                        or "__aexit__" in fn_dict
-                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    fn_has_callbacks = bool(
+                                        function_stack.__dict__["_exit_callbacks"]
                                     )
                                 except KeyError:
-                                    fn_needs_aexit = True
-                                if fn_needs_aexit:
-                                    await function_stack.__aexit__(None, None, None)
+                                    fn_has_callbacks = True
+                                if fn_has_callbacks:
+                                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                        function_stack, None, None, None
+                                    )
                         finally:
                             if previous_function_astack is _SCOPE_MISSING:
                                 scope.pop("fastapi_function_astack", None)
@@ -259,36 +256,30 @@ def request_response(
                             # Continues customization
                             response_awaited = True
                     except BaseException as exc:
-                        req_dict = request_stack.__dict__
                         try:
-                            req_needs_aexit = (
-                                bool(req_dict["_exit_callbacks"])
-                                or "__aexit__" in req_dict
-                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            req_has_callbacks = bool(
+                                request_stack.__dict__["_exit_callbacks"]
                             )
                         except KeyError:
-                            req_needs_aexit = True
-                        if req_needs_aexit:
-                            if not await request_stack.__aexit__(
-                                type(exc), exc, exc.__traceback__
+                            req_has_callbacks = True
+                        if req_has_callbacks:
+                            if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                request_stack, type(exc), exc, exc.__traceback__
                             ):
                                 raise
                         else:
                             raise
                     else:
-                        req_dict = request_stack.__dict__
                         try:
-                            req_needs_aexit = (
-                                bool(req_dict["_exit_callbacks"])
-                                or "__aexit__" in req_dict
-                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            req_has_callbacks = bool(
+                                request_stack.__dict__["_exit_callbacks"]
                             )
                         except KeyError:
-                            req_needs_aexit = True
-                        if req_needs_aexit:
-                            await request_stack.__aexit__(None, None, None)
+                            req_has_callbacks = True
+                        if req_has_callbacks:
+                            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                request_stack, None, None, None
+                            )
                 else:
                     async with AsyncExitStack() as request_stack:
                         scope["fastapi_inner_astack"] = request_stack
@@ -377,36 +368,33 @@ def websocket_session(
                             try:
                                 await func(session)
                             except BaseException as exc:
-                                fn_dict = function_stack.__dict__
                                 try:
-                                    fn_needs_aexit = (
-                                        bool(fn_dict["_exit_callbacks"])
-                                        or "__aexit__" in fn_dict
-                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    fn_has_callbacks = bool(
+                                        function_stack.__dict__["_exit_callbacks"]
                                     )
                                 except KeyError:
-                                    fn_needs_aexit = True
-                                if fn_needs_aexit:
-                                    if not await function_stack.__aexit__(
-                                        type(exc), exc, exc.__traceback__
+                                    fn_has_callbacks = True
+                                if fn_has_callbacks:
+                                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                        function_stack,
+                                        type(exc),
+                                        exc,
+                                        exc.__traceback__,
                                     ):
                                         raise
                                 else:
                                     raise
                             else:
-                                fn_dict = function_stack.__dict__
                                 try:
-                                    fn_needs_aexit = (
-                                        bool(fn_dict["_exit_callbacks"])
-                                        or "__aexit__" in fn_dict
-                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    fn_has_callbacks = bool(
+                                        function_stack.__dict__["_exit_callbacks"]
                                     )
                                 except KeyError:
-                                    fn_needs_aexit = True
-                                if fn_needs_aexit:
-                                    await function_stack.__aexit__(None, None, None)
+                                    fn_has_callbacks = True
+                                if fn_has_callbacks:
+                                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                        function_stack, None, None, None
+                                    )
                         finally:
                             if previous_function_astack is _SCOPE_MISSING:
                                 scope.pop("fastapi_function_astack", None)
@@ -415,36 +403,30 @@ def websocket_session(
                                     previous_function_astack
                                 )
                     except BaseException as exc:
-                        req_dict = request_stack.__dict__
                         try:
-                            req_needs_aexit = (
-                                bool(req_dict["_exit_callbacks"])
-                                or "__aexit__" in req_dict
-                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            req_has_callbacks = bool(
+                                request_stack.__dict__["_exit_callbacks"]
                             )
                         except KeyError:
-                            req_needs_aexit = True
-                        if req_needs_aexit:
-                            if not await request_stack.__aexit__(
-                                type(exc), exc, exc.__traceback__
+                            req_has_callbacks = True
+                        if req_has_callbacks:
+                            if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                request_stack, type(exc), exc, exc.__traceback__
                             ):
                                 raise
                         else:
                             raise
                     else:
-                        req_dict = request_stack.__dict__
                         try:
-                            req_needs_aexit = (
-                                bool(req_dict["_exit_callbacks"])
-                                or "__aexit__" in req_dict
-                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            req_has_callbacks = bool(
+                                request_stack.__dict__["_exit_callbacks"]
                             )
                         except KeyError:
-                            req_needs_aexit = True
-                        if req_needs_aexit:
-                            await request_stack.__aexit__(None, None, None)
+                            req_has_callbacks = True
+                        if req_has_callbacks:
+                            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                request_stack, None, None, None
+                            )
                 else:
                     async with AsyncExitStack() as request_stack:
                         scope["fastapi_inner_astack"] = request_stack
@@ -2838,6 +2820,16 @@ class _RouterIncludeContext:
     dependency_overrides_provider: Any | None = None
     max_body_size: int | None = None
     form_limits: _FormLimits = field(default_factory=_FormLimits)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        should_mark = name in self.__dict__
+        super().__setattr__(name, value)
+        if should_mark:
+            _mark_route_mutated()
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        _mark_route_mutated()
 
     @classmethod
     def for_include(
@@ -6168,13 +6160,13 @@ class APIRouter(routing.Router):
                         or eff_ctx.path_format,
                         mount=False,
                     )
-                cur_fastapi_scope = scope.get(_FASTAPI_SCOPE_KEY)
+                cur_fastapi_scope = scope.get(_FASTAPI_SCOPE_KEY, _SCOPE_MISSING)
                 if type(cur_fastapi_scope) is dict:
                     cur_fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
                         flat_entry.owner_router
                     )
                     cur_fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = eff_ctx
-                elif cur_fastapi_scope is None:
+                elif cur_fastapi_scope is _SCOPE_MISSING:
                     scope[_FASTAPI_SCOPE_KEY] = {
                         _FASTAPI_INCLUDED_ROUTER_KEY: flat_entry.owner_router,
                         _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: eff_ctx,

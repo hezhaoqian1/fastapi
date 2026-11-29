@@ -5,7 +5,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import asynccontextmanager as asynccontextmanager
-from contextlib import contextmanager
+from contextlib import contextmanager as contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial

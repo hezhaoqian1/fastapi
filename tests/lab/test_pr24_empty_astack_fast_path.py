@@ -172,6 +172,11 @@ def test_monkeypatched_astack_class_method_and_instance_fall_back(
         inner.__aexit__ = spy_aexit
         return {"ok": True}
 
+    @app.get("/del-callbacks")
+    async def del_callbacks_ep(request: Request) -> dict[str, bool]:
+        del request.scope["fastapi_function_astack"]._exit_callbacks
+        return {"ok": True}
+
     @app.get("/mid-patch")
     async def mid_patch_ep() -> dict[str, bool]:
         orig_aexit = AsyncExitStack.__aexit__
@@ -188,12 +193,23 @@ def test_monkeypatched_astack_class_method_and_instance_fall_back(
         return {"ok": True}
 
     with TestClient(app) as client:
+        # Standard Python `async with` resolves __aexit__ on type(stack) at enter time,
+        # so instance-level shadowing on an already-entered stack must NOT be invoked.
         assert client.get("/inst").json() == {"ok": True}
-        assert hits == ["instance_aexit"]
+        assert hits == []
 
+        # Deleting _exit_callbacks still raises AttributeError identically to `async with`.
+        with pytest.raises(AttributeError):
+            client.get("/del-callbacks")
+
+        # Patching AsyncExitStack.__aexit__ mid-request must NOT affect stacks already
+        # entered before the patch, and MUST take effect on subsequent requests.
         hits.clear()
         assert client.get("/mid-patch").json() == {"ok": True}
-        assert len(hits) == 3  # function, inner, middleware stacks all observed spy
+        assert hits == []
+
+        assert client.get("/plain").json() == {"ok": True}
+        assert len(hits) == 3  # middleware, inner, function stacks all observed spy
         monkeypatch.undo()
 
         # Module-level AsyncExitStack replacement in both modules falls back cleanly

@@ -939,6 +939,7 @@ def add_param_to_fields(*, field: ModelField, dependant: Dependant) -> None:
 
 
 _DEFAULT_ASYNCCONTEXTMANAGER = asynccontextmanager
+_DEFAULT_CONTEXTMANAGER = contextmanager
 _DEFAULT_SHIELDED_EXIT = _asynccontextmanager_with_shielded_exit
 
 
@@ -988,7 +989,14 @@ async def _solve_generator(
         else:
             cm = (
                 cm_factory(**sub_values)
-                if cm_factory is not None
+                if (
+                    cm_factory is not None
+                    and (
+                        asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                        or _dep_models.asynccontextmanager
+                        is not _DEFAULT_ASYNCCONTEXTMANAGER
+                    )
+                )
                 else asynccontextmanager(dependant.call)(**sub_values)
             )
             cleanup_scopes = request.scope.setdefault(
@@ -1003,7 +1011,17 @@ async def _solve_generator(
             cm = _asynccontextmanager_with_shielded_exit(cm, cleanup_scope)
     elif is_gen:
         resolved_cm_factory = (
-            cm_factory if cm_factory is not None else contextmanager(dependant.call)
+            cm_factory
+            if (
+                cm_factory is not None
+                and contextmanager is _DEFAULT_CONTEXTMANAGER
+                and _dep_models.contextmanager is _DEFAULT_CONTEXTMANAGER
+            )
+            else (
+                contextmanager(dependant.call)
+                if contextmanager is not _DEFAULT_CONTEXTMANAGER
+                else _dep_models.contextmanager(dependant.call)
+            )
         )
         if defer_sync_gen_call:
             cm = _deferred_contextmanager_in_threadpool(resolved_cm_factory, sub_values)

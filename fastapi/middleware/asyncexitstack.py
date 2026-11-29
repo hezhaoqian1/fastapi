@@ -48,34 +48,24 @@ class AsyncExitStackMiddleware:
                 try:
                     await self.app(scope, receive, send)
                 except BaseException as exc:
-                    stack_dict = stack.__dict__
                     try:
-                        needs_aexit = (
-                            bool(stack_dict["_exit_callbacks"])
-                            or "__aexit__" in stack_dict
-                            or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                            is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
-                        )
+                        has_callbacks = bool(stack.__dict__["_exit_callbacks"])
                     except KeyError:
-                        needs_aexit = True
-                    if needs_aexit:
-                        if not await stack.__aexit__(type(exc), exc, exc.__traceback__):
+                        has_callbacks = True
+                    if has_callbacks:
+                        if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                            stack, type(exc), exc, exc.__traceback__
+                        ):
                             raise
                     else:
                         raise
                 else:
-                    stack_dict = stack.__dict__
                     try:
-                        needs_aexit = (
-                            bool(stack_dict["_exit_callbacks"])
-                            or "__aexit__" in stack_dict
-                            or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                            is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
-                        )
+                        has_callbacks = bool(stack.__dict__["_exit_callbacks"])
                     except KeyError:
-                        needs_aexit = True
-                    if needs_aexit:
-                        await stack.__aexit__(None, None, None)
+                        has_callbacks = True
+                    if has_callbacks:
+                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(stack, None, None, None)
             else:
                 async with AsyncExitStack() as stack:
                     scope[self.context_name] = stack
