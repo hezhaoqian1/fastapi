@@ -280,3 +280,81 @@ def test_pr19_ws_matches_monkeypatch_and_dynamic_app_gc(monkeypatch: Any) -> Non
     gc.collect()
     gc.collect()
     assert sum(1 for r in app_refs if r() is not None) == 0
+
+
+def test_pr19b_dynamic_prefix_group_compaction_and_starlette_ws_symmetry(
+    monkeypatch: Any,
+) -> None:
+    from fastapi.routing import _TOP_LEVEL_FLATTENED_PREFIX_GROUP
+    from starlette import routing as starlette_routing
+
+    app = FastAPI()
+    r_alpha = APIRouter(prefix="/alpha")
+
+    @r_alpha.get("/a/{x}")
+    async def a1(x: str) -> dict[str, str]:
+        return {"hit": "a1", "x": x}
+
+    @r_alpha.get("/a/static")
+    async def a_static() -> dict[str, str]:
+        return {"hit": "a_static"}
+
+    @r_alpha.post("/b/{y}")
+    async def a2(y: str) -> dict[str, str]:
+        return {"hit": "a2", "y": y}
+
+    r_beta = APIRouter(prefix="/beta")
+
+    @r_beta.get("/p/{id:int}")
+    async def b1(id: int) -> dict[str, Any]:
+        return {"hit": "b1", "id": id}
+
+    @r_beta.delete("/q/{id:int}")
+    async def b2(id: int) -> dict[str, Any]:
+        return {"hit": "b2", "id": id}
+
+    @r_beta.websocket("/ws")
+    async def b_ws(ws: WebSocket) -> None:
+        await ws.accept()
+        await ws.close()
+
+    r_top = APIRouter(prefix="/api")
+    r_top.include_router(r_alpha)
+    r_top.include_router(r_beta)
+    app.include_router(r_top)
+
+    client = TestClient(app)
+
+    # Dynamic route declared before static /api/alpha/a/static MUST shadow it
+    assert client.get("/api/alpha/a/static").json() == {"hit": "a1", "x": "static"}
+    assert client.post("/api/alpha/b/ok").json() == {"hit": "a2", "y": "ok"}
+    assert client.get("/api/beta/p/7").json() == {"hit": "b1", "id": 7}
+    assert client.delete("/api/beta/q/9").json() == {"hit": "b2", "id": 9}
+    assert client.put("/api/beta/p/7").status_code == 405
+
+    state = app.router._app_dispatch_state
+    assert state is not None
+    assert state.has_flattened_included is True
+    group_prefixes = [
+        prefix
+        for (_, _, kind, prefix, _, _) in state.dynamic_candidates
+        if kind == _TOP_LEVEL_FLATTENED_PREFIX_GROUP
+    ]
+    assert group_prefixes == ["/api/alpha/", "/api/beta/"]
+
+    # Symmetry: monkeypatching starlette.routing.WebSocketRoute.matches bypasses flattening
+    orig_base_ws_matches = starlette_routing.WebSocketRoute.matches
+    base_ws_seen_http = False
+
+    def spy_base_ws(
+        self: starlette_routing.WebSocketRoute, scope: Any
+    ) -> tuple[Match, Any]:
+        nonlocal base_ws_seen_http
+        if scope["type"] == "http":
+            base_ws_seen_http = True
+        return orig_base_ws_matches(self, scope)
+
+    monkeypatch.setattr(starlette_routing.WebSocketRoute, "matches", spy_base_ws)
+    assert client.get("/api/beta/missing").status_code == 404
+    assert base_ws_seen_http is True
+    monkeypatch.undo()

@@ -1671,6 +1671,7 @@ class APIWebSocketRoute(routing.WebSocketRoute):
 
 
 _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES = APIWebSocketRoute.matches
+_DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES = routing.WebSocketRoute.matches
 
 
 _FASTAPI_SCOPE_KEY = "fastapi"
@@ -4213,6 +4214,7 @@ _TOP_LEVEL_DYNAMIC_HTTP = 0
 _TOP_LEVEL_INCLUDED_ROUTER = 1
 _TOP_LEVEL_OTHER = 2
 _TOP_LEVEL_FLATTENED_API_ROUTE = 3
+_TOP_LEVEL_FLATTENED_PREFIX_GROUP = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -4227,6 +4229,7 @@ class _FlattenedIncludedEntry:
         return self.effective_context.path
 
 
+_FlattenedPrefixGroupItems = tuple[tuple[int, _FlattenedIncludedEntry, str], ...]
 _TopLevelStaticEntry = tuple[
     int,
     routing.Route | _FlattenedIncludedEntry,
@@ -4235,7 +4238,7 @@ _TopLevelStaticEntry = tuple[
 ]
 _TopLevelDynamicEntry = tuple[
     int,
-    BaseRoute | _FlattenedIncludedEntry,
+    BaseRoute | _FlattenedIncludedEntry | _FlattenedPrefixGroupItems,
     int,
     str,
     bool,
@@ -4401,6 +4404,69 @@ def _match_top_level_http_route(
     return Match.FULL, child_scope
 
 
+def _common_str_prefix(a: str, b: str) -> str:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return a[:idx]
+
+
+def _compact_flattened_dynamic_candidates(
+    raw_candidates: list[_TopLevelDynamicEntry],
+) -> tuple[_TopLevelDynamicEntry, ...]:
+    compacted: list[_TopLevelDynamicEntry] = []
+    run_owner: _IncludedRouter | None = None
+    run_prefix = ""
+    run_entries: list[tuple[int, _FlattenedIncludedEntry, str]] = []
+    run_raw: list[_TopLevelDynamicEntry] = []
+
+    def _flush() -> None:
+        nonlocal run_owner, run_prefix
+        if not run_entries:
+            return
+        if len(run_entries) >= 2 and len(run_prefix) > 1:
+            compacted.append(
+                (
+                    run_entries[0][0],
+                    tuple(run_entries),
+                    _TOP_LEVEL_FLATTENED_PREFIX_GROUP,
+                    run_prefix,
+                    True,
+                    None,
+                )
+            )
+        else:
+            compacted.extend(run_raw)
+        run_owner = None
+        run_prefix = ""
+        run_entries.clear()
+        run_raw.clear()
+
+    for entry in raw_candidates:
+        idx, target, kind, dyn_prefix, _, _ = entry
+        if kind == _TOP_LEVEL_FLATTENED_API_ROUTE and len(dyn_prefix) > 1:
+            flat_entry = cast(_FlattenedIncludedEntry, target)
+            owner = flat_entry.owner_router
+            if run_owner is owner:
+                next_prefix = _common_str_prefix(run_prefix, dyn_prefix)
+                if len(next_prefix) > 1:
+                    run_prefix = next_prefix
+                    run_entries.append((idx, flat_entry, dyn_prefix))
+                    run_raw.append(entry)
+                    continue
+            _flush()
+            run_owner = owner
+            run_prefix = dyn_prefix
+            run_entries.append((idx, flat_entry, dyn_prefix))
+            run_raw.append(entry)
+        else:
+            _flush()
+            compacted.append(entry)
+    _flush()
+    return tuple(compacted)
+
+
 def _build_app_dispatch_state(
     *,
     routes_obj: _TrackedRouteList,
@@ -4513,6 +4579,11 @@ def _build_app_dispatch_state(
     static_http_routes = {
         path: tuple(entries) for path, entries in static_buckets.items()
     }
+    compacted_dynamic = (
+        _compact_flattened_dynamic_candidates(dynamic_candidates)
+        if has_flattened_included
+        else tuple(dynamic_candidates)
+    )
     return _AppDispatchState(
         routes_obj=routes_obj,
         version=version,
@@ -4520,7 +4591,7 @@ def _build_app_dispatch_state(
         mutation_version=mutation_version,
         has_flattened_included=has_flattened_included,
         static_http_routes=static_http_routes,
-        dynamic_candidates=tuple(dynamic_candidates),
+        dynamic_candidates=compacted_dynamic,
         non_http_candidates=tuple(non_http_candidates),
         starlette_route_guards=tuple(starlette_route_guards),
     )
@@ -5133,6 +5204,8 @@ class APIRouter(routing.Router):
         use_fast_router_handle = APIRouter.handle is _DEFAULT_API_ROUTER_HANDLE
         use_fast_ws_route = (
             APIWebSocketRoute.matches is _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES
+            and routing.WebSocketRoute.matches
+            is _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
         )
         state = (
             self._get_app_dispatch_state(routes)
@@ -5232,6 +5305,50 @@ class APIRouter(routing.Router):
                                     and dyn_idx > best_full_idx
                                 ):
                                     break
+                                if kind == _TOP_LEVEL_FLATTENED_PREFIX_GROUP:
+                                    if not route_path.startswith(dyn_prefix):
+                                        continue
+                                    group_items = cast(
+                                        _FlattenedPrefixGroupItems, dyn_route
+                                    )
+                                    for sub_idx, flat_dyn, sub_prefix in group_items:
+                                        if (
+                                            best_full_idx is not None
+                                            and sub_idx > best_full_idx
+                                        ):
+                                            break
+                                        if (
+                                            "matches"
+                                            in flat_dyn.original_route.__dict__
+                                        ):
+                                            fallback_to_linear = True
+                                            break
+                                        if sub_prefix and not route_path.startswith(
+                                            sub_prefix
+                                        ):
+                                            continue
+                                        match, child_scope = _match_http_route(
+                                            flat_dyn.effective_context,
+                                            route_path,
+                                            method,
+                                            scope,
+                                        )
+                                        if match == Match.FULL:
+                                            selected_flat = (flat_dyn, child_scope)
+                                            break
+                                        if (
+                                            match == Match.PARTIAL
+                                            and dyn_partial is None
+                                        ):
+                                            dyn_partial = (
+                                                sub_idx,
+                                                flat_dyn,
+                                                child_scope,
+                                                True,
+                                            )
+                                    if selected_flat is not None or fallback_to_linear:
+                                        break
+                                    continue
                                 if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
                                     flat_dyn = cast(_FlattenedIncludedEntry, dyn_route)
                                     if "matches" in flat_dyn.original_route.__dict__:
