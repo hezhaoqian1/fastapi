@@ -63,6 +63,7 @@ from fastapi._compat import (
     Undefined,
     lenient_issubclass,
 )
+from fastapi._compat.v2 import _regenerate_error_with_loc
 from fastapi._form_limits import _FormLimits, _validate_form_limits
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.dependencies.models import (
@@ -122,6 +123,7 @@ from fastapi.utils import (
     get_value_or_default,
     is_body_allowed_for_status_code,
 )
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette import routing
 from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import get_route_path, is_async_callable
@@ -170,6 +172,45 @@ _CAN_FAST_PARSE_REQUEST_JSON: bool = (
     and not hasattr(_DEFAULT_STARLETTE_REQUEST_JSON, "__wrapped__")
     and _DEFAULT_STARLETTE_REQUEST_BODY.__qualname__ == "Request.body"
     and not hasattr(_DEFAULT_STARLETTE_REQUEST_BODY, "__wrapped__")
+)
+_RESPONSE_LOC: tuple[str, ...] = ("response",)
+_DEFAULT_FORMAT_SSE_EVENT = format_sse_event
+_DEFAULT_BASE_MODEL_DUMP_JSON: Any = BaseModel.model_dump_json
+_DEFAULT_MODEL_FIELD_VALIDATE: Any = ModelField.validate
+_DEFAULT_MODEL_FIELD_SERIALIZE_JSON: Any = ModelField.serialize_json
+_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON: Any = TypeAdapter.validate_python
+_DEFAULT_TYPE_ADAPTER_DUMP_JSON: Any = TypeAdapter.dump_json
+_CAN_FAST_FORMAT_SSE_EVENT: bool = (
+    isinstance(_DEFAULT_FORMAT_SSE_EVENT, types.FunctionType)
+    and _DEFAULT_FORMAT_SSE_EVENT.__module__ == "fastapi.sse"
+    and _DEFAULT_FORMAT_SSE_EVENT.__qualname__ == "format_sse_event"
+    and not hasattr(_DEFAULT_FORMAT_SSE_EVENT, "__wrapped__")
+)
+_CAN_FAST_BASE_MODEL_DUMP_JSON: bool = (
+    isinstance(_DEFAULT_BASE_MODEL_DUMP_JSON, types.FunctionType)
+    and _DEFAULT_BASE_MODEL_DUMP_JSON.__module__ == "pydantic.main"
+    and _DEFAULT_BASE_MODEL_DUMP_JSON.__qualname__ == "BaseModel.model_dump_json"
+    and not hasattr(_DEFAULT_BASE_MODEL_DUMP_JSON, "__wrapped__")
+)
+_CAN_FAST_STREAM_ITEM_FIELD: bool = (
+    isinstance(_DEFAULT_MODEL_FIELD_VALIDATE, types.FunctionType)
+    and _DEFAULT_MODEL_FIELD_VALIDATE.__module__ == "fastapi._compat.v2"
+    and _DEFAULT_MODEL_FIELD_VALIDATE.__qualname__ == "ModelField.validate"
+    and not hasattr(_DEFAULT_MODEL_FIELD_VALIDATE, "__wrapped__")
+    and isinstance(_DEFAULT_MODEL_FIELD_SERIALIZE_JSON, types.FunctionType)
+    and _DEFAULT_MODEL_FIELD_SERIALIZE_JSON.__module__ == "fastapi._compat.v2"
+    and _DEFAULT_MODEL_FIELD_SERIALIZE_JSON.__qualname__ == "ModelField.serialize_json"
+    and not hasattr(_DEFAULT_MODEL_FIELD_SERIALIZE_JSON, "__wrapped__")
+    and isinstance(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, types.FunctionType)
+    and _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON.__module__ == "pydantic.type_adapter"
+    and _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON.__qualname__
+    == "TypeAdapter.validate_python"
+    and not hasattr(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, "__wrapped__")
+    and isinstance(_DEFAULT_TYPE_ADAPTER_DUMP_JSON, types.FunctionType)
+    and _DEFAULT_TYPE_ADAPTER_DUMP_JSON.__module__ == "pydantic.type_adapter"
+    and _DEFAULT_TYPE_ADAPTER_DUMP_JSON.__qualname__ == "TypeAdapter.dump_json"
+    and not hasattr(_DEFAULT_TYPE_ADAPTER_DUMP_JSON, "__wrapped__")
+    and isinstance(getattr(TypeAdapter(int), "__dict__", None), dict)
 )
 
 
@@ -1425,7 +1466,49 @@ def get_request_handler(
     # Validates against stream_item_field when set, then serializes to JSON bytes.
     def _serialize_stream_data(data: Any, request: Request) -> bytes:
         if stream_item_field:
-            value, errors_ = stream_item_field.validate(data, {}, loc=("response",))
+            if (
+                _CAN_FAST_STREAM_ITEM_FIELD
+                and type(stream_item_field) is ModelField
+                and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+                and ModelField.serialize_json is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
+                and "validate" not in stream_item_field.__dict__
+                and "serialize_json" not in stream_item_field.__dict__
+            ):
+                ta = stream_item_field._type_adapter
+                if (
+                    type(ta) is TypeAdapter
+                    and TypeAdapter.validate_python
+                    is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                    and TypeAdapter.dump_json is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
+                    and "validate_python" not in ta.__dict__
+                    and "dump_json" not in ta.__dict__
+                ):
+                    stream_errors: list[dict[str, Any]] | None = None
+                    try:
+                        value = ta.validator.validate_python(data, from_attributes=True)
+                    except ValidationError as exc:
+                        stream_errors = _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False),
+                            loc_prefix=_RESPONSE_LOC,
+                        )
+                    if stream_errors is not None:
+                        raise ResponseValidationError(
+                            errors=stream_errors,
+                            body=data,
+                            endpoint_ctx=_get_request_endpoint_context(
+                                dependant, request
+                            ),
+                        )
+                    return ta.serializer.to_json(
+                        value,
+                        include=response_model_include,
+                        exclude=response_model_exclude,
+                        by_alias=response_model_by_alias,
+                        exclude_unset=response_model_exclude_unset,
+                        exclude_defaults=response_model_exclude_defaults,
+                        exclude_none=response_model_exclude_none,
+                    )
+            value, errors_ = stream_item_field.validate(data, {}, loc=_RESPONSE_LOC)
             if errors_:
                 raise ResponseValidationError(
                     errors=errors_,
@@ -1581,27 +1664,105 @@ def get_request_handler(
                         # Serialize the data payload if present.
                         # For ServerSentEvent items we skip stream_item_field
                         # validation (the user may mix types intentionally).
-                        if item.raw_data is not None:
-                            data_str: str | None = item.raw_data
-                        elif item.data is not None:
-                            if hasattr(item.data, "model_dump_json"):
-                                data_str = item.data.model_dump_json()
+                        raw_data = item.raw_data
+                        data = item.data
+                        event = item.event
+                        event_id = item.id
+                        retry = item.retry
+                        comment = item.comment
+                        if raw_data is not None:
+                            data_str: str | None = raw_data
+                        elif data is not None:
+                            if (
+                                _CAN_FAST_BASE_MODEL_DUMP_JSON
+                                and _CAN_FAST_FORMAT_SSE_EVENT
+                                and format_sse_event is _DEFAULT_FORMAT_SSE_EVENT
+                                and comment is None
+                                and retry is None
+                                and isinstance(data, BaseModel)
+                                and BaseModel.model_dump_json
+                                is _DEFAULT_BASE_MODEL_DUMP_JSON
+                                and type(data).model_dump_json
+                                is _DEFAULT_BASE_MODEL_DUMP_JSON
+                                and "model_dump_json" not in data.__dict__
+                            ):
+                                data_bytes = data.__pydantic_serializer__.to_json(data)
+                                if b"\n" not in data_bytes and b"\r" not in data_bytes:
+                                    if event is None:
+                                        if event_id is None:
+                                            return b"data: " + data_bytes + b"\n\n"
+                                        if (
+                                            type(event_id) is str
+                                            and "\r" not in event_id
+                                            and "\n" not in event_id
+                                            and "\0" not in event_id
+                                        ):
+                                            return (
+                                                b"data: "
+                                                + data_bytes
+                                                + b"\nid: "
+                                                + event_id.encode("utf-8")
+                                                + b"\n\n"
+                                            )
+                                    elif (
+                                        type(event) is str
+                                        and "\r" not in event
+                                        and "\n" not in event
+                                        and "\0" not in event
+                                    ):
+                                        if event_id is None:
+                                            return (
+                                                b"event: "
+                                                + event.encode("utf-8")
+                                                + b"\ndata: "
+                                                + data_bytes
+                                                + b"\n\n"
+                                            )
+                                        if (
+                                            type(event_id) is str
+                                            and "\r" not in event_id
+                                            and "\n" not in event_id
+                                            and "\0" not in event_id
+                                        ):
+                                            return (
+                                                b"event: "
+                                                + event.encode("utf-8")
+                                                + b"\ndata: "
+                                                + data_bytes
+                                                + b"\nid: "
+                                                + event_id.encode("utf-8")
+                                                + b"\n\n"
+                                            )
+                                return format_sse_event(
+                                    data_str=data_bytes.decode("utf-8"),
+                                    event=event,
+                                    id=event_id,
+                                    retry=retry,
+                                    comment=comment,
+                                )
+                            if hasattr(data, "model_dump_json"):
+                                data_str = data.model_dump_json()
                             else:
-                                data_str = _dumps_json_str(jsonable_encoder(item.data))
+                                data_str = _dumps_json_str(jsonable_encoder(data))
                         else:
                             data_str = None
                         return format_sse_event(
                             data_str=data_str,
-                            event=item.event,
-                            id=item.id,
-                            retry=item.retry,
-                            comment=item.comment,
+                            event=event,
+                            id=event_id,
+                            retry=retry,
+                            comment=comment,
                         )
                     else:
                         # Plain object: validate + serialize via
                         # stream_item_field (if set) and wrap in data field
                         data_bytes = _serialize_stream_data(item, request)
-                        if b"\n" not in data_bytes and b"\r" not in data_bytes:
+                        if (
+                            _CAN_FAST_FORMAT_SSE_EVENT
+                            and format_sse_event is _DEFAULT_FORMAT_SSE_EVENT
+                            and b"\n" not in data_bytes
+                            and b"\r" not in data_bytes
+                        ):
                             return b"data: " + data_bytes + b"\n\n"
                         return format_sse_event(data_str=data_bytes.decode("utf-8"))
 

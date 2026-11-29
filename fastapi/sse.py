@@ -216,13 +216,25 @@ def format_sse_event(
     if (
         data_str is not None
         and comment is None
-        and event is None
-        and id is None
         and retry is None
         and "\n" not in data_str
         and "\r" not in data_str
     ):
-        return f"data: {data_str}\n\n".encode()
+        if event is None:
+            if id is None:
+                return f"data: {data_str}\n\n".encode()
+            if type(id) is str and "\r" not in id and "\n" not in id and "\0" not in id:
+                return f"data: {data_str}\nid: {id}\n\n".encode()
+        elif (
+            type(event) is str
+            and "\r" not in event
+            and "\n" not in event
+            and "\0" not in event
+        ):
+            if id is None:
+                return f"event: {event}\ndata: {data_str}\n\n".encode()
+            if type(id) is str and "\r" not in id and "\n" not in id and "\0" not in id:
+                return f"event: {event}\ndata: {data_str}\nid: {id}\n\n".encode()
 
     lines: list[str] = []
 
