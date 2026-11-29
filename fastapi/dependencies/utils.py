@@ -2,6 +2,7 @@ import dataclasses
 import inspect
 import operator
 import sys
+import types
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -28,6 +29,7 @@ from typing import (
     get_args,
     get_origin,
 )
+from urllib.parse import parse_qsl
 
 from anyio import CancelScope
 from fastapi import params
@@ -1588,7 +1590,7 @@ async def _solve_dependant(
         solve_state[4] = True
         query_values, query_errors = request_params_to_args(
             dependant.query_params,
-            request.query_params,
+            _get_query_params_fast(request),
         )
         if query_values:
             if values is None:
@@ -2104,6 +2106,97 @@ def _extract_fast_path(
                 else:
                     errs.extend(err_items)
     return True, errs
+
+
+_DEFAULT_QUERY_PARAMS = QueryParams
+_DEFAULT_QUERY_PARAMS_INIT: Any = QueryParams.__init__
+_DEFAULT_QUERY_PARAMS_GET: Any = QueryParams.get
+_DEFAULT_QUERY_PARAMS_GETITEM: Any = QueryParams.__getitem__
+_DEFAULT_HTTP_CONN_QUERY_PARAMS: Any = HTTPConnection.query_params
+_DEFAULT_PARSE_QSL: Any = parse_qsl
+_STARLETTE_DS_NS: dict[str, Any] = (
+    _DEFAULT_QUERY_PARAMS_INIT.__globals__
+    if isinstance(_DEFAULT_QUERY_PARAMS_INIT, types.FunctionType)
+    else {}
+)
+_STARLETTE_REQ_QP_NS: dict[str, Any] = (
+    _DEFAULT_HTTP_CONN_QUERY_PARAMS.fget.__globals__
+    if isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS, property)
+    and isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS.fget, types.FunctionType)
+    else {}
+)
+_SAMPLE_QP = QueryParams(b"a=1&b=2&a=3")
+_CAN_FAST_QUERY_PARAMS: bool = (
+    QueryParams.__module__ == "starlette.datastructures"
+    and isinstance(_DEFAULT_QUERY_PARAMS_INIT, types.FunctionType)
+    and _DEFAULT_QUERY_PARAMS_INIT.__qualname__ == "QueryParams.__init__"
+    and not hasattr(_DEFAULT_QUERY_PARAMS_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_QUERY_PARAMS_GET, types.FunctionType)
+    and _DEFAULT_QUERY_PARAMS_GET.__module__ == "collections.abc"
+    and _DEFAULT_QUERY_PARAMS_GET.__qualname__ == "Mapping.get"
+    and not hasattr(_DEFAULT_QUERY_PARAMS_GET, "__wrapped__")
+    and isinstance(_DEFAULT_QUERY_PARAMS_GETITEM, types.FunctionType)
+    and _DEFAULT_QUERY_PARAMS_GETITEM.__module__ == "starlette.datastructures"
+    and _DEFAULT_QUERY_PARAMS_GETITEM.__qualname__ == "ImmutableMultiDict.__getitem__"
+    and not hasattr(_DEFAULT_QUERY_PARAMS_GETITEM, "__wrapped__")
+    and isinstance(_DEFAULT_PARSE_QSL, types.FunctionType)
+    and _DEFAULT_PARSE_QSL.__module__ == "urllib.parse"
+    and _DEFAULT_PARSE_QSL.__qualname__ == "parse_qsl"
+    and not hasattr(_DEFAULT_PARSE_QSL, "__wrapped__")
+    and isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS, property)
+    and isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS.fget, types.FunctionType)
+    and _DEFAULT_HTTP_CONN_QUERY_PARAMS.fget.__qualname__
+    == "HTTPConnection.query_params"
+    and not hasattr(_DEFAULT_HTTP_CONN_QUERY_PARAMS.fget, "__wrapped__")
+    and _STARLETTE_DS_NS.get("__name__") == "starlette.datastructures"
+    and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
+    and _STARLETTE_REQ_QP_NS.get("__name__") == "starlette.requests"
+    and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
+    and _SAMPLE_QP.__dict__
+    == {
+        "_dict": {"a": "3", "b": "2"},
+        "_list": [("a", "1"), ("b", "2"), ("a", "3")],
+    }
+)
+del _SAMPLE_QP
+
+
+def _get_query_params_fast(request: Request | WebSocket) -> QueryParams:
+    req_type = type(request)
+    if (
+        (req_type is Request or req_type is WebSocket)
+        and _CAN_FAST_QUERY_PARAMS
+        and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
+    ):
+        cached_qp = request.__dict__.get("_query_params", _MISSING)
+        if cached_qp is not _MISSING:
+            return cast(QueryParams, cached_qp)
+        if (
+            QueryParams is _DEFAULT_QUERY_PARAMS
+            and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
+            and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
+            and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
+            and type(request.scope) is dict
+        ):
+            qs = request.scope.get("query_string", _MISSING)
+            if type(qs) is bytes and b"%" not in qs:
+                qs_str = qs.decode("latin-1")
+                if b"+" in qs:
+                    qs_str = qs_str.replace("+", " ")
+                pairs: list[tuple[str, str]] = []
+                d: dict[str, str] = {}
+                if qs_str:
+                    for part in qs_str.split("&"):
+                        if part:
+                            k, _, v = part.partition("=")
+                            pairs.append((k, v))
+                            d[k] = v
+                qp = _DEFAULT_QUERY_PARAMS.__new__(_DEFAULT_QUERY_PARAMS)
+                qp._list = pairs
+                qp._dict = d
+                request._query_params = qp
+                return qp
+    return request.query_params
 
 
 def _extract_fast_empty_query(
@@ -2801,7 +2894,7 @@ async def _execute_compiled_plan(
                                 errs.extend(fqe)
                     else:
                         qv, qe = request_params_to_args(
-                            step.query_params, request.query_params
+                            step.query_params, _get_query_params_fast(request)
                         )
                         if qv:
                             step_vals.update(qv)
@@ -2812,7 +2905,7 @@ async def _execute_compiled_plan(
                                 errs.extend(qe)
                 else:
                     qv, qe = request_params_to_args(
-                        step.query_params, request.query_params
+                        step.query_params, _get_query_params_fast(request)
                     )
                     if qv:
                         step_vals.update(qv)
@@ -3049,13 +3142,17 @@ async def _execute_compiled_plan(
                 if fqe:
                     root_errs.extend(fqe)
             else:
-                qv, qe = request_params_to_args(root.query_params, request.query_params)
+                qv, qe = request_params_to_args(
+                    root.query_params, _get_query_params_fast(request)
+                )
                 if qv:
                     root_vals.update(qv)
                 if qe:
                     root_errs.extend(qe)
         else:
-            qv, qe = request_params_to_args(root.query_params, request.query_params)
+            qv, qe = request_params_to_args(
+                root.query_params, _get_query_params_fast(request)
+            )
             if qv:
                 root_vals.update(qv)
             if qe:
@@ -3322,12 +3419,19 @@ class _ParamFieldMeta:
     config: ConfigDict | None
     field_name: str
     annotation: Any
+    field_alias: str | None
+    validation_alias: Any
+    type_adapter: Any
     param_model: type[BaseModel] | None
     is_json: bool
     is_sequence: bool
     aliases_default: tuple[tuple[str, str], ...]
     aliases_convert_underscores: tuple[tuple[str, str], ...]
     body_aliases: tuple[str, ...]
+    single_request_alias: str | None
+    single_loc: tuple[str, str] | None
+    is_plain_str: bool
+    immutable_default: Any
     in_value: str | None
     is_body: bool
     is_embed: bool
@@ -3350,6 +3454,8 @@ def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
         and meta.config is field.config
         and meta.field_name == field.name
         and meta.annotation is field_info.annotation
+        and meta.field_alias == field_info.alias
+        and meta.validation_alias == field_info.validation_alias
         and (
             not meta.is_body
             or meta.is_embed == bool(getattr(field_info, "embed", None))
@@ -3370,6 +3476,34 @@ def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
         else tuple(alias for alias, _ in aliases_default)
     )
     in_value = field_info.in_.value if isinstance(field_info, params.Param) else None
+    single_request_alias = aliases_default[0][1] if len(aliases_default) == 1 else None
+    single_loc = (
+        (in_value, single_request_alias)
+        if in_value is not None and single_request_alias is not None
+        else None
+    )
+    is_plain_str = (
+        field.config is None
+        and not field_info.metadata
+        and field_info.default_factory is None
+        and not field_info.validate_default
+        and _is_plain_str_annotation(annotation)
+        and _is_strict_plain_str_schema(
+            getattr(field._type_adapter, "core_schema", None)
+        )
+    )
+    if (
+        not field_info.is_required()
+        and field_info.default_factory is None
+        and not field_info.validate_default
+        and (
+            field_info.default is None
+            or type(field_info.default) in _IMMUTABLE_DEFAULT_TYPES
+        )
+    ):
+        immutable_default: Any = field_info.default
+    else:
+        immutable_default = _MISSING
     is_body = isinstance(field_info, params.Body)
     is_embed = bool(getattr(field_info, "embed", None))
     if is_body:
@@ -3407,12 +3541,19 @@ def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
         config=field.config,
         field_name=field.name,
         annotation=annotation,
+        field_alias=field_info.alias,
+        validation_alias=field_info.validation_alias,
+        type_adapter=field._type_adapter,
         param_model=param_model,
         is_json=is_json,
         is_sequence=is_sequence,
         aliases_default=aliases_default,
         aliases_convert_underscores=aliases_convert_underscores,
         body_aliases=body_aliases,
+        single_request_alias=single_request_alias,
+        single_loc=single_loc,
+        is_plain_str=is_plain_str,
+        immutable_default=immutable_default,
         in_value=in_value,
         is_body=is_body,
         is_embed=is_embed,
@@ -3710,6 +3851,17 @@ def _request_param_model_to_args(
         default_convert_underscores=default_convert_underscores,
     )
     params_to_process: dict[str, Any] = {}
+    qp_dict: dict[str, str] | None = (
+        received_params._dict
+        if (
+            _CAN_FAST_QUERY_PARAMS
+            and type(received_params) is _DEFAULT_QUERY_PARAMS
+            and _DEFAULT_QUERY_PARAMS.get is _DEFAULT_QUERY_PARAMS_GET
+            and _DEFAULT_QUERY_PARAMS.__getitem__ is _DEFAULT_QUERY_PARAMS_GETITEM
+            and "get" not in received_params.__dict__
+        )
+        else None
+    )
 
     if plan.single_processed_keys is not None:
         for (
@@ -3721,14 +3873,17 @@ def _request_param_model_to_args(
             _header_loc_alias,
         ) in plan.entries:
             assert single_alias is not None and single_request_alias is not None
-            value = _get_multidict_value(
-                field,
-                received_params,
-                alias=single_request_alias,
-                _meta=field_meta,
-                _is_multidict=is_multidict,
-                _is_form_data=is_form_data,
-            )
+            if qp_dict is not None and not field_meta.is_sequence:
+                value: Any = qp_dict.get(single_request_alias, Undefined)
+            else:
+                value = _get_multidict_value(
+                    field,
+                    received_params,
+                    alias=single_request_alias,
+                    _meta=field_meta,
+                    _is_multidict=is_multidict,
+                    _is_form_data=is_form_data,
+                )
             if value is not Undefined:
                 params_to_process[single_alias] = value
         header_aliases = plan.header_aliases_static
@@ -3844,6 +3999,18 @@ def request_params_to_args(
     if not fields:
         return values, errors
     is_headers, is_multidict, is_form_data = _classify_received_params(received_params)
+    qp_dict: dict[str, str] | None = (
+        received_params._dict
+        if (
+            _CAN_FAST_QUERY_PARAMS
+            and type(received_params) is _DEFAULT_QUERY_PARAMS
+            and _DEFAULT_QUERY_PARAMS.get is _DEFAULT_QUERY_PARAMS_GET
+            and _DEFAULT_QUERY_PARAMS.__getitem__ is _DEFAULT_QUERY_PARAMS_GETITEM
+            and "get" not in received_params.__dict__
+        )
+        else None
+    )
+    can_fast_validate = ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
     for field in fields:
         meta = _get_param_field_meta(field)
         if meta.param_model is not None:
@@ -3856,14 +4023,32 @@ def request_params_to_args(
                 _is_multidict=is_multidict,
                 _is_form_data=is_form_data,
             )
+            if errors_:
+                errors.extend(errors_)
+            else:
+                values[field.name] = v_
+            continue
+        single_alias = meta.single_request_alias
+        if single_alias is not None:
+            alias = single_alias
+            if qp_dict is not None and not meta.is_sequence:
+                value: Any = qp_dict.get(alias, Undefined)
+            else:
+                value = _get_multidict_value(
+                    field,
+                    received_params,
+                    alias=alias,
+                    _meta=meta,
+                    _is_multidict=is_multidict,
+                    _is_form_data=is_form_data,
+                )
+            loc = meta.single_loc
+            assert loc is not None, "Params must be subclasses of Param"
         else:
             aliases = meta.aliases_default
-            if len(aliases) == 1:
-                alias = aliases[0][1]
-            else:
-                _, alias = next(
-                    (pair for pair in aliases if pair[1] in received_params), aliases[0]
-                )
+            _, alias = next(
+                (pair for pair in aliases if pair[1] in received_params), aliases[0]
+            )
             value = _get_multidict_value(
                 field,
                 received_params,
@@ -3874,9 +4059,48 @@ def request_params_to_args(
             )
             assert meta.in_value is not None, "Params must be subclasses of Param"
             loc = (meta.in_value, alias)
-            v_, errors_ = _validate_value_with_model_field(
-                field=field, value=value, values=values, loc=loc
-            )
+
+        if (
+            can_fast_validate
+            and type(field) is ModelField
+            and "validate" not in field.__dict__
+        ):
+            if value is Undefined:
+                fi = field.field_info
+                if (
+                    meta.immutable_default is not _MISSING
+                    and fi.default is meta.immutable_default
+                    and fi.default_factory is None
+                    and not fi.validate_default
+                ):
+                    values[field.name] = meta.immutable_default
+                    continue
+            elif (
+                meta.is_plain_str
+                and type(value) is str
+                and not field.field_info.metadata
+                and not field.field_info.validate_default
+                and field._type_adapter is meta.type_adapter
+            ):
+                values[field.name] = value
+                continue
+            else:
+                try:
+                    values[field.name] = field._type_adapter.validate_python(
+                        value, from_attributes=True
+                    )
+                    continue
+                except ValidationError as exc:
+                    errors.extend(
+                        _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False), loc_prefix=loc
+                        )
+                    )
+                    continue
+
+        v_, errors_ = _validate_value_with_model_field(
+            field=field, value=value, values=values, loc=loc
+        )
         if errors_:
             errors.extend(errors_)
         else:
