@@ -1,5 +1,7 @@
 import dataclasses
 import datetime
+import threading
+import weakref
 from collections import defaultdict, deque
 from collections.abc import Callable
 from decimal import Decimal
@@ -149,6 +151,126 @@ _DIRECT_EXACT_ENCODER_TYPES: frozenset[type[Any]] = frozenset(
     }
 )
 _SEQUENCE_TYPES = (list, set, frozenset, GeneratorType, tuple, deque)
+_MISSING_ATTR: Any = object()
+
+# Weakref-keyed cache mapping a dataclass type to:
+#   (id(cls.__dataclass_fields__), tuple(cls.__dataclass_fields__), field_names, can_fast_encode)
+# Values contain only primitive ints/bools/str tuples (never referencing cls or
+# Field objects), so dynamically created and self-referential dataclasses are
+# always garbage-collected cleanly.
+_dataclass_fields_cache: weakref.WeakKeyDictionary[
+    type[Any], tuple[int, tuple[str, ...], tuple[str, ...], bool]
+] = weakref.WeakKeyDictionary()
+_dataclass_fields_lock = threading.Lock()
+
+
+def _get_dataclass_field_names(
+    cls: type[Any],
+    dc_fields_map: dict[str, Any],
+) -> tuple[tuple[str, ...], bool]:
+    fields_id = id(dc_fields_map)
+    raw_keys = tuple(dc_fields_map)
+    with _dataclass_fields_lock:
+        try:
+            cached = _dataclass_fields_cache.get(cls)
+        except TypeError:
+            cached = None
+    if cached is not None and cached[0] == fields_id and cached[1] == raw_keys:
+        return cached[2], cached[3]
+    names = tuple(f.name for f in dataclasses.fields(cls))
+    can_fast_encode = not issubclass(cls, BaseModel) and not any(
+        name.startswith("_sa") for name in names
+    )
+    entry = (fields_id, raw_keys, names, can_fast_encode)
+    with _dataclass_fields_lock:
+        try:
+            _dataclass_fields_cache[cls] = entry
+        except TypeError:
+            pass
+    return names, can_fast_encode
+
+
+def _encode_dataclass(
+    obj: Any,
+    field_names: tuple[str, ...],
+    by_alias: bool,
+    exclude_unset: bool,
+    exclude_defaults: bool,
+    sqlalchemy_safe: bool,
+) -> dict[Any, Any]:
+    encoded_dict: dict[Any, Any] = {}
+    for name in field_names:
+        value = getattr(obj, name)
+        val_type = type(value)
+        if val_type in _PRIMITIVE_TYPES:
+            encoded_dict[name] = value
+        elif val_type is dict:
+            encoded_dict[name] = _encode_dict(
+                value,
+                None,
+                None,
+                by_alias,
+                exclude_unset,
+                exclude_defaults,
+                False,
+                None,
+                sqlalchemy_safe,
+            )
+        elif val_type is list or val_type is tuple:
+            encoded_dict[name] = _encode_sequence(
+                value,
+                None,
+                None,
+                by_alias,
+                exclude_unset,
+                exclude_defaults,
+                False,
+                None,
+                sqlalchemy_safe,
+            )
+        elif (
+            val_type in _DIRECT_EXACT_ENCODER_TYPES
+            and (direct_encoder := ENCODERS_BY_TYPE.get(val_type)) is not None
+        ):
+            encoded_dict[name] = direct_encoder(value)
+        elif type(
+            sub_dc := getattr(val_type, "__dataclass_fields__", None)
+        ) is dict and not isinstance(value, type):
+            sub_names, sub_can_fast = _get_dataclass_field_names(val_type, sub_dc)
+            if sub_can_fast:
+                encoded_dict[name] = _encode_dataclass(
+                    value,
+                    sub_names,
+                    by_alias,
+                    exclude_unset,
+                    exclude_defaults,
+                    sqlalchemy_safe,
+                )
+            else:
+                encoded_dict[name] = _jsonable_encoder(
+                    value,
+                    None,
+                    None,
+                    by_alias,
+                    exclude_unset,
+                    exclude_defaults,
+                    False,
+                    None,
+                    sqlalchemy_safe,
+                )
+        else:
+            encoded_dict[name] = _jsonable_encoder(
+                value,
+                None,
+                None,
+                by_alias,
+                exclude_unset,
+                exclude_defaults,
+                False,
+                None,
+                sqlalchemy_safe,
+            )
+    return encoded_dict
 
 
 def _encode_dict(
@@ -333,6 +455,47 @@ def _encode_sequence(
     sqlalchemy_safe: bool,
 ) -> list[Any]:
     if custom_encoder is None:
+        if (
+            include is None
+            and exclude is None
+            and not exclude_none
+            and (type(obj) is list or type(obj) is tuple)
+            and obj
+            and type(
+                first_dc := getattr(
+                    (first_type := type(obj[0])), "__dataclass_fields__", None
+                )
+            )
+            is dict
+            and not isinstance(obj[0], type)
+        ):
+            first_names, first_can_fast = _get_dataclass_field_names(
+                first_type, first_dc
+            )
+            if first_can_fast:
+                return [
+                    _encode_dataclass(
+                        item,
+                        first_names,
+                        by_alias,
+                        exclude_unset,
+                        exclude_defaults,
+                        sqlalchemy_safe,
+                    )
+                    if type(item) is first_type
+                    else _jsonable_encoder(
+                        item,
+                        None,
+                        None,
+                        by_alias,
+                        exclude_unset,
+                        exclude_defaults,
+                        False,
+                        None,
+                        sqlalchemy_safe,
+                    )
+                    for item in obj
+                ]
         return [
             item
             if (item_type := type(item)) in _PRIMITIVE_TYPES
@@ -456,10 +619,33 @@ def _jsonable_encoder(
             None,
             sqlalchemy_safe,
         )
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        obj_dict = {
-            field.name: getattr(obj, field.name) for field in dataclasses.fields(obj)
-        }
+    dc_fields_map = getattr(obj_type, "__dataclass_fields__", _MISSING_ATTR)
+    if dc_fields_map is not _MISSING_ATTR and not isinstance(obj, type):
+        if type(dc_fields_map) is dict:
+            field_names, can_fast_encode = _get_dataclass_field_names(
+                obj_type, dc_fields_map
+            )
+            if (
+                can_fast_encode
+                and custom_encoder is None
+                and include is None
+                and exclude is None
+                and not exclude_none
+            ):
+                return _encode_dataclass(
+                    obj,
+                    field_names,
+                    by_alias,
+                    exclude_unset,
+                    exclude_defaults,
+                    sqlalchemy_safe,
+                )
+            obj_dict = {name: getattr(obj, name) for name in field_names}
+        else:
+            obj_dict = {
+                field.name: getattr(obj, field.name)
+                for field in dataclasses.fields(obj)
+            }
         return _jsonable_encoder(
             obj_dict,
             include,
