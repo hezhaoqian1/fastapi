@@ -3313,49 +3313,115 @@ class _ParamModelPlan:
     extra_in_allow_forbid: bool
 
 
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+
+
 @dataclass(slots=True)
 class _ParamFieldMeta:
     field_info: FieldInfo
     config: ConfigDict | None
     field_name: str
+    annotation: Any
     param_model: type[BaseModel] | None
     is_json: bool
     is_sequence: bool
     aliases_default: tuple[tuple[str, str], ...]
     aliases_convert_underscores: tuple[tuple[str, str], ...]
+    body_aliases: tuple[str, ...]
     in_value: str | None
+    is_body: bool
+    is_embed: bool
+    is_file: bool
+    is_bytes_file: bool
+    is_bytes_seq_file: bool
+    is_form_not_model: bool
+    is_nullable_form_model: bool
+    form_models: tuple[type[BaseModel], ...]
     param_model_plan: _ParamModelPlan | None = None
     param_model_header_plan: _ParamModelPlan | None = None
 
 
 def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
     meta: _ParamFieldMeta | None = field._param_meta
+    field_info = field.field_info
     if (
         meta is not None
-        and meta.field_info is field.field_info
+        and meta.field_info is field_info
         and meta.config is field.config
         and meta.field_name == field.name
+        and meta.annotation is field_info.annotation
+        and (
+            not meta.is_body
+            or meta.is_embed == bool(getattr(field_info, "embed", None))
+        )
     ):
         return meta
-    field_info = field.field_info
+    annotation = field_info.annotation
     is_json = _is_json_field(field)
     param_model = _get_param_model(field)
-    is_sequence = field_annotation_is_sequence(field_info.annotation)
+    is_sequence = field_annotation_is_sequence(annotation)
     aliases_default = tuple(_get_param_aliases(field, convert_underscores=False))
     aliases_convert_underscores = tuple(
         _get_param_aliases(field, convert_underscores=True)
     )
+    body_aliases = (
+        (aliases_default[0][0],)
+        if len(aliases_default) == 1
+        else tuple(alias for alias, _ in aliases_default)
+    )
     in_value = field_info.in_.value if isinstance(field_info, params.Param) else None
+    is_body = isinstance(field_info, params.Body)
+    is_embed = bool(getattr(field_info, "embed", None))
+    if is_body:
+        is_file = isinstance(field_info, params.File)
+        is_form = isinstance(field_info, params.Form)
+        if is_form and not is_embed and not is_json:
+            model = _get_model_type(annotation)
+            if model is not None:
+                form_models: tuple[type[BaseModel], ...] = (model,)
+            else:
+                form_models = tuple(_get_form_union_models(annotation))
+        else:
+            form_models = ()
+        is_bytes_file = is_file and is_bytes_or_nonable_bytes_annotation(annotation)
+        is_bytes_seq_file = (
+            is_file and not is_bytes_file and is_bytes_sequence_annotation(annotation)
+        )
+        is_form_not_model = (
+            is_form
+            and not form_models
+            and not lenient_issubclass(annotation, BaseModel)
+        )
+        is_nullable_form_model = bool(form_models) and (
+            type(None) in get_args(annotation)
+        )
+    else:
+        is_file = False
+        form_models = ()
+        is_bytes_file = False
+        is_bytes_seq_file = False
+        is_form_not_model = False
+        is_nullable_form_model = False
     meta = _ParamFieldMeta(
         field_info=field_info,
         config=field.config,
         field_name=field.name,
+        annotation=annotation,
         param_model=param_model,
         is_json=is_json,
         is_sequence=is_sequence,
         aliases_default=aliases_default,
         aliases_convert_underscores=aliases_convert_underscores,
+        body_aliases=body_aliases,
         in_value=in_value,
+        is_body=is_body,
+        is_embed=is_embed,
+        is_file=is_file,
+        is_bytes_file=is_bytes_file,
+        is_bytes_seq_file=is_bytes_seq_file,
+        is_form_not_model=is_form_not_model,
+        is_nullable_form_model=is_nullable_form_model,
+        form_models=form_models,
     )
     field._param_meta = meta
     return meta
@@ -3412,10 +3478,13 @@ def _get_multidict_value(
         return Undefined
     if _is_form_data is None:
         _is_form_data = isinstance(values, FormData)
-    if (
-        _is_form_data
-        and ((isinstance(value, str) and value == "") or _is_empty_file_input(value))
-    ) or (is_sequence and isinstance(value, Sized) and len(value) == 0):
+    if _is_form_data:
+        if isinstance(value, str):
+            if value == "":
+                return Undefined
+        elif not isinstance(value, list) and _is_empty_file_input(value):
+            return Undefined
+    if is_sequence and isinstance(value, Sized) and len(value) == 0:
         # Apply defaults during validation, not while extracting request data.
         return Undefined
     return value
@@ -3931,9 +4000,17 @@ def _extract_form_items(
     field_aliases: set[str] = set()
 
     for field in body_fields:
-        for alias, _ in _get_param_aliases(field):
+        meta = _get_param_field_meta(field)
+        for alias in meta.body_aliases:
             field_aliases.add(alias)
-            value = _get_multidict_value(field, received_body, alias=alias)
+            value = _get_multidict_value(
+                field,
+                received_body,
+                alias=alias,
+                _meta=meta,
+                _is_multidict=True,
+                _is_form_data=True,
+            )
             if value is not Undefined:
                 yield alias, value, field
                 # Leave later aliases unchanged for other fields or extra validation.
@@ -3959,22 +4036,20 @@ async def _extract_form_body(
     received_body: FormData,
 ) -> AsyncIterator[tuple[str, Any, ModelField | None]]:
     for alias, value, field in _extract_form_items(body_fields, received_body):
-        if field is not None and isinstance(field.field_info, params.File):
-            if is_bytes_or_nonable_bytes_annotation(
-                field.field_info.annotation
-            ) and isinstance(value, UploadFile):
-                value = await _read_file_bytes(value)
-            elif is_bytes_sequence_annotation(
-                field.field_info.annotation
-            ) and value_is_sequence(value):
-                assert isinstance(value, sequence_types)
-                results: list[bytes | str] = []
-                for sub_value in value:
-                    if isinstance(sub_value, UploadFile):
-                        results.append(await _read_file_bytes(sub_value))
-                    else:
-                        results.append(sub_value)
-                value = serialize_sequence_value(field=field, value=results)
+        if field is not None:
+            meta = _get_param_field_meta(field)
+            if meta.is_file:
+                if meta.is_bytes_file and isinstance(value, UploadFile):
+                    value = await _read_file_bytes(value)
+                elif meta.is_bytes_seq_file and value_is_sequence(value):
+                    assert isinstance(value, sequence_types)
+                    results: list[bytes | str] = []
+                    for sub_value in value:
+                        if isinstance(sub_value, UploadFile):
+                            results.append(await _read_file_bytes(sub_value))
+                        else:
+                            results.append(sub_value)
+                    value = serialize_sequence_value(field=field, value=results)
         yield alias, value, field
 
 
@@ -3986,7 +4061,7 @@ def _is_form_model_supplied(
     own_names = {
         alias
         for item in get_cached_model_fields(model)
-        for alias, _ in _get_param_aliases(item)
+        for alias in _get_param_field_meta(item).body_aliases
     }
     return bool(
         own_names.intersection(received_body)
@@ -3996,15 +4071,45 @@ def _is_form_model_supplied(
 
 async def _extract_form_model(
     field: ModelField,
-    models: list[type[BaseModel]],
+    models: Sequence[type[BaseModel]],
     received_body: FormData,
+    *,
+    _is_nullable: bool | None = None,
 ) -> Any:
-    if type(None) in get_args(field.field_info.annotation) and not any(
+    is_nullable = (
+        type(None) in get_args(field.field_info.annotation)
+        if _is_nullable is None
+        else _is_nullable
+    )
+    if is_nullable and not any(
         _is_form_model_supplied(model, received_body) for model in models
     ):
         return Undefined
     # Union validators normalize each branch from the original form values.
     model_fields = get_cached_model_fields(models[0]) if len(models) == 1 else []
+    if not model_fields:
+        return dict(_get_multidict_extras(received_body, _EMPTY_FROZENSET))
+    mf_metas = [_get_param_field_meta(mf) for mf in model_fields]
+    if not any(m.is_bytes_file or m.is_bytes_seq_file for m in mf_metas):
+        extracted: dict[str, Any] = {}
+        field_aliases: set[str] = set()
+        for mf, mf_meta in zip(model_fields, mf_metas, strict=True):
+            for alias in mf_meta.body_aliases:
+                field_aliases.add(alias)
+                val = _get_multidict_value(
+                    mf,
+                    received_body,
+                    alias=alias,
+                    _meta=mf_meta,
+                    _is_multidict=True,
+                    _is_form_data=True,
+                )
+                if val is not Undefined:
+                    extracted[alias] = val
+                    break
+        for key, val in _get_multidict_extras(received_body, field_aliases):
+            extracted[key] = val
+        return extracted
     return {
         alias: item
         async for alias, item, _ in _extract_form_body(model_fields, received_body)
@@ -4019,54 +4124,168 @@ async def request_body_to_args(
     values: dict[str, Any] = {}
     errors: list[dict[str, Any]] = []
     assert body_fields, "request_body_to_args() should be called with fields"
-    single_not_embedded_field = (
-        len(body_fields) == 1
-        and not embed_body_fields
-        and not _should_embed_body_fields(body_fields)
-        and not _get_form_models(body_fields[0])
-    )
-    first_field = body_fields[0]
+    num_fields = len(body_fields)
+    is_form_data = isinstance(received_body, FormData)
+    if num_fields == 1:
+        first_field = body_fields[0]
+        first_meta = _get_param_field_meta(first_field)
+        if (
+            not embed_body_fields
+            and not first_meta.is_embed
+            and not first_meta.form_models
+            and not first_meta.is_form_not_model
+        ):
+            body_to_process = received_body
+            if is_form_data:
+                body_to_process = {
+                    alias: value
+                    async for alias, value, _ in _extract_form_body(
+                        body_fields, received_body
+                    )
+                }
+            v_, errors_ = _validate_value_with_model_field(
+                field=first_field,
+                value=body_to_process,
+                values=values,
+                loc=("body",),
+            )
+            return {first_field.name: v_}, errors_
+        metas = [first_meta]
+    else:
+        metas = [_get_param_field_meta(field) for field in body_fields]
+
+    if is_form_data:
+        has_bytes_file = False
+        has_duplicate_name = False
+        if num_fields > 1:
+            seen_names: set[str] = set()
+            for field, meta in zip(body_fields, metas, strict=True):
+                if meta.is_bytes_file or meta.is_bytes_seq_file:
+                    has_bytes_file = True
+                field_name = field.name
+                if field_name in seen_names:
+                    has_duplicate_name = True
+                else:
+                    seen_names.add(field_name)
+        elif metas[0].is_bytes_file or metas[0].is_bytes_seq_file:
+            has_bytes_file = True
+
+        if not has_bytes_file and not has_duplicate_name:
+            for field, meta in zip(body_fields, metas, strict=True):
+                if meta.form_models:
+                    value = await _extract_form_model(
+                        field,
+                        meta.form_models,
+                        received_body,
+                        _is_nullable=meta.is_nullable_form_model,
+                    )
+                    loc: tuple[str, ...] = ("body",)
+                else:
+                    aliases = meta.body_aliases
+                    if len(aliases) == 1:
+                        alias = aliases[0]
+                        value = _get_multidict_value(
+                            field,
+                            received_body,
+                            alias=alias,
+                            _meta=meta,
+                            _is_multidict=True,
+                            _is_form_data=True,
+                        )
+                    else:
+                        alias = aliases[0]
+                        value = Undefined
+                        for candidate_alias in aliases:
+                            candidate_val = _get_multidict_value(
+                                field,
+                                received_body,
+                                alias=candidate_alias,
+                                _meta=meta,
+                                _is_multidict=True,
+                                _is_form_data=True,
+                            )
+                            if candidate_val is not Undefined:
+                                alias = candidate_alias
+                                value = candidate_val
+                                break
+                    loc = ("body", alias)
+                v_, errors_ = _validate_value_with_model_field(
+                    field=field, value=value, values=values, loc=loc
+                )
+                if errors_:
+                    errors.extend(errors_)
+                else:
+                    values[field.name] = v_
+            return values, errors
+
+        form_values: dict[str, tuple[str, Any]] = {}
+        for field, meta in zip(body_fields, metas, strict=True):
+            if meta.form_models:
+                continue
+            aliases = meta.body_aliases
+            selected_alias = aliases[0]
+            extracted_val: Any = Undefined
+            for candidate_alias in aliases:
+                candidate_val = _get_multidict_value(
+                    field,
+                    received_body,
+                    alias=candidate_alias,
+                    _meta=meta,
+                    _is_multidict=True,
+                    _is_form_data=True,
+                )
+                if candidate_val is not Undefined:
+                    selected_alias = candidate_alias
+                    extracted_val = candidate_val
+                    break
+            if extracted_val is Undefined:
+                continue
+            if meta.is_file:
+                if meta.is_bytes_file and isinstance(extracted_val, UploadFile):
+                    extracted_val = await _read_file_bytes(extracted_val)
+                elif meta.is_bytes_seq_file and value_is_sequence(extracted_val):
+                    assert isinstance(extracted_val, sequence_types)
+                    results: list[bytes | str] = []
+                    for sub_value in extracted_val:
+                        if isinstance(sub_value, UploadFile):
+                            results.append(await _read_file_bytes(sub_value))
+                        else:
+                            results.append(sub_value)
+                    extracted_val = serialize_sequence_value(field=field, value=results)
+            form_values[field.name] = (selected_alias, extracted_val)
+
+        for field, meta in zip(body_fields, metas, strict=True):
+            if meta.form_models:
+                value = await _extract_form_model(
+                    field,
+                    meta.form_models,
+                    received_body,
+                    _is_nullable=meta.is_nullable_form_model,
+                )
+                loc = ("body",)
+            else:
+                alias, value = form_values.get(
+                    field.name, (meta.body_aliases[0], Undefined)
+                )
+                loc = ("body", alias)
+            v_, errors_ = _validate_value_with_model_field(
+                field=field, value=value, values=values, loc=loc
+            )
+            if errors_:
+                errors.extend(errors_)
+            else:
+                values[field.name] = v_
+        return values, errors
+
     body_to_process = received_body
-    form_values: dict[str, tuple[str, Any]] = {}
-
-    if isinstance(received_body, FormData):
-        fields_to_extract = [
-            field for field in body_fields if not _get_form_models(field)
-        ]
-        body_to_process = {}
-        if fields_to_extract:
-            async for alias, value, field in _extract_form_body(
-                fields_to_extract,
-                received_body,
-            ):
-                body_to_process[alias] = value
-                if field is not None:
-                    # Keep each parameter's selected alias and scalar/list shape.
-                    form_values[field.name] = (alias, value)
-
-    if single_not_embedded_field:
-        loc: tuple[str, ...] = ("body",)
-        v_, errors_ = _validate_value_with_model_field(
-            field=first_field,
-            value=body_to_process,
-            values=values,
-            loc=loc,
-        )
-        return {first_field.name: v_}, errors_
-    for field in body_fields:
-        aliases = [alias for alias, _ in _get_param_aliases(field)]
+    can_lookup_body = body_to_process is not Undefined and not isinstance(
+        body_to_process, bytes
+    )
+    for field, meta in zip(body_fields, metas, strict=True):
+        aliases = meta.body_aliases
         loc = ("body", aliases[0])
         value = Undefined
-        if isinstance(received_body, FormData) and (models := _get_form_models(field)):
-            # Extract each model independently from the original form values.
-            value = await _extract_form_model(field, models, received_body)
-            loc = ("body",)
-        elif isinstance(received_body, FormData):
-            alias, value = form_values.get(field.name, (aliases[0], Undefined))
-            loc = ("body", alias)
-        elif body_to_process is not Undefined and not isinstance(
-            body_to_process, bytes
-        ):
+        if can_lookup_body:
             try:
                 for alias in aliases:
                     value = body_to_process.get(alias, Undefined)
