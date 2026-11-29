@@ -44,6 +44,7 @@ _CALL_GEN = 2
 _CALL_ASYNC_GEN = 3
 
 _DEPENDANT_SCOPE_VERSION: int = 0
+_DEPENDANT_PLAN_VERSION: int = 0
 _SCOPE_MUTATION_ATTRS: frozenset[str] = frozenset(
     {"call", "dependencies", "own_oauth_scopes", "security_scopes_param_name"}
 )
@@ -52,16 +53,20 @@ _T = TypeVar("_T")
 
 
 class _ScopeTrackedList(list[_T]):
-    __slots__ = ("_armed",)
+    __slots__ = ("_armed", "_plan_armed")
 
     def __init__(self, iterable: Iterable[_T] = ()) -> None:
         super().__init__(iterable)
         self._armed: bool = False
+        self._plan_armed: bool = False
 
     def _mark_mutated(self) -> None:
-        global _DEPENDANT_SCOPE_VERSION
+        global _DEPENDANT_SCOPE_VERSION, _DEPENDANT_PLAN_VERSION
         if self._armed:
             _DEPENDANT_SCOPE_VERSION += 1
+            _DEPENDANT_PLAN_VERSION += 1
+        elif self._plan_armed:
+            _DEPENDANT_PLAN_VERSION += 1
 
     def __setitem__(self, index: Any, value: Any) -> None:
         super().__setitem__(index, value)
@@ -96,6 +101,14 @@ class _ScopeTrackedList(list[_T]):
         if self:
             super().clear()
             self._mark_mutated()
+
+    def reverse(self) -> None:
+        super().reverse()
+        self._mark_mutated()
+
+    def sort(self, *, key: Any = None, reverse: bool = False) -> None:
+        super().sort(key=key, reverse=reverse)
+        self._mark_mutated()
 
     def __add__(self, value: Any, /) -> Any:
         return super().__add__(value)
@@ -144,6 +157,7 @@ class _DependantRuntimeCache:
     descendants_snapshot: _DescendantSnapshot | None
     scope_version: int
     async_cm_decorator: Any = None
+    solve_plan: Any = None
 
 
 @dataclass(slots=True, init=False)
@@ -196,11 +210,31 @@ class Dependant:
         concurrency: _DependencyConcurrency | None = None,
     ) -> None:
         _set = object.__setattr__
-        _set(self, "path_params", [] if path_params is None else path_params)
-        _set(self, "query_params", [] if query_params is None else query_params)
-        _set(self, "header_params", [] if header_params is None else header_params)
-        _set(self, "cookie_params", [] if cookie_params is None else cookie_params)
-        _set(self, "body_params", [] if body_params is None else body_params)
+        _set(
+            self,
+            "path_params",
+            _ScopeTrackedList() if path_params is None else path_params,
+        )
+        _set(
+            self,
+            "query_params",
+            _ScopeTrackedList() if query_params is None else query_params,
+        )
+        _set(
+            self,
+            "header_params",
+            _ScopeTrackedList() if header_params is None else header_params,
+        )
+        _set(
+            self,
+            "cookie_params",
+            _ScopeTrackedList() if cookie_params is None else cookie_params,
+        )
+        _set(
+            self,
+            "body_params",
+            _ScopeTrackedList() if body_params is None else body_params,
+        )
         _set(
             self,
             "dependencies",
@@ -223,8 +257,11 @@ class Dependant:
         _set(self, "_runtime_cache", None)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        global _DEPENDANT_SCOPE_VERSION
+        global _DEPENDANT_SCOPE_VERSION, _DEPENDANT_PLAN_VERSION
+        was_warm = getattr(self, "_runtime_cache", None) is not None
         object.__setattr__(self, name, value)
+        if was_warm:
+            _DEPENDANT_PLAN_VERSION += 1
         if name in _SCOPE_MUTATION_ATTRS:
             _DEPENDANT_SCOPE_VERSION += 1
 

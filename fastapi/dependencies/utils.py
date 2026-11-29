@@ -202,11 +202,11 @@ def _clone_dependant_from_template(
     concurrency: _DependencyConcurrency | None,
 ) -> Dependant:
     return Dependant(
-        path_params=list(template.path_params),
-        query_params=list(template.query_params),
-        header_params=list(template.header_params),
-        cookie_params=list(template.cookie_params),
-        body_params=list(template.body_params),
+        path_params=_ScopeTrackedList(template.path_params),
+        query_params=_ScopeTrackedList(template.query_params),
+        header_params=_ScopeTrackedList(template.header_params),
+        cookie_params=_ScopeTrackedList(template.cookie_params),
+        body_params=_ScopeTrackedList(template.body_params),
         dependencies=dependencies,
         name=name,
         call=template.call,
@@ -222,7 +222,9 @@ def _clone_dependant_from_template(
             else None
         ),
         parent_oauth_scopes=(
-            list(parent_oauth_scopes) if parent_oauth_scopes is not None else None
+            _ScopeTrackedList(parent_oauth_scopes)
+            if parent_oauth_scopes is not None
+            else None
         ),
         use_cache=use_cache,
         path=path,
@@ -527,7 +529,7 @@ def get_dependant(
                             call=spec_call,
                             name=spec_name,
                             own_oauth_scopes=_ScopeTrackedList(spec_own_scopes),
-                            parent_oauth_scopes=list(current_scopes),
+                            parent_oauth_scopes=_ScopeTrackedList(current_scopes),
                             use_cache=spec_use_cache,
                             scope=spec_scope,
                             concurrency=spec_concurrency,
@@ -608,7 +610,7 @@ def get_dependant(
                 call=dep_call,
                 name=param_name,
                 own_oauth_scopes=sub_own_oauth_scopes,
-                parent_oauth_scopes=list(current_scopes),
+                parent_oauth_scopes=_ScopeTrackedList(current_scopes),
                 use_cache=param_details.depends.use_cache,
                 scope=param_details.depends.scope,
                 concurrency=param_details.depends._concurrency,
@@ -666,19 +668,34 @@ def _add_non_field_param_to_dependency(
     bypass_scope_version: bool = False,
 ) -> bool | None:
     if lenient_issubclass(type_annotation, Request):
-        dependant.request_param_name = param_name
+        if bypass_scope_version:
+            object.__setattr__(dependant, "request_param_name", param_name)
+        else:
+            dependant.request_param_name = param_name
         return True
     elif lenient_issubclass(type_annotation, WebSocket):
-        dependant.websocket_param_name = param_name
+        if bypass_scope_version:
+            object.__setattr__(dependant, "websocket_param_name", param_name)
+        else:
+            dependant.websocket_param_name = param_name
         return True
     elif lenient_issubclass(type_annotation, HTTPConnection):
-        dependant.http_connection_param_name = param_name
+        if bypass_scope_version:
+            object.__setattr__(dependant, "http_connection_param_name", param_name)
+        else:
+            dependant.http_connection_param_name = param_name
         return True
     elif lenient_issubclass(type_annotation, Response):
-        dependant.response_param_name = param_name
+        if bypass_scope_version:
+            object.__setattr__(dependant, "response_param_name", param_name)
+        else:
+            dependant.response_param_name = param_name
         return True
     elif lenient_issubclass(type_annotation, StarletteBackgroundTasks):
-        dependant.background_tasks_param_name = param_name
+        if bypass_scope_version:
+            object.__setattr__(dependant, "background_tasks_param_name", param_name)
+        else:
+            dependant.background_tasks_param_name = param_name
         return True
     elif lenient_issubclass(type_annotation, SecurityScopes):
         if bypass_scope_version:
@@ -1150,6 +1167,10 @@ async def _solve_dependant(
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
     solve_state: list[Any],
+    _start_dep_index: int = 0,
+    _initial_values: dict[str, Any] | None = None,
+    _initial_errors: list[Any] | None = None,
+    _initial_subtree_cacheable: bool = True,
 ) -> tuple[
     dict[str, Any] | None,
     list[Any] | None,
@@ -1157,10 +1178,15 @@ async def _solve_dependant(
     Response | None,
     bool,
 ]:
-    values: dict[str, Any] | None = None
-    errors: list[Any] | None = None
-    subtree_cacheable = True
-    for sub_dependant in dependant.dependencies:
+    values: dict[str, Any] | None = _initial_values
+    errors: list[Any] | None = _initial_errors
+    subtree_cacheable = _initial_subtree_cacheable
+    sub_deps = (
+        dependant.dependencies
+        if _start_dep_index == 0
+        else dependant.dependencies[_start_dep_index:]
+    )
+    for sub_dependant in sub_deps:
         call = sub_dependant.call
         assert call is not None
         if not sub_dependant.use_cache:
@@ -1643,6 +1669,759 @@ async def _solve_dependant(
     return values, errors, background_tasks, response, subtree_cacheable
 
 
+_AncestorFrame = tuple[Dependant, int, tuple[tuple[str, int], ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanNode:
+    dep: Dependant
+    call: Callable[..., Any]
+    call_kind: int
+    cache_key: DependencyCacheKey
+    use_function_stack: bool
+    named_deps: tuple[tuple[str, int], ...]
+    is_pure_dep_only: bool
+    path_params: list[ModelField] | None
+    query_params: list[ModelField] | None
+    header_params: list[ModelField] | None
+    cookie_params: list[ModelField] | None
+    body_params: list[ModelField] | None
+    http_connection_param_name: str | None
+    request_param_name: str | None
+    websocket_param_name: str | None
+    background_tasks_param_name: str | None
+    response_param_name: str | None
+    security_scopes_param_name: str | None
+    oauth_scopes: tuple[str, ...]
+    ancestor_path: tuple[_AncestorFrame, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _RootPlan:
+    named_deps: tuple[tuple[str, int], ...]
+    is_pure_dep_only: bool
+    path_params: list[ModelField] | None
+    query_params: list[ModelField] | None
+    header_params: list[ModelField] | None
+    cookie_params: list[ModelField] | None
+    body_params: list[ModelField] | None
+    http_connection_param_name: str | None
+    request_param_name: str | None
+    websocket_param_name: str | None
+    background_tasks_param_name: str | None
+    response_param_name: str | None
+    security_scopes_param_name: str | None
+    oauth_scopes: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledSolvePlan:
+    plan_version: int
+    steps: tuple[_PlanNode, ...]
+    root: _RootPlan
+    untracked_lists: tuple[tuple[list[Any], tuple[Any, ...]], ...]
+
+
+_UNCOMPILABLE_PLAN = object()
+
+
+def _arm_or_record_dependant_lists(
+    dep: Dependant,
+    untracked_lists: list[tuple[list[Any], tuple[Any, ...]]],
+    seen_list_ids: set[int],
+) -> None:
+    for lst in (
+        dep.dependencies,
+        dep.path_params,
+        dep.query_params,
+        dep.header_params,
+        dep.cookie_params,
+        dep.body_params,
+        dep.own_oauth_scopes,
+        dep.parent_oauth_scopes,
+    ):
+        if lst is None:
+            continue
+        lst_id = id(lst)
+        if lst_id in seen_list_ids:
+            continue
+        seen_list_ids.add(lst_id)
+        if type(lst) is _ScopeTrackedList:
+            lst._plan_armed = True
+        else:
+            untracked_lists.append((lst, tuple(lst)))
+
+
+def _arm_subtree_lists(
+    root: Dependant,
+    untracked_lists: list[tuple[list[Any], tuple[Any, ...]]],
+    seen_list_ids: set[int],
+    uses_scopes_cache: _UsesScopesCache | None,
+) -> None:
+    stack: list[Dependant] = [root]
+    visited_dep_ids: set[int] = set()
+    while stack:
+        dep = stack.pop()
+        dep_id = id(dep)
+        if dep_id in visited_dep_ids:
+            continue
+        visited_dep_ids.add(dep_id)
+        if dep._runtime_cache is None:
+            _get_dependant_runtime_cache(
+                dependant=dep,
+                uses_scopes_cache=uses_scopes_cache,
+            )
+        _arm_or_record_dependant_lists(dep, untracked_lists, seen_list_ids)
+        stack.extend(dep.dependencies)
+
+
+def _plan_is_valid(plan: _CompiledSolvePlan) -> bool:
+    if plan.plan_version != _dep_models._DEPENDANT_PLAN_VERSION:
+        return False
+    if plan.untracked_lists:
+        for lst, snap in plan.untracked_lists:
+            if len(lst) != len(snap) or any(
+                cur is not prev for cur, prev in zip(lst, snap, strict=True)
+            ):
+                return False
+    return True
+
+
+def _compile_solve_plan(
+    root_dependant: Dependant,
+    uses_scopes_cache: _UsesScopesCache | None,
+) -> _CompiledSolvePlan | None:
+    steps: list[_PlanNode] = []
+    key_to_slot: dict[DependencyCacheKey, int] = {}
+    untracked_lists: list[tuple[list[Any], tuple[Any, ...]]] = []
+    seen_list_ids: set[int] = set()
+    active_call_ids: set[int] = set()
+    active_dep_ids: set[int] = {id(root_dependant)}
+
+    if root_dependant._runtime_cache is None:
+        _get_dependant_runtime_cache(
+            dependant=root_dependant,
+            uses_scopes_cache=uses_scopes_cache,
+        )
+    _arm_or_record_dependant_lists(root_dependant, untracked_lists, seen_list_ids)
+    start_version = _dep_models._DEPENDANT_PLAN_VERSION
+    if root_dependant.call is not None:
+        active_call_ids.add(id(root_dependant.call))
+
+    def _visit_children(
+        parent_dep: Dependant,
+        ancestors: tuple[_AncestorFrame, ...],
+    ) -> tuple[tuple[str, int], ...] | None:
+        named_deps: list[tuple[str, int]] = []
+        for idx, sub_dep in enumerate(parent_dep.dependencies):
+            sub_rt = _get_dependant_runtime_cache(
+                dependant=sub_dep,
+                uses_scopes_cache=uses_scopes_cache,
+            )
+            _arm_or_record_dependant_lists(sub_dep, untracked_lists, seen_list_ids)
+            call = sub_dep.call
+            if call is None or not sub_dep.use_cache or sub_dep.concurrency is not None:
+                return None
+            call_id = id(call)
+            sub_dep_id = id(sub_dep)
+            if call_id in active_call_ids or sub_dep_id in active_dep_ids:
+                return None
+            ck = sub_rt.cache_key
+            try:
+                existing_slot = key_to_slot.get(ck)
+            except TypeError:
+                return None
+            if existing_slot is not None:
+                if sub_dep.dependencies:
+                    _arm_subtree_lists(
+                        sub_dep, untracked_lists, seen_list_ids, uses_scopes_cache
+                    )
+                if sub_dep.name is not None:
+                    named_deps.append((sub_dep.name, existing_slot))
+                continue
+            frame: _AncestorFrame = (parent_dep, idx, tuple(named_deps))
+            child_ancestors = (*ancestors, frame)
+            active_call_ids.add(call_id)
+            active_dep_ids.add(sub_dep_id)
+            try:
+                sub_named = _visit_children(sub_dep, child_ancestors)
+            finally:
+                active_call_ids.remove(call_id)
+                active_dep_ids.remove(sub_dep_id)
+            if sub_named is None or ck in key_to_slot:
+                return None
+            slot_idx = len(steps)
+            key_to_slot[ck] = slot_idx
+            path_p = sub_dep.path_params or None
+            query_p = sub_dep.query_params or None
+            header_p = sub_dep.header_params or None
+            cookie_p = sub_dep.cookie_params or None
+            body_p = sub_dep.body_params or None
+            http_nm = sub_dep.http_connection_param_name or None
+            req_nm = sub_dep.request_param_name or None
+            ws_nm = sub_dep.websocket_param_name or None
+            bg_nm = sub_dep.background_tasks_param_name or None
+            resp_nm = sub_dep.response_param_name or None
+            sec_nm = sub_dep.security_scopes_param_name or None
+            is_pure = not (
+                path_p
+                or query_p
+                or header_p
+                or cookie_p
+                or body_p
+                or http_nm
+                or req_nm
+                or ws_nm
+                or bg_nm
+                or resp_nm
+                or sec_nm
+            )
+            steps.append(
+                _PlanNode(
+                    dep=sub_dep,
+                    call=call,
+                    call_kind=sub_rt.call_kind,
+                    cache_key=ck,
+                    use_function_stack=(sub_dep.scope == "function"),
+                    named_deps=sub_named,
+                    is_pure_dep_only=is_pure,
+                    path_params=path_p,
+                    query_params=query_p,
+                    header_params=header_p,
+                    cookie_params=cookie_p,
+                    body_params=body_p,
+                    http_connection_param_name=http_nm,
+                    request_param_name=req_nm,
+                    websocket_param_name=ws_nm,
+                    background_tasks_param_name=bg_nm,
+                    response_param_name=resp_nm,
+                    security_scopes_param_name=sec_nm,
+                    oauth_scopes=sub_rt.oauth_scopes if sec_nm else (),
+                    ancestor_path=child_ancestors,
+                )
+            )
+            if sub_dep.name is not None:
+                named_deps.append((sub_dep.name, slot_idx))
+        return tuple(named_deps)
+
+    root_named = _visit_children(root_dependant, ())
+    if root_named is None:
+        return None
+    root_sec_nm = root_dependant.security_scopes_param_name or None
+    root_oauth_scopes: tuple[str, ...] = (
+        _get_dependant_runtime_cache(
+            dependant=root_dependant,
+            uses_scopes_cache=uses_scopes_cache,
+        ).oauth_scopes
+        if root_sec_nm
+        else ()
+    )
+    r_path = root_dependant.path_params or None
+    r_query = root_dependant.query_params or None
+    r_header = root_dependant.header_params or None
+    r_cookie = root_dependant.cookie_params or None
+    r_body = root_dependant.body_params or None
+    r_http = root_dependant.http_connection_param_name or None
+    r_req = root_dependant.request_param_name or None
+    r_ws = root_dependant.websocket_param_name or None
+    r_bg = root_dependant.background_tasks_param_name or None
+    r_resp = root_dependant.response_param_name or None
+    if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
+        return None
+    root_plan = _RootPlan(
+        named_deps=root_named,
+        is_pure_dep_only=not (
+            r_path
+            or r_query
+            or r_header
+            or r_cookie
+            or r_body
+            or r_http
+            or r_req
+            or r_ws
+            or r_bg
+            or r_resp
+            or root_sec_nm
+        ),
+        path_params=r_path,
+        query_params=r_query,
+        header_params=r_header,
+        cookie_params=r_cookie,
+        body_params=r_body,
+        http_connection_param_name=r_http,
+        request_param_name=r_req,
+        websocket_param_name=r_ws,
+        background_tasks_param_name=r_bg,
+        response_param_name=r_resp,
+        security_scopes_param_name=root_sec_nm,
+        oauth_scopes=root_oauth_scopes,
+    )
+    return _CompiledSolvePlan(
+        plan_version=start_version,
+        steps=tuple(steps),
+        root=root_plan,
+        untracked_lists=tuple(untracked_lists),
+    )
+
+
+async def _resume_from_plan_bailout(
+    *,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    dependency_overrides_provider: Any | None,
+    dependency_cache: dict[DependencyCacheKey, Any],
+    request_astack: AsyncExitStack,
+    function_astack: AsyncExitStack,
+    embed_body_fields: bool,
+    uses_scopes_cache: _UsesScopesCache | None,
+    slots: list[Any],
+    step: _PlanNode,
+    step_failed_errors: list[Any] | None,
+    step_succeeded_val: Any,
+) -> SolvedDependency:
+    ancestor_path = step.ancestor_path
+    overrides = (
+        dependency_overrides_provider.dependency_overrides
+        if dependency_overrides_provider
+        else None
+    )
+    active_stack: list[Callable[..., Any]] = [
+        anc.call for anc, _, _ in ancestor_path[1:] if anc.call is not None
+    ]
+    active_ids: set[int] = {id(c) for c in active_stack}
+    skip_keys_init: set[DependencyCacheKey] | None = (
+        set(dependency_cache)
+        if step_failed_errors is None and dependency_cache
+        else None
+    )
+    solve_state: list[Any] = [
+        skip_keys_init,
+        None,
+        None,
+        None,
+        True,
+        active_stack if active_stack else None,
+        active_ids if active_ids else None,
+        None,
+        None,
+        overrides,
+    ]
+    child_dep = step.dep
+    child_errors = step_failed_errors
+    child_val = step_succeeded_val
+
+    for frame_idx in range(len(ancestor_path) - 1, -1, -1):
+        parent_dep, child_idx, completed_named = ancestor_path[frame_idx]
+        init_values: dict[str, Any] | None = (
+            {nm: slots[si] for nm, si in completed_named} if completed_named else None
+        )
+        init_errors: list[Any] | None = None
+        if child_errors is not None:
+            init_errors = list(child_errors)
+        elif child_dep.name is not None:
+            if init_values is None:
+                init_values = {child_dep.name: child_val}
+            else:
+                init_values[child_dep.name] = child_val
+
+        (
+            parent_values,
+            parent_errors,
+            background_tasks,
+            response,
+            _,
+        ) = await _solve_dependant(
+            request=request,
+            dependant=parent_dep,
+            body=body,
+            background_tasks=background_tasks,
+            response=response,
+            overrides=solve_state[9],
+            dependency_overrides_provider=dependency_overrides_provider,
+            dependency_cache=dependency_cache,
+            request_astack=request_astack,
+            function_astack=function_astack,
+            embed_body_fields=embed_body_fields,
+            uses_scopes_cache=uses_scopes_cache,
+            solve_state=solve_state,
+            _start_dep_index=child_idx + 1,
+            _initial_values=init_values,
+            _initial_errors=init_errors,
+            _initial_subtree_cacheable=False,
+        )
+
+        if frame_idx == 0:
+            return SolvedDependency(
+                values=parent_values if parent_values is not None else {},
+                errors=parent_errors if parent_errors is not None else [],
+                background_tasks=background_tasks,
+                response=response,
+                dependency_cache=dependency_cache,
+            )
+
+        if active_stack:
+            popped = active_stack.pop()
+            active_ids.discard(id(popped))
+            if not active_stack:
+                solve_state[5] = None
+                solve_state[6] = None
+
+        if parent_errors:
+            child_dep = parent_dep
+            child_errors = parent_errors
+            child_val = None
+            continue
+
+        parent_call = parent_dep.call
+        assert parent_call is not None
+        parent_rt = _get_dependant_runtime_cache(
+            dependant=parent_dep,
+            uses_scopes_cache=uses_scopes_cache,
+        )
+        parent_ck = parent_rt.cache_key
+        if parent_dep.use_cache and parent_ck in dependency_cache:
+            solved = dependency_cache[parent_ck]
+        elif parent_rt.call_kind == _CALL_CORO:
+            solve_state[4] = True
+            if parent_dep.concurrency is None:
+                solved = await (
+                    parent_call(**parent_values) if parent_values else parent_call()
+                )
+            else:
+                async with parent_dep.concurrency.get_semaphore():
+                    solved = await (
+                        parent_call(**parent_values) if parent_values else parent_call()
+                    )
+        elif parent_rt.call_kind >= _CALL_GEN:
+            use_astack = (
+                function_astack if parent_dep.scope == "function" else request_astack
+            )
+            solve_state[4] = True
+            solved = await _solve_generator(
+                request=request,
+                dependant=parent_dep,
+                stack=use_astack,
+                sub_values=parent_values if parent_values is not None else {},
+                _runtime_cache=parent_rt,
+            )
+        else:
+            solve_state[4] = True
+            if parent_dep.concurrency is None:
+                solved = (
+                    await run_in_threadpool(parent_call, **parent_values)
+                    if parent_values
+                    else await run_in_threadpool(parent_call)
+                )
+            else:
+                async with parent_dep.concurrency.get_semaphore():
+                    solved = (
+                        await run_in_threadpool(parent_call, **parent_values)
+                        if parent_values
+                        else await run_in_threadpool(parent_call)
+                    )
+        if parent_ck not in dependency_cache:
+            dependency_cache[parent_ck] = solved
+        if step_failed_errors is None:
+            skip_keys: set[DependencyCacheKey] | None = solve_state[0]
+            if skip_keys is None:
+                solve_state[0] = {parent_ck}
+            else:
+                skip_keys.add(parent_ck)
+        child_dep = parent_dep
+        child_errors = None
+        child_val = solved
+
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def _execute_compiled_plan(
+    *,
+    plan: _CompiledSolvePlan,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    request_astack: AsyncExitStack,
+    function_astack: AsyncExitStack,
+    embed_body_fields: bool,
+    uses_scopes_cache: _UsesScopesCache | None,
+) -> SolvedDependency:
+    steps = plan.steps
+    slots: list[Any] = [None] * len(steps)
+    dependency_cache: dict[DependencyCacheKey, Any] = {}
+    cleanup_scope: CancelScope | None = None
+
+    for idx, step in enumerate(steps):
+        named_deps = step.named_deps
+        vals: dict[str, Any] | None
+        if step.is_pure_dep_only:
+            n_deps = len(named_deps)
+            if n_deps == 0:
+                vals = None
+            elif n_deps == 1:
+                k0, s0 = named_deps[0]
+                vals = {k0: slots[s0]}
+            else:
+                vals = {k: slots[s] for k, s in named_deps}
+        else:
+            step_vals: dict[str, Any] = (
+                {k: slots[s] for k, s in named_deps} if named_deps else {}
+            )
+            errs: list[Any] | None = None
+            if step.path_params is not None:
+                pv, pe = request_params_to_args(step.path_params, request.path_params)
+                if pv:
+                    step_vals.update(pv)
+                if pe:
+                    errs = pe
+            if step.query_params is not None:
+                qv, qe = request_params_to_args(step.query_params, request.query_params)
+                if qv:
+                    step_vals.update(qv)
+                if qe:
+                    if errs is None:
+                        errs = qe
+                    else:
+                        errs.extend(qe)
+            if step.header_params is not None:
+                hv, he = request_params_to_args(step.header_params, request.headers)
+                if hv:
+                    step_vals.update(hv)
+                if he:
+                    if errs is None:
+                        errs = he
+                    else:
+                        errs.extend(he)
+            if step.cookie_params is not None:
+                cv, ce = request_params_to_args(step.cookie_params, request.cookies)
+                if cv:
+                    step_vals.update(cv)
+                if ce:
+                    if errs is None:
+                        errs = ce
+                    else:
+                        errs.extend(ce)
+            if step.body_params is not None:
+                bv, be = await request_body_to_args(
+                    body_fields=step.body_params,
+                    received_body=body,
+                    embed_body_fields=embed_body_fields,
+                )
+                if bv:
+                    step_vals.update(bv)
+                if be:
+                    if errs is None:
+                        errs = be
+                    else:
+                        errs.extend(be)
+            if step.http_connection_param_name is not None:
+                step_vals[step.http_connection_param_name] = request
+            if step.request_param_name is not None and isinstance(request, Request):
+                step_vals[step.request_param_name] = request
+            elif step.websocket_param_name is not None and isinstance(
+                request, WebSocket
+            ):
+                step_vals[step.websocket_param_name] = request
+            if step.background_tasks_param_name is not None:
+                if background_tasks is None:
+                    background_tasks = BackgroundTasks()
+                step_vals[step.background_tasks_param_name] = background_tasks
+            if step.response_param_name is not None:
+                if response is None:
+                    response = _create_empty_response()
+                step_vals[step.response_param_name] = response
+            if step.security_scopes_param_name is not None:
+                step_vals[step.security_scopes_param_name] = SecurityScopes(
+                    scopes=list(step.oauth_scopes)
+                )
+            if errs is not None:
+                return await _resume_from_plan_bailout(
+                    request=request,
+                    body=body,
+                    background_tasks=background_tasks,
+                    response=response,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    dependency_cache=dependency_cache,
+                    request_astack=request_astack,
+                    function_astack=function_astack,
+                    embed_body_fields=embed_body_fields,
+                    uses_scopes_cache=uses_scopes_cache,
+                    slots=slots,
+                    step=step,
+                    step_failed_errors=errs,
+                    step_succeeded_val=None,
+                )
+            vals = step_vals if step_vals else None
+
+        call_kind = step.call_kind
+        call = step.call
+        if call_kind == _CALL_CORO:
+            solved = await (call(**vals) if vals else call())
+        elif call_kind == _CALL_ASYNC_GEN:
+            if (
+                _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
+                and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                and _dep_models.asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+            ):
+                agen = call(**vals) if vals else call()
+                if cleanup_scope is None:
+                    cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
+                        request.scope.setdefault("fastapi_async_cleanup_scopes", {})
+                    )
+                    cleanup_scope = cleanup_scopes.get(request_stack := request_astack)
+                    if cleanup_scope is None:
+                        cleanup_scope = request_stack.enter_context(
+                            _AsyncCleanupScopeEntry(cleanup_scopes, request_stack)
+                        )
+                use_stack = (
+                    function_astack if step.use_function_stack else request_astack
+                )
+                solved = await use_stack.enter_async_context(
+                    _DirectAsyncGenCM(agen, cleanup_scope)
+                )
+            else:
+                use_stack = (
+                    function_astack if step.use_function_stack else request_astack
+                )
+                step_rt = _get_dependant_runtime_cache(
+                    dependant=step.dep,
+                    uses_scopes_cache=uses_scopes_cache,
+                )
+                solved = await _solve_generator(
+                    request=request,
+                    dependant=step.dep,
+                    stack=use_stack,
+                    sub_values=vals if vals is not None else {},
+                    _runtime_cache=step_rt,
+                )
+        elif call_kind == _CALL_GEN:
+            use_stack = function_astack if step.use_function_stack else request_astack
+            step_rt = _get_dependant_runtime_cache(
+                dependant=step.dep,
+                uses_scopes_cache=uses_scopes_cache,
+            )
+            solved = await _solve_generator(
+                request=request,
+                dependant=step.dep,
+                stack=use_stack,
+                sub_values=vals if vals is not None else {},
+                _runtime_cache=step_rt,
+            )
+        else:
+            solved = (
+                await run_in_threadpool(call, **vals)
+                if vals
+                else await run_in_threadpool(call)
+            )
+
+        slots[idx] = solved
+        dependency_cache[step.cache_key] = solved
+
+        if (
+            overrides
+            or (
+                dependency_overrides_provider
+                and dependency_overrides_provider.dependency_overrides is not overrides
+            )
+            or plan.plan_version != _dep_models._DEPENDANT_PLAN_VERSION
+            or (plan.untracked_lists and not _plan_is_valid(plan))
+        ):
+            return await _resume_from_plan_bailout(
+                request=request,
+                body=body,
+                background_tasks=background_tasks,
+                response=response,
+                dependency_overrides_provider=dependency_overrides_provider,
+                dependency_cache=dependency_cache,
+                request_astack=request_astack,
+                function_astack=function_astack,
+                embed_body_fields=embed_body_fields,
+                uses_scopes_cache=uses_scopes_cache,
+                slots=slots,
+                step=step,
+                step_failed_errors=None,
+                step_succeeded_val=solved,
+            )
+
+    root = plan.root
+    root_named = root.named_deps
+    if root.is_pure_dep_only:
+        root_values: dict[str, Any] = {k: slots[s] for k, s in root_named}
+        return SolvedDependency(
+            values=root_values,
+            errors=[],
+            background_tasks=background_tasks,
+            response=response,
+            dependency_cache=dependency_cache,
+        )
+
+    root_vals: dict[str, Any] = {k: slots[s] for k, s in root_named}
+    root_errs: list[Any] = []
+    if root.path_params is not None:
+        pv, pe = request_params_to_args(root.path_params, request.path_params)
+        if pv:
+            root_vals.update(pv)
+        if pe:
+            root_errs.extend(pe)
+    if root.query_params is not None:
+        qv, qe = request_params_to_args(root.query_params, request.query_params)
+        if qv:
+            root_vals.update(qv)
+        if qe:
+            root_errs.extend(qe)
+    if root.header_params is not None:
+        hv, he = request_params_to_args(root.header_params, request.headers)
+        if hv:
+            root_vals.update(hv)
+        if he:
+            root_errs.extend(he)
+    if root.cookie_params is not None:
+        cv, ce = request_params_to_args(root.cookie_params, request.cookies)
+        if cv:
+            root_vals.update(cv)
+        if ce:
+            root_errs.extend(ce)
+    if root.body_params is not None:
+        bv, be = await request_body_to_args(
+            body_fields=root.body_params,
+            received_body=body,
+            embed_body_fields=embed_body_fields,
+        )
+        if bv:
+            root_vals.update(bv)
+        if be:
+            root_errs.extend(be)
+    if root.http_connection_param_name is not None:
+        root_vals[root.http_connection_param_name] = request
+    if root.request_param_name is not None and isinstance(request, Request):
+        root_vals[root.request_param_name] = request
+    elif root.websocket_param_name is not None and isinstance(request, WebSocket):
+        root_vals[root.websocket_param_name] = request
+    if root.background_tasks_param_name is not None:
+        if background_tasks is None:
+            background_tasks = BackgroundTasks()
+        root_vals[root.background_tasks_param_name] = background_tasks
+    if root.response_param_name is not None:
+        if response is None:
+            response = _create_empty_response()
+        root_vals[root.response_param_name] = response
+    if root.security_scopes_param_name is not None:
+        root_vals[root.security_scopes_param_name] = SecurityScopes(
+            scopes=list(root.oauth_scopes)
+        )
+    return SolvedDependency(
+        values=root_vals,
+        errors=root_errs,
+        background_tasks=background_tasks,
+        response=response,
+        dependency_cache=dependency_cache,
+    )
+
+
 async def solve_dependencies(
     *,
     request: Request | WebSocket,
@@ -1667,13 +2446,68 @@ async def solve_dependencies(
     assert isinstance(function_astack, AsyncExitStack), (
         "fastapi_function_astack not found in request scope"
     )
-    if dependency_cache is None:
-        dependency_cache = {}
     overrides = (
         dependency_overrides_provider.dependency_overrides
         if dependency_overrides_provider and dependant.dependencies
         else None
     )
+    if (
+        dependency_cache is None
+        and not _call_stack
+        and dependant.dependencies
+        and (overrides is None or (type(overrides) is dict and not overrides))
+    ):
+        root_rt = _get_dependant_runtime_cache(
+            dependant=dependant,
+            uses_scopes_cache=_uses_scopes_cache,
+        )
+        cached_plan = root_rt.solve_plan
+        if isinstance(cached_plan, _CompiledSolvePlan) and _plan_is_valid(cached_plan):
+            return await _execute_compiled_plan(
+                plan=cached_plan,
+                request=request,
+                body=body,
+                background_tasks=background_tasks,
+                response=response,
+                overrides=overrides,
+                dependency_overrides_provider=dependency_overrides_provider,
+                request_astack=request_astack,
+                function_astack=function_astack,
+                embed_body_fields=embed_body_fields,
+                uses_scopes_cache=_uses_scopes_cache,
+            )
+        pre_version = _dep_models._DEPENDANT_PLAN_VERSION
+        if not (
+            isinstance(cached_plan, tuple)
+            and len(cached_plan) == 2
+            and cached_plan[0] is _UNCOMPILABLE_PLAN
+            and cached_plan[1] == pre_version
+        ):
+            compiled = _compile_solve_plan(dependant, _uses_scopes_cache)
+            if compiled is not None:
+                if _dep_models._DEPENDANT_PLAN_VERSION == compiled.plan_version:
+                    object.__setattr__(root_rt, "solve_plan", compiled)
+                    return await _execute_compiled_plan(
+                        plan=compiled,
+                        request=request,
+                        body=body,
+                        background_tasks=background_tasks,
+                        response=response,
+                        overrides=overrides,
+                        dependency_overrides_provider=dependency_overrides_provider,
+                        request_astack=request_astack,
+                        function_astack=function_astack,
+                        embed_body_fields=embed_body_fields,
+                        uses_scopes_cache=_uses_scopes_cache,
+                    )
+            elif _dep_models._DEPENDANT_PLAN_VERSION == pre_version:
+                object.__setattr__(
+                    root_rt,
+                    "solve_plan",
+                    (_UNCOMPILABLE_PLAN, pre_version),
+                )
+    if dependency_cache is None:
+        dependency_cache = {}
     solve_state: list[Any] = [
         set(dependency_cache) if dependency_cache else None,
         None,
