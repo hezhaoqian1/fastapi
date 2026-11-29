@@ -128,6 +128,7 @@ from starlette import routing
 from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import get_route_path, is_async_callable
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
+from starlette.convertors import StringConvertor
 from starlette.datastructures import URL, URLPath
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
@@ -155,6 +156,22 @@ from starlette.websockets import WebSocket, WebSocketState
 from typing_extensions import deprecated
 
 _SCOPE_MISSING = object()
+_DEFAULT_GET_ROUTE_PATH: Any = get_route_path
+_CAN_FAST_GET_ROUTE_PATH: bool = (
+    isinstance(_DEFAULT_GET_ROUTE_PATH, types.FunctionType)
+    and _DEFAULT_GET_ROUTE_PATH.__module__ == "starlette._utils"
+    and _DEFAULT_GET_ROUTE_PATH.__qualname__ == "get_route_path"
+    and not hasattr(_DEFAULT_GET_ROUTE_PATH, "__wrapped__")
+)
+_DEFAULT_STRING_CONVERTOR = StringConvertor
+_DEFAULT_STRING_CONVERTOR_CONVERT: Any = StringConvertor.convert
+_CAN_FAST_STRING_CONVERTOR: bool = (
+    StringConvertor.__module__ == "starlette.convertors"
+    and isinstance(_DEFAULT_STRING_CONVERTOR_CONVERT, types.FunctionType)
+    and _DEFAULT_STRING_CONVERTOR_CONVERT.__module__ == "starlette.convertors"
+    and _DEFAULT_STRING_CONVERTOR_CONVERT.__qualname__ == "StringConvertor.convert"
+    and not hasattr(_DEFAULT_STRING_CONVERTOR_CONVERT, "__wrapped__")
+)
 _DEFAULT_STARLETTE_REQUEST_JSON: Any = Request.json
 _DEFAULT_STARLETTE_REQUEST_BODY: Any = Request.body
 _DEFAULT_STARLETTE_REQUEST_STREAM: Any = Request.stream
@@ -3438,7 +3455,7 @@ _global_routes_version: int = 0
 _route_mutation_version: int = 0
 _routes_version_lock = threading.Lock()
 _ROUTE_DISPATCH_MUTATION_ATTRS = frozenset(
-    {"path_regex", "matches", "path", "param_convertors"}
+    {"path_regex", "matches", "path", "param_convertors", "methods"}
 )
 _ROUTER_DISPATCH_MUTATION_ATTRS = frozenset(
     {
@@ -3969,6 +3986,7 @@ _DEFAULT_API_ROUTE_GET_ROUTE_HANDLER = APIRoute.get_route_handler
 _DEFAULT_API_ROUTE_MATCHES = APIRoute.matches
 _DEFAULT_API_ROUTE_HANDLE = APIRoute.handle
 _DEFAULT_STARLETTE_ROUTE_MATCHES = routing.Route.matches
+_DEFAULT_STARLETTE_ROUTE_HANDLE = routing.Route.handle
 _effective_app_build_lock = threading.RLock()
 
 
@@ -4748,8 +4766,18 @@ def _match_http_route(
         return Match.NONE, {}
     matched_params = match.groupdict()
     param_convertors = route_context.param_convertors
+    fast_str_conv = (
+        _CAN_FAST_STRING_CONVERTOR
+        and _DEFAULT_STRING_CONVERTOR.convert is _DEFAULT_STRING_CONVERTOR_CONVERT
+    )
     for key, value in matched_params.items():
-        matched_params[key] = param_convertors[key].convert(value)
+        conv = param_convertors[key]
+        if (
+            not fast_str_conv
+            or type(conv) is not _DEFAULT_STRING_CONVERTOR
+            or "convert" in conv.__dict__
+        ):
+            matched_params[key] = conv.convert(value)
     existing_params = scope.get("path_params")
     if existing_params:
         path_params = dict(existing_params)
@@ -6017,6 +6045,12 @@ _TopLevelDynamicEntry = tuple[
     bool,
     re.Pattern[str] | None,
 ]
+_DirectStaticEntry = tuple[
+    routing.Route | _FlattenedIncludedEntry,
+    bool,
+    re.Pattern[str] | None,
+    tuple[routing.Route | _FlattenedIncludedEntry, ...],
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -6027,6 +6061,7 @@ class _AppDispatchState:
     mutation_version: int
     has_flattened_included: bool
     static_http_routes: dict[str, tuple[_TopLevelStaticEntry, ...]]
+    direct_static_http: dict[tuple[str, str], _DirectStaticEntry]
     dynamic_candidates: tuple[_TopLevelDynamicEntry, ...]
     non_http_candidates: tuple[BaseRoute, ...]
     starlette_route_guards: tuple[tuple[routing.Route, re.Pattern[str]], ...]
@@ -6159,8 +6194,18 @@ def _match_top_level_http_route(
         return Match.NONE, {}
     matched_params = match.groupdict()
     param_convertors = route.param_convertors
+    fast_str_conv = (
+        _CAN_FAST_STRING_CONVERTOR
+        and _DEFAULT_STRING_CONVERTOR.convert is _DEFAULT_STRING_CONVERTOR_CONVERT
+    )
     for key, value in matched_params.items():
-        matched_params[key] = param_convertors[key].convert(value)
+        conv = param_convertors[key]
+        if (
+            not fast_str_conv
+            or type(conv) is not _DEFAULT_STRING_CONVERTOR
+            or "convert" in conv.__dict__
+        ):
+            matched_params[key] = conv.convert(value)
     existing_params = scope.get("path_params")
     if existing_params:
         path_params = dict(existing_params)
@@ -6366,6 +6411,59 @@ def _build_app_dispatch_state(
     static_http_routes = {
         path: tuple(entries) for path, entries in static_buckets.items()
     }
+    direct_static_http: dict[tuple[str, str], _DirectStaticEntry] = {}
+    for route_path, entries in static_buckets.items():
+        if "\n" in route_path:
+            continue
+        prior_targets: list[routing.Route | _FlattenedIncludedEntry] = []
+        for static_idx, static_target, is_api_route, built_regex in entries:
+            shadowed_by_dynamic = False
+            for (
+                dyn_idx,
+                dyn_target,
+                kind,
+                dyn_prefix,
+                _,
+                _,
+            ) in dynamic_candidates:
+                if dyn_idx >= static_idx:
+                    break
+                if kind == _TOP_LEVEL_DYNAMIC_HTTP:
+                    if dyn_prefix and not route_path.startswith(dyn_prefix):
+                        continue
+                    if dyn_target.path_regex.match(route_path):
+                        shadowed_by_dynamic = True
+                        break
+                elif kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
+                    if dyn_prefix and not route_path.startswith(dyn_prefix):
+                        continue
+                    if dyn_target.effective_context.path_regex.match(route_path):
+                        shadowed_by_dynamic = True
+                        break
+                else:
+                    shadowed_by_dynamic = True
+                    break
+            if shadowed_by_dynamic:
+                break
+            if isinstance(static_target, _FlattenedIncludedEntry):
+                target_methods: set[str] | None = (
+                    static_target.effective_context.methods
+                )
+            else:
+                target_methods = static_target.methods
+            if not target_methods:
+                break
+            prior_tuple = tuple(prior_targets)
+            for m in target_methods:
+                key = (route_path, m)
+                if key not in direct_static_http:
+                    direct_static_http[key] = (
+                        static_target,
+                        is_api_route,
+                        built_regex,
+                        prior_tuple,
+                    )
+            prior_targets.append(static_target)
     compacted_dynamic = (
         _compact_flattened_dynamic_candidates(dynamic_candidates)
         if has_flattened_included
@@ -6378,6 +6476,7 @@ def _build_app_dispatch_state(
         mutation_version=mutation_version,
         has_flattened_included=has_flattened_included,
         static_http_routes=static_http_routes,
+        direct_static_http=direct_static_http,
         dynamic_candidates=compacted_dynamic,
         non_http_candidates=tuple(non_http_candidates),
         starlette_route_guards=tuple(starlette_route_guards),
@@ -7000,11 +7099,32 @@ class APIRouter(routing.Router):
             and routing.WebSocketRoute.matches
             is _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
         )
-        state = (
-            self._get_app_dispatch_state(routes)
-            if (use_fast_api_route and use_fast_starlette_route and not has_eff_ctx)
-            else None
-        )
+        if use_fast_api_route and use_fast_starlette_route and not has_eff_ctx:
+            cached_state = self._app_dispatch_state
+            if (
+                cached_state is not None
+                and cached_state.routes_obj is routes
+                and cached_state.version == self._routes_version
+                and cached_state.mutation_version == _route_mutation_version
+                and (
+                    not cached_state.has_flattened_included
+                    or cached_state.global_version == _global_routes_version
+                )
+            ):
+                guards = cached_state.starlette_route_guards
+                if not guards:
+                    state: _AppDispatchState | None = cached_state
+                else:
+                    for sr, built_rx in guards:
+                        if sr.path_regex is not built_rx or "matches" in sr.__dict__:
+                            state = self._get_app_dispatch_state(routes)
+                            break
+                    else:
+                        state = cached_state
+            else:
+                state = self._get_app_dispatch_state(routes)
+        else:
+            state = None
         if (
             state is not None
             and state.has_flattened_included
@@ -7016,14 +7136,174 @@ class APIRouter(routing.Router):
         previous_match_plan: Any = _SCOPE_MISSING
         partial: tuple[BaseRoute, Scope] | None = None
         selected: tuple[BaseRoute, Scope] | None = None
+        selected_is_full = False
         selected_flat: tuple[_FlattenedIncludedEntry, Scope | None, bool] | None = None
         fallback_to_linear = False
         try:
             if state is not None and scope_type == "http":
                 if "path" in scope and "method" in scope:
-                    route_path = get_route_path(scope)
+                    if (
+                        _CAN_FAST_GET_ROUTE_PATH
+                        and get_route_path is _DEFAULT_GET_ROUTE_PATH
+                        and not ("root_path" in scope and scope["root_path"])
+                    ):
+                        route_path: str = scope["path"]
+                    else:
+                        route_path = get_route_path(scope)
+                    method: str = scope["method"]
+                    direct = state.direct_static_http.get((route_path, method))
+                    if direct is not None:
+                        (
+                            direct_target,
+                            direct_is_api,
+                            direct_built_regex,
+                            direct_priors,
+                        ) = direct
+                        direct_ok = True
+                        if direct_priors:
+                            for prior_target in direct_priors:
+                                if isinstance(prior_target, _FlattenedIncludedEntry):
+                                    if (
+                                        "matches"
+                                        in prior_target.original_route.__dict__
+                                    ):
+                                        direct_ok = False
+                                        break
+                                    prior_methods: set[str] | None = (
+                                        prior_target.effective_context.methods
+                                    )
+                                else:
+                                    if "matches" in prior_target.__dict__:
+                                        direct_ok = False
+                                        break
+                                    prior_methods = prior_target.methods
+                                if not prior_methods or method in prior_methods:
+                                    direct_ok = False
+                                    break
+                        if direct_ok:
+                            if isinstance(direct_target, _FlattenedIncludedEntry):
+                                flat_entry = direct_target
+                                orig_route = flat_entry.original_route
+                                eff_ctx = flat_entry.effective_context
+                                flat_methods = eff_ctx.methods
+                                if (
+                                    "matches" not in orig_route.__dict__
+                                    and flat_methods
+                                    and method in flat_methods
+                                ):
+                                    if flat_entry.form_limits_chain:
+                                        for lim in flat_entry.form_limits_chain:
+                                            _apply_router_form_limits(scope, lim)
+                                    existing_params = (
+                                        scope["path_params"]
+                                        if "path_params" in scope
+                                        else None
+                                    )
+                                    scope["endpoint"] = eff_ctx.endpoint
+                                    scope["path_params"] = (
+                                        dict(existing_params) if existing_params else {}
+                                    )
+                                    scope["route"] = orig_route
+                                    if (
+                                        "fastapi.telemetry" in scope
+                                        and scope["fastapi.telemetry"] is not None
+                                    ):
+                                        _route_selected(
+                                            scope=scope,
+                                            path=getattr(
+                                                eff_ctx.starlette_route,
+                                                "path_format",
+                                                None,
+                                            )
+                                            or eff_ctx.path_format,
+                                            mount=False,
+                                        )
+                                    cur_fastapi_scope: Any = (
+                                        scope[_FASTAPI_SCOPE_KEY]
+                                        if _FASTAPI_SCOPE_KEY in scope
+                                        else _SCOPE_MISSING
+                                    )
+                                    if type(cur_fastapi_scope) is dict:
+                                        cur_fastapi_scope[
+                                            _FASTAPI_INCLUDED_ROUTER_KEY
+                                        ] = flat_entry.owner_router
+                                        cur_fastapi_scope[
+                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                                        ] = eff_ctx
+                                    elif cur_fastapi_scope is _SCOPE_MISSING:
+                                        scope[_FASTAPI_SCOPE_KEY] = {
+                                            _FASTAPI_INCLUDED_ROUTER_KEY: (
+                                                flat_entry.owner_router
+                                            ),
+                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: (
+                                                eff_ctx
+                                            ),
+                                        }
+                                    else:
+                                        fastapi_scope = _get_fastapi_scope(scope)
+                                        fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
+                                            flat_entry.owner_router
+                                        )
+                                        fastapi_scope[
+                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                                        ] = eff_ctx
+                                    if (
+                                        type(orig_route) is APIRoute
+                                        and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
+                                        and "handle" not in orig_route.__dict__
+                                    ):
+                                        eff_app = eff_ctx._app
+                                        if eff_app is None:
+                                            eff_app = eff_ctx.app
+                                        assert eff_app is not None
+                                        await eff_app(scope, receive, send)
+                                        return
+                                    await orig_route.handle(scope, receive, send)
+                                    return
+                            else:
+                                top_route = direct_target
+                                top_methods = top_route.methods
+                                if (
+                                    "matches" not in top_route.__dict__
+                                    and top_route.path_regex is direct_built_regex
+                                    and top_methods
+                                    and method in top_methods
+                                ):
+                                    existing_params = (
+                                        scope["path_params"]
+                                        if "path_params" in scope
+                                        else None
+                                    )
+                                    scope["endpoint"] = top_route.endpoint
+                                    scope["path_params"] = (
+                                        dict(existing_params) if existing_params else {}
+                                    )
+                                    if direct_is_api:
+                                        scope["route"] = top_route
+                                    if (
+                                        "fastapi.telemetry" in scope
+                                        and scope["fastapi.telemetry"] is not None
+                                    ):
+                                        _route_selected(
+                                            scope=scope,
+                                            path=getattr(
+                                                top_route, "path_format", None
+                                            ),
+                                            mount=False,
+                                        )
+                                    if (
+                                        direct_is_api
+                                        and type(top_route) is APIRoute
+                                        and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
+                                        and routing.Route.handle
+                                        is _DEFAULT_STARLETTE_ROUTE_HANDLE
+                                        and "handle" not in top_route.__dict__
+                                    ):
+                                        await top_route.app(scope, receive, send)
+                                        return
+                                    await top_route.handle(scope, receive, send)
+                                    return
                     if "\n" not in route_path:
-                        method: str = scope["method"]
                         best_full_idx: int | None = None
                         best_full_route: routing.Route | None = None
                         best_full_flat: _FlattenedIncludedEntry | None = None
@@ -7223,6 +7503,10 @@ class APIRouter(routing.Router):
 
                                 if match == Match.FULL:
                                     selected = (dyn_route, child_scope)
+                                    selected_is_full = (
+                                        kind == _TOP_LEVEL_DYNAMIC_HTTP
+                                        and "matches" not in dyn_route.__dict__
+                                    )
                                     break
                                 if match == Match.PARTIAL and dyn_partial is None:
                                     dyn_partial = (
@@ -7248,6 +7532,7 @@ class APIRouter(routing.Router):
                                             best_full_is_api,
                                         ),
                                     )
+                                    selected_is_full = True
                                 elif dyn_partial is not None and (
                                     best_partial_idx is None
                                     or dyn_partial[0] < best_partial_idx
@@ -7411,6 +7696,16 @@ class APIRouter(routing.Router):
                         path=getattr(route, "path_format", None),
                         mount=isinstance(route, routing.Mount),
                     )
+                if (
+                    selected_is_full
+                    and type(route) is APIRoute
+                    and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
+                    and routing.Route.handle is _DEFAULT_STARLETTE_ROUTE_HANDLE
+                    and "handle" not in route.__dict__
+                    and "matches" not in route.__dict__
+                ):
+                    await route.app(scope, receive, send)
+                    return
                 await route.handle(scope, receive, send)
                 return
         finally:
