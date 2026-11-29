@@ -810,6 +810,7 @@ async def serialize_response(
         return await run_in_threadpool(jsonable_encoder, response_content)
 
 
+_DEFAULT_SERIALIZE_RESPONSE = serialize_response
 _STREAM_END = object()
 
 
@@ -1360,6 +1361,9 @@ async def run_endpoint_function(
         )
 
 
+_DEFAULT_RUN_ENDPOINT_FUNCTION = run_endpoint_function
+
+
 def _invoke_with_kwargs(call: Callable[..., Any], kwargs: dict[str, Any], /) -> Any:
     return call(**kwargs)
 
@@ -1426,6 +1430,12 @@ def get_request_handler(
     # json.dumps() step.
     use_dump_json = response_field is not None and isinstance(
         response_class, DefaultPlaceholder
+    )
+    default_status_code = status_code if status_code else None
+    skip_static_body_allowed_check = (
+        use_dump_json or actual_response_class is JSONResponse
+    ) and is_body_allowed_for_status_code(
+        default_status_code if default_status_code is not None else 200
     )
 
     # Shared serializer for stream items (JSONL and SSE).
@@ -1962,34 +1972,64 @@ def get_request_handler(
                 if solved_result._response is not None:
                     response.headers.raw.extend(solved_result._response.headers.raw)
             else:
-                raw_response = await run_endpoint_function(
-                    dependant=dependant,
-                    values=solved_result.values,
-                    is_coroutine=is_coroutine,
-                )
+                if (
+                    is_coroutine
+                    and not _telemetry_api._active_telemetry_count
+                    and run_endpoint_function is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                ):
+                    endpoint_values = solved_result.values
+                    raw_response = (
+                        await dependant.call(**endpoint_values)
+                        if endpoint_values
+                        else await dependant.call()
+                    )
+                else:
+                    raw_response = await run_endpoint_function(
+                        dependant=dependant,
+                        values=solved_result.values,
+                        is_coroutine=is_coroutine,
+                    )
                 if isinstance(raw_response, Response):
                     if raw_response.background is None:
                         raw_response.background = solved_result.background_tasks
                     response = raw_response
                 else:
-                    response_args = _build_response_args(
-                        status_code=status_code, solved_result=solved_result
-                    )
                     if _telemetry_api._active_telemetry_count:
                         with _operation(name="serialization", function=dependant.call):
                             try:
-                                content = await serialize_response(
-                                    field=response_field,
-                                    response_content=raw_response,
-                                    include=response_model_include,
-                                    exclude=response_model_exclude,
-                                    by_alias=response_model_by_alias,
-                                    exclude_unset=response_model_exclude_unset,
-                                    exclude_defaults=response_model_exclude_defaults,
-                                    exclude_none=response_model_exclude_none,
-                                    is_coroutine=is_coroutine,
-                                    dump_json=use_dump_json,
-                                )
+                                if (
+                                    is_coroutine
+                                    and serialize_response
+                                    is _DEFAULT_SERIALIZE_RESPONSE
+                                ):
+                                    if response_field is not None:
+                                        content = _validate_and_serialize_response(
+                                            field=response_field,
+                                            response_content=raw_response,
+                                            include=response_model_include,
+                                            exclude=response_model_exclude,
+                                            by_alias=response_model_by_alias,
+                                            exclude_unset=response_model_exclude_unset,
+                                            exclude_defaults=response_model_exclude_defaults,
+                                            exclude_none=response_model_exclude_none,
+                                            endpoint_ctx=None,
+                                            dump_json=use_dump_json,
+                                        )
+                                    else:
+                                        content = jsonable_encoder(raw_response)
+                                else:
+                                    content = await serialize_response(
+                                        field=response_field,
+                                        response_content=raw_response,
+                                        include=response_model_include,
+                                        exclude=response_model_exclude,
+                                        by_alias=response_model_by_alias,
+                                        exclude_unset=response_model_exclude_unset,
+                                        exclude_defaults=response_model_exclude_defaults,
+                                        exclude_none=response_model_exclude_none,
+                                        is_coroutine=is_coroutine,
+                                        dump_json=use_dump_json,
+                                    )
                             except ResponseValidationError as exc:
                                 if not exc.endpoint_ctx:
                                     raise ResponseValidationError(
@@ -2002,18 +2042,38 @@ def get_request_handler(
                                 raise
                     else:
                         try:
-                            content = await serialize_response(
-                                field=response_field,
-                                response_content=raw_response,
-                                include=response_model_include,
-                                exclude=response_model_exclude,
-                                by_alias=response_model_by_alias,
-                                exclude_unset=response_model_exclude_unset,
-                                exclude_defaults=response_model_exclude_defaults,
-                                exclude_none=response_model_exclude_none,
-                                is_coroutine=is_coroutine,
-                                dump_json=use_dump_json,
-                            )
+                            if (
+                                is_coroutine
+                                and serialize_response is _DEFAULT_SERIALIZE_RESPONSE
+                            ):
+                                if response_field is not None:
+                                    content = _validate_and_serialize_response(
+                                        field=response_field,
+                                        response_content=raw_response,
+                                        include=response_model_include,
+                                        exclude=response_model_exclude,
+                                        by_alias=response_model_by_alias,
+                                        exclude_unset=response_model_exclude_unset,
+                                        exclude_defaults=response_model_exclude_defaults,
+                                        exclude_none=response_model_exclude_none,
+                                        endpoint_ctx=None,
+                                        dump_json=use_dump_json,
+                                    )
+                                else:
+                                    content = jsonable_encoder(raw_response)
+                            else:
+                                content = await serialize_response(
+                                    field=response_field,
+                                    response_content=raw_response,
+                                    include=response_model_include,
+                                    exclude=response_model_exclude,
+                                    by_alias=response_model_by_alias,
+                                    exclude_unset=response_model_exclude_unset,
+                                    exclude_defaults=response_model_exclude_defaults,
+                                    exclude_none=response_model_exclude_none,
+                                    is_coroutine=is_coroutine,
+                                    dump_json=use_dump_json,
+                                )
                         except ResponseValidationError as exc:
                             if not exc.endpoint_ctx:
                                 raise ResponseValidationError(
@@ -2024,18 +2084,56 @@ def get_request_handler(
                                     ),
                                 ) from None
                             raise
-                    if use_dump_json:
-                        response = Response(
-                            content=content,
-                            media_type="application/json",
-                            **response_args,
-                        )
+                    dep_response = solved_result._response
+                    if dep_response is None:
+                        if use_dump_json:
+                            if default_status_code is not None:
+                                response = Response(
+                                    content=content,
+                                    media_type="application/json",
+                                    status_code=default_status_code,
+                                    background=solved_result.background_tasks,
+                                )
+                            else:
+                                response = Response(
+                                    content=content,
+                                    media_type="application/json",
+                                    background=solved_result.background_tasks,
+                                )
+                        else:
+                            if default_status_code is not None:
+                                response = actual_response_class(
+                                    content,
+                                    status_code=default_status_code,
+                                    background=solved_result.background_tasks,
+                                )
+                            else:
+                                response = actual_response_class(
+                                    content,
+                                    background=solved_result.background_tasks,
+                                )
+                        if (
+                            not skip_static_body_allowed_check
+                            and not is_body_allowed_for_status_code(
+                                response.status_code
+                            )
+                        ):
+                            response.body = b""
                     else:
-                        response = actual_response_class(content, **response_args)
-                    if not is_body_allowed_for_status_code(response.status_code):
-                        response.body = b""
-                    if solved_result._response is not None:
-                        response.headers.raw.extend(solved_result._response.headers.raw)
+                        response_args = _build_response_args(
+                            status_code=status_code, solved_result=solved_result
+                        )
+                        if use_dump_json:
+                            response = Response(
+                                content=content,
+                                media_type="application/json",
+                                **response_args,
+                            )
+                        else:
+                            response = actual_response_class(content, **response_args)
+                        if not is_body_allowed_for_status_code(response.status_code):
+                            response.body = b""
+                        response.headers.raw.extend(dep_response.headers.raw)
         if errors:
             validation_error = RequestValidationError(
                 errors,
