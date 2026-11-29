@@ -1,4 +1,4 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 01:54 Milestone (PR #32 Merged `832d03f` — `5,984 passed`, SSE `_serialize_sse_item` `1.94×`, 200-Route Calls Down to `216,667` [`6.57×` vs `49dee75`]!)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 02:36 Milestone (PR #33 Merged `c5575ed` — `5,988 passed`, SSE 100-event Stream `-33.6%` [`1.51×`], JSONL 100-item Stream `-23.9%` [`1.31×`]!)
 
 ## PR #9 – PR #32 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入）** — `5,640 passed`，`diff-reviewer` `APPROVE`，`SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零。
@@ -71,6 +71,9 @@
 - **PR #32（`832d03f`，SSE `format_sse_event` / `ServerSentEvent(BaseModel)` 直接字节拼帧 + `_serialize_stream_data` 直调 `TypeAdapter`）**：**✅ 可以并（已合入）** — [sse.py](file:///D:/oss-labs/fastapi/fastapi/sse.py) 扩展 `format_sse_event()` 单行快路径覆盖全部 `event`/`id` 组合（零列表分配、零 `_split_sse_lines`/`_check_*` 调用），[routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 对未篡改 `BaseModel` 在 `ServerSentEvent` 中直接 `to_json()` 字节拼帧消除 `bytes→str→bytes` 往返（同时守卫普通对象 SSE 的 `format_sse_event` monkeypatch），并在 `_serialize_stream_data()` 直调 `ta.validator.validate_python` + `ta.serializer.to_json` 省去每条 JSONL/SSE 项 4 层封装帧：
   - **10,000 条流式事件 + 200 路由真实 `uvicorn` `cProfile` 验收**：SSE `_serialize_sse_item` cumtime **`0.138s → 0.071s`（`1.94×`，`-48.6%`）**、`_run_async_sse` **`-25.3%`**、`format_sse_event` 跌出 Top-12、调用数 **`-130,000`**；JSONL `_AsyncGeneratorStreamRunner._run` **`-14.6%`**；200 路由真实 `uvicorn` 整机调用数再创新低 **`216,667`（较 PR #7 `316,522` 降 `-31.5%`，较 `49dee75` 累计少 `6.57×`！）**，Peak RSS **`88.90 MiB`**，冷 `/openapi.json` **`87.6 ms`（`1.65×` vs PR #7）**；
   - +3 条红→绿单测（[test_pr32_sse_and_stream_serialization_fast_path.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr32_sse_and_stream_serialization_fast_path.py)），全量 **`5,984 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` **`VERDICT: APPROVE`**！
+- **PR #33（`c5575ed`，消除异步 SSE 稳态保活定时器/多余事件循环 tick 与 JSONL 逐 chunk AnyIO `sniffio` 探测开销）**：**✅ 可以并（已合入）** — [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 在 `_AsyncSSEChannel` 新增 `_producer_woken` 标记、module 级 `_yield_once()`（等价 `asyncio.tasks.__sleep0`）与 `_on_sse_timeout()`/`_SSE_KEEPALIVE` 哨兵（消除稳态 `call_later`/`timer.cancel`/`_on_timeout` 闭包/`asyncio.sleep(0)`/`typing.cast` 并将事件循环 tick 从 `1.54 → 1.06/event`），同时在 `_AsyncGeneratorStreamRunner` 新增严格启动期+热路径守卫的 `WeakKeyDictionary.data` + `weakref.ref(task)` 内联取消作用域快查（零逐 chunk `sniffio.current_async_library` / `get_async_backend` 调用，零强引用环，完整保留 `CancelScope` / `shield` / monkeypatch 回退与 `aclose()` 清理）：
+  - **100 req × 100 chunk 实测收益**：`W10_sse_async_stream_100` **`2,386.29 → 1,583.41 µs/req`（`1.51×`，`-33.6%`，`-77,400` calls）**；`W9_jsonl_async_stream_100` **`1,943.21 → 1,478.85 µs/req`（`1.31×`，`-23.9%`，`-50,500` calls）**；
+  - +4 条红→绿单测（[test_pr33_streaming_loop_and_checkpoint_fast_path.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr33_streaming_loop_and_checkpoint_fast_path.py)），全量 **`5,988 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 复审 **`VERDICT: APPROVE`**！
 
 ## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：
@@ -91,7 +94,7 @@
 | `diamond_depth10_security` | `409.18 -> 0.90 ms` (**455.7×**) | `2,048 -> 22` | `8,280.90 -> 30.60 µs` (**270.6×**) | — |
 | `diamond_depth8_uploadfile` | `93.42 -> 0.39 ms` (**240.8×**) | `512 -> 18` | `296,010.55 -> 401.35 µs` (**737.5×**) | — |
 
-- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#32 连续 18 个小块全部 `APPROVE` 落地**（`5,984 passed`，200 路由真实 `uvicorn` 整机调用数创历史新低 **`216,667`** [`6.57×` 少于 `49dee75`]，SSE `_serialize_sse_item` `1.94×`、分页 Query `1.55×`、`Query(BaseModel)` `1.63×`、WebSocket 分发 `2.12×`、Form `4.55×`）；只读调研子代理正分析下一批最深瓶颈（异步流式逐 chunk `checkpoint_if_cancelled` / Future 调度、`Header(BaseModel)` 单遍扫描、Cookie/422 热路径），出结论后先锁行为再推进 PR #33。
+- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#33 连续 19 个小块全部 `APPROVE` 落地**（`5,988 passed`，SSE 100 事件流 `-33.6%` / JSONL 100 条流 `-23.9%`）；PR #26–#32 增量只读审计已完成（OpenAPI / Streaming / Memory 全部 CLEAN，DI/Routing 检出 3 项精准小缺陷：P1 `File()` `list[bytes] | bytes` union、P2 `dep_models.contextmanager` 缓存失效、P3 `_RouterIncludeContext` `delattr` 后重赋值），立即单块红→绿修清，随后切入 **PR #34（直接 `Request._receive()` 读取 JSON 请求体 + 快速 422 响应编码）** 与 **PR #35（`Header(BaseModel)` 单遍扫描 + 快速 Cookie 解析）**。
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
