@@ -71,6 +71,7 @@ from fastapi.dependencies.models import (
     _is_async_gen_callable,
     _is_coroutine_callable,
     _is_gen_callable,
+    _ScopeTrackedList,
 )
 from fastapi.dependencies.utils import (
     SolvedDependency,
@@ -2864,10 +2865,9 @@ class _EffectiveRouteContext:
                             router_deps_have_body = True
             effective_dependant = copy.copy(route.dependant)
             effective_dependant.path = context.path_format
-            effective_dependant.dependencies = [
-                *prepended_deps,
-                *route.dependant.dependencies,
-            ]
+            effective_dependant.dependencies = _ScopeTrackedList(
+                (*prepended_deps, *route.dependant.dependencies)
+            )
             context.dependant = effective_dependant
             if router_deps_have_body:
                 body_params = _get_flat_body_params(effective_dependant)

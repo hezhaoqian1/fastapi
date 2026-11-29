@@ -1329,7 +1329,7 @@ async def _solve_dependant(
                         call=exec_call,
                         name=sub_dependant.name,
                         own_oauth_scopes=None,
-                        parent_oauth_scopes=list(deduped_scopes),
+                        parent_oauth_scopes=_ScopeTrackedList(deduped_scopes),
                         scope=sub_dependant.scope,
                         concurrency=sub_dependant.concurrency,
                     )
@@ -2643,6 +2643,8 @@ async def _execute_compiled_plan(
     uses_scopes_cache: _UsesScopesCache | None,
 ) -> SolvedDependency:
     steps = plan.steps
+    plan_version = plan.plan_version
+    has_untracked = bool(plan.untracked_lists)
     slots: list[Any] = [None] * len(steps)
     dependency_cache: dict[DependencyCacheKey, Any] = {}
     cleanup_scope: CancelScope | None = None
@@ -2864,8 +2866,8 @@ async def _execute_compiled_plan(
                 dependency_overrides_provider
                 and dependency_overrides_provider.dependency_overrides is not overrides
             )
-            or plan.plan_version != _dep_models._DEPENDANT_PLAN_VERSION
-            or (plan.untracked_lists and not _plan_is_valid(plan))
+            or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
+            or (has_untracked and not _plan_is_valid(plan))
         ):
             return await _resume_from_plan_bailout(
                 request=request,
@@ -3033,7 +3035,11 @@ async def solve_dependencies(
             uses_scopes_cache=_uses_scopes_cache,
         )
         cached_plan = root_rt.solve_plan
-        if isinstance(cached_plan, _CompiledSolvePlan) and _plan_is_valid(cached_plan):
+        if (
+            isinstance(cached_plan, _CompiledSolvePlan)
+            and cached_plan.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
+            and (not cached_plan.untracked_lists or _plan_is_valid(cached_plan))
+        ):
             return await _execute_compiled_plan(
                 plan=cached_plan,
                 request=request,
