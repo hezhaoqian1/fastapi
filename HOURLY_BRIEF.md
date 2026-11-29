@@ -1,4 +1,4 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 02:36 Milestone (PR #33 Merged `c5575ed` — `5,988 passed`, SSE 100-event Stream `-33.6%` [`1.51×`], JSONL 100-item Stream `-23.9%` [`1.31×`]!)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 02:57 Milestone (Audit-7 Compat Fix `a423aca` + PR #33 `c5575ed` — `5,991 passed`, 0 Open Audit Findings!)
 
 ## PR #9 – PR #32 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入）** — `5,640 passed`，`diff-reviewer` `APPROVE`，`SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零。
@@ -74,6 +74,7 @@
 - **PR #33（`c5575ed`，消除异步 SSE 稳态保活定时器/多余事件循环 tick 与 JSONL 逐 chunk AnyIO `sniffio` 探测开销）**：**✅ 可以并（已合入）** — [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 在 `_AsyncSSEChannel` 新增 `_producer_woken` 标记、module 级 `_yield_once()`（等价 `asyncio.tasks.__sleep0`）与 `_on_sse_timeout()`/`_SSE_KEEPALIVE` 哨兵（消除稳态 `call_later`/`timer.cancel`/`_on_timeout` 闭包/`asyncio.sleep(0)`/`typing.cast` 并将事件循环 tick 从 `1.54 → 1.06/event`），同时在 `_AsyncGeneratorStreamRunner` 新增严格启动期+热路径守卫的 `WeakKeyDictionary.data` + `weakref.ref(task)` 内联取消作用域快查（零逐 chunk `sniffio.current_async_library` / `get_async_backend` 调用，零强引用环，完整保留 `CancelScope` / `shield` / monkeypatch 回退与 `aclose()` 清理）：
   - **100 req × 100 chunk 实测收益**：`W10_sse_async_stream_100` **`2,386.29 → 1,583.41 µs/req`（`1.51×`，`-33.6%`，`-77,400` calls）**；`W9_jsonl_async_stream_100` **`1,943.21 → 1,478.85 µs/req`（`1.31×`，`-23.9%`，`-50,500` calls）**；
   - +4 条红→绿单测（[test_pr33_streaming_loop_and_checkpoint_fast_path.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr33_streaming_loop_and_checkpoint_fast_path.py)），全量 **`5,988 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 复审 **`VERDICT: APPROVE`**！
+- **Audit-7 增量审计修复（`a423aca`，PR #26–#32 独立只读审计 3 项实锤缺陷 100% 清零）**：**✅ 可以并（已合入）** — 严格 3/3 先红测再修：修 `P1`（[dependencies/utils.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py) 去除 `is_bytes_seq_file` 互斥条件，恢复 `list[bytes] | bytes = File()` 直接/可选/Form `BaseModel` 返回 200）、修 `P2`（[dependencies/models.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/models.py) + `utils.py` 新增 `sync_cm_decorator` 校验与对称复用，消除 `dep_models.contextmanager` 双包与解绑残留）、修 `P3`（[routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) `_RouterIncludeContext.__post_init__` `_initialized` 标记捕获 `delattr` 后重赋值），+3 条回归单测（[test_audit7_pr28_pr29_compat_fixes.py](file:///D:/oss-labs/fastapi/tests/lab/test_audit7_pr28_pr29_compat_fixes.py)），全量 **`5,991 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 首轮 **`VERDICT: APPROVE`**！
 
 ## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：
@@ -94,7 +95,7 @@
 | `diamond_depth10_security` | `409.18 -> 0.90 ms` (**455.7×**) | `2,048 -> 22` | `8,280.90 -> 30.60 µs` (**270.6×**) | — |
 | `diamond_depth8_uploadfile` | `93.42 -> 0.39 ms` (**240.8×**) | `512 -> 18` | `296,010.55 -> 401.35 µs` (**737.5×**) | — |
 
-- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#33 连续 19 个小块全部 `APPROVE` 落地**（`5,988 passed`，SSE 100 事件流 `-33.6%` / JSONL 100 条流 `-23.9%`）；PR #26–#32 增量只读审计已完成（OpenAPI / Streaming / Memory 全部 CLEAN，DI/Routing 检出 3 项精准小缺陷：P1 `File()` `list[bytes] | bytes` union、P2 `dep_models.contextmanager` 缓存失效、P3 `_RouterIncludeContext` `delattr` 后重赋值），立即单块红→绿修清，随后切入 **PR #34（直接 `Request._receive()` 读取 JSON 请求体 + 快速 422 响应编码）** 与 **PR #35（`Header(BaseModel)` 单遍扫描 + 快速 Cookie 解析）**。
+- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#33 + Audit-7 连续 20 个小块全部 `APPROVE` 落地**（`5,991 passed`，全四维审计 0 遗留缺陷）；立即切入 **PR #34（`routing.py` 直接 `Request._receive()` 读取 JSON/bytes 请求体彻底消除每 POST 的 `Request.stream()` asyncgen 与 `_weakrefset.add` + `exception_handlers.py` 预构 `JSONEncoder` 快速 422 编码）**，随后推进 **PR #35（`Header(BaseModel)` 单遍扫描 + 快速 Cookie 解析）**。
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
