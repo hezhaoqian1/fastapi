@@ -231,12 +231,11 @@ class APIKeyHeader(APIKeyBase):
             description=description,
             auto_error=auto_error,
         )
-        self._header_key_name: str = name
-        self._header_key_bytes: bytes | None
+        self._header_key_cache: tuple[str, bytes | None]
         try:
-            self._header_key_bytes = name.lower().encode("latin-1")
+            self._header_key_cache = (name, name.lower().encode("latin-1"))
         except UnicodeEncodeError:
-            self._header_key_bytes = None
+            self._header_key_cache = (name, None)
 
     async def __call__(self, request: HTTPConnection) -> str | None:
         api_key = _get_api_key_header_value(self, request)
@@ -247,18 +246,15 @@ def _get_api_key_header_value(
     scheme: APIKeyHeader, request: HTTPConnection
 ) -> str | None:
     name = scheme.model.name
-    if (
-        name == scheme.__dict__.get("_header_key_name")
-        and (key_bytes := scheme.__dict__.get("_header_key_bytes")) is not None
-    ):
-        return _get_header_value_fast(request, key_bytes, name)
+    cached = scheme.__dict__.get("_header_key_cache")
+    if cached is not None and cached[0] == name and cached[1] is not None:
+        return _get_header_value_fast(request, cached[1], name)
     if type(name) is str:
         try:
             key_bytes = name.lower().encode("latin-1")
         except UnicodeEncodeError:
             return request.headers.get(name)
-        scheme._header_key_name = name
-        scheme._header_key_bytes = key_bytes
+        scheme._header_key_cache = (name, key_bytes)
         return _get_header_value_fast(request, key_bytes, name)
     return request.headers.get(name)
 

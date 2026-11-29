@@ -86,10 +86,8 @@ from fastapi.dependencies.models import (
 )
 from fastapi.exceptions import DependencyScopeError, FastAPIError
 from fastapi.logger import logger
-from fastapi.security import api_key as _sec_api_key
 from fastapi.security import http as _sec_http
 from fastapi.security import oauth2 as _sec_oauth2
-from fastapi.security import open_id_connect_url as _sec_oidc
 from fastapi.security.api_key import (
     APIKeyBase,
     APIKeyCookie,
@@ -2547,7 +2545,7 @@ def _solve_fast_http_bearer(
             or cls.__call__ is not spec.expected_call
             or _SEC_HTTP_NS["get_authorization_scheme_param"]
             is not _DEFAULT_GET_AUTH_SCHEME_PARAM
-            or _sec_http.HTTPAuthorizationCredentials
+            or _SEC_HTTP_NS["HTTPAuthorizationCredentials"]
             is not _DEFAULT_HTTP_AUTH_CREDENTIALS
         ):
             return False, None
@@ -2583,7 +2581,6 @@ def _solve_fast_api_key_header(
         or cls.__call__ is not spec.expected_call
         or "check_api_key" in s_dict
         or cls.check_api_key is not _DEFAULT_API_KEY_CHECK
-        or _sec_api_key.APIKeyBase is not APIKeyBase
     ):
         return False, None
     api_key = _get_api_key_header_value(scheme, request)
@@ -2606,7 +2603,6 @@ def _solve_fast_api_key_cookie(
         or cls.__call__ is not spec.expected_call
         or "check_api_key" in s_dict
         or cls.check_api_key is not _DEFAULT_API_KEY_CHECK
-        or _sec_api_key.APIKeyBase is not APIKeyBase
     ):
         return False, None
     api_key = _get_cookies_fast(request).get(scheme.model.name)
@@ -2629,7 +2625,6 @@ def _solve_fast_api_key_query(
         or cls.__call__ is not spec.expected_call
         or "check_api_key" in s_dict
         or cls.check_api_key is not _DEFAULT_API_KEY_CHECK
-        or _sec_api_key.APIKeyBase is not APIKeyBase
     ):
         return False, None
     api_key = _get_query_param_value_fast(request, scheme.model.name)
@@ -2652,7 +2647,8 @@ def _solve_fast_http_basic(
             or cls.__call__ is not spec.expected_call
             or _SEC_HTTP_NS["get_authorization_scheme_param"]
             is not _DEFAULT_GET_AUTH_SCHEME_PARAM
-            or _sec_http.HTTPBasicCredentials is not _DEFAULT_HTTP_BASIC_CREDENTIALS
+            or _SEC_HTTP_NS["HTTPBasicCredentials"]
+            is not _DEFAULT_HTTP_BASIC_CREDENTIALS
             or _SEC_HTTP_NS["b64decode"] is not _DEFAULT_B64DECODE
         ):
             return False, None
@@ -2690,7 +2686,6 @@ def _solve_fast_raw_auth_header(
         type(scheme) is not cls
         or "__call__" in scheme.__dict__
         or cls.__call__ is not spec.expected_call
-        or (cls is OpenIdConnect and _sec_oidc.OpenIdConnect is not OpenIdConnect)
     ):
         return False, None
     authorization = _get_header_value_fast(
@@ -2715,7 +2710,7 @@ def _solve_fast_http_digest(
             or cls.__call__ is not spec.expected_call
             or _SEC_HTTP_NS["get_authorization_scheme_param"]
             is not _DEFAULT_GET_AUTH_SCHEME_PARAM
-            or _sec_http.HTTPAuthorizationCredentials
+            or _SEC_HTTP_NS["HTTPAuthorizationCredentials"]
             is not _DEFAULT_HTTP_AUTH_CREDENTIALS
         ):
             return False, None
@@ -2751,7 +2746,7 @@ def _solve_fast_http_base(
             or cls.__call__ is not spec.expected_call
             or _SEC_HTTP_NS["get_authorization_scheme_param"]
             is not _DEFAULT_GET_AUTH_SCHEME_PARAM
-            or _sec_http.HTTPAuthorizationCredentials
+            or _SEC_HTTP_NS["HTTPAuthorizationCredentials"]
             is not _DEFAULT_HTTP_AUTH_CREDENTIALS
         ):
             return False, None

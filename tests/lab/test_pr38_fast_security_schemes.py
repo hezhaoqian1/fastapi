@@ -9,6 +9,7 @@ from typing import Annotated, Any
 import fastapi.security.api_key as sec_api_key
 import fastapi.security.http as sec_http
 import fastapi.security.oauth2 as sec_oauth2
+import fastapi.security.open_id_connect_url as sec_oidc
 import pytest
 import starlette.datastructures as starlette_ds
 import starlette.requests as starlette_req
@@ -756,3 +757,36 @@ def test_security_subclasses_overrides_and_monkeypatch_parity(
         ).json() == {"u": "u", "p": "p"}
         assert len(b64_hits) == 1
         monkeypatch.undo()
+
+        # Audit-9 P2: deleting module globals (APIKeyBase, OpenIdConnect,
+        # HTTPAuthorizationCredentials) must not raise AttributeError from fast guards.
+        monkeypatch.delattr(sec_api_key, "APIKeyBase")
+        assert client.get("/ah", headers={"X-Key": "k"}).json() == {"k": "k"}
+        assert client.get("/ac", headers={"Cookie": "ck=v"}).json() == {"k": "v"}
+        assert client.get("/aq?qk=v").json() == {"k": "v"}
+        monkeypatch.undo()
+
+        oidc_ep = OpenIdConnect(openIdConnectUrl="/.well-known/oidc")
+        app_oidc = FastAPI()
+
+        @app_oidc.get("/oidc")
+        async def ep_oidc(t: Annotated[str, Depends(oidc_ep)]) -> dict[str, str]:
+            return {"t": t}
+
+        with TestClient(app_oidc) as oidc_client:
+            assert oidc_client.get(
+                "/oidc", headers={"Authorization": "Bearer o1"}
+            ).json() == {"t": "Bearer o1"}
+            monkeypatch.delattr(sec_oidc, "OpenIdConnect")
+            assert oidc_client.get(
+                "/oidc", headers={"Authorization": "Bearer o2"}
+            ).json() == {"t": "Bearer o2"}
+            monkeypatch.undo()
+
+        monkeypatch.delattr(sec_http, "HTTPAuthorizationCredentials")
+        with pytest.raises(NameError):
+            client.get("/b", headers={"Authorization": "Bearer t"})
+        monkeypatch.undo()
+
+        # Audit-9 P3: APIKeyHeader caches (name, key_bytes) atomically as a single tuple.
+        assert getattr(api_hdr, "_header_key_cache", None) == ("X-Key", b"x-key")
