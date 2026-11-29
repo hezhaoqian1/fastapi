@@ -1226,22 +1226,23 @@ class _AsyncSSEChannel:
 
     async def __anext__(self) -> bytes:
         if self._buf_has_item:
-            item = self._buf_item
-            assert item is not None
-            self._buf_item = None
-            self._buf_has_item = False
-            space = self._space_waiter
-            if space is not None:
-                self._space_waiter = None
-                if not space.done():
-                    space.set_result(None)
             # Yield once to the asyncio event loop so disconnect listeners and
-            # pending Task.cancel() scopes fire before returning buffered items.
+            # pending Task.cancel() scopes fire before popping/returning buffered items.
             await asyncio.sleep(0)
             if self._recv_closed:
                 await checkpoint_if_cancelled()
                 raise StopAsyncIteration
-            return item
+            if self._buf_has_item:
+                item = self._buf_item
+                assert item is not None
+                self._buf_item = None
+                self._buf_has_item = False
+                space = self._space_waiter
+                if space is not None:
+                    self._space_waiter = None
+                    if not space.done():
+                        space.set_result(None)
+                return item
         if self._recv_closed:
             await checkpoint_if_cancelled()
             raise StopAsyncIteration
@@ -3479,6 +3480,7 @@ class _CandidatesState:
     candidates: list["_EffectiveRouteContext | _IncludedRouter"]
     static_http_routes: dict[str, list[tuple[int, "_EffectiveRouteContext"]]]
     dynamic_candidates: list[_DynamicCandidateEntry]
+    non_http_candidates: tuple["_EffectiveRouteContext | _IncludedRouter", ...]
     version: int
     global_version: int
     mutation_version: int = 0
@@ -3696,6 +3698,7 @@ class _IncludedRouter(BaseRoute):
                         candidates=state.candidates,
                         static_http_routes=state.static_http_routes,
                         dynamic_candidates=state.dynamic_candidates,
+                        non_http_candidates=state.non_http_candidates,
                         version=state.version,
                         global_version=global_version,
                         mutation_version=mutation_version,
@@ -3709,6 +3712,7 @@ class _IncludedRouter(BaseRoute):
             effective_candidates: list[_EffectiveRouteContext | _IncludedRouter] = []
             static_http_routes: dict[str, list[tuple[int, _EffectiveRouteContext]]] = {}
             dynamic_candidates: list[_DynamicCandidateEntry] = []
+            non_http_candidates: list[_EffectiveRouteContext | _IncludedRouter] = []
             for route in orig_router.routes:
                 if isinstance(route, _IncludedRouter):
                     child_context = self.include_context.combine(route.include_context)
@@ -3719,6 +3723,7 @@ class _IncludedRouter(BaseRoute):
                     idx = len(effective_candidates)
                     effective_candidates.append(child_branch)
                     dynamic_candidates.append((idx, child_branch, "", False))
+                    non_http_candidates.append(child_branch)
                     continue
                 route_context = self._build_effective_context(
                     route,
@@ -3772,10 +3777,12 @@ class _IncludedRouter(BaseRoute):
                             )
                     else:
                         dynamic_candidates.append((idx, route_context, "", False))
+                        non_http_candidates.append(route_context)
             new_state = _CandidatesState(
                 candidates=effective_candidates,
                 static_http_routes=static_http_routes,
                 dynamic_candidates=dynamic_candidates,
+                non_http_candidates=tuple(non_http_candidates),
                 version=routes_version,
                 global_version=global_version,
                 mutation_version=mutation_version,
@@ -4050,7 +4057,12 @@ class _IncludedRouter(BaseRoute):
             partial: tuple[Scope, BaseRoute, _EffectiveRouteContext | None] | None = (
                 None
             )
-            for candidate in state.candidates:
+            cand_iterable: Sequence[_EffectiveRouteContext | _IncludedRouter] = (
+                state.non_http_candidates
+                if (scope_type != "http" and use_fast_api_route)
+                else state.candidates
+            )
+            for candidate in cand_iterable:
                 if isinstance(candidate, _IncludedRouter):
                     if use_fast_router:
                         child_prefix = candidate._get_static_prefix()
@@ -4844,13 +4856,13 @@ def _try_flatten_included_router_http(
     parent_form_limits: tuple[_FormLimits, ...],
     seen_router_ids: set[int],
     flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]],
-) -> bool:
+) -> tuple[bool, bool]:
     if (
         type(inc) is not _IncludedRouter
         or "matches" in inc.__dict__
         or "handle" in inc.__dict__
     ):
-        return False
+        return False, False
     orig_router = inc.original_router
     if (
         type(orig_router) is not APIRouter
@@ -4859,16 +4871,16 @@ def _try_flatten_included_router_http(
         or type(orig_router)._get_routes_version is not _DEFAULT_GET_ROUTES_VERSION
         or "_get_routes_version" in orig_router.__dict__
     ):
-        return False
+        return False, False
     orig_routes = orig_router.routes
     if (
         type(orig_routes) is not _TrackedRouteList
         or orig_routes._router_ref() is not orig_router
     ):
-        return False
+        return False, False
     orig_id = id(orig_router)
     if orig_id in seen_router_ids:
-        return False
+        return False, False
     seen_router_ids.add(orig_id)
     try:
         cand_state = inc._get_candidates_state()
@@ -4876,19 +4888,24 @@ def _try_flatten_included_router_http(
         chain_limits = (
             (*parent_form_limits, inc_limits) if inc_limits else parent_form_limits
         )
+        has_ws = False
         for cand in cand_state.candidates:
             if isinstance(cand, _IncludedRouter):
-                if not _try_flatten_included_router_http(
+                child_ok, child_has_ws = _try_flatten_included_router_http(
                     cand, chain_limits, seen_router_ids, flat_items
-                ):
-                    return False
+                )
+                if not child_ok:
+                    return False, False
+                if child_has_ws:
+                    has_ws = True
                 continue
             orig_route = cand.original_route
             orig_type = type(orig_route)
             if orig_type is APIWebSocketRoute and "matches" not in orig_route.__dict__:
+                has_ws = True
                 continue
             if orig_type is not APIRoute or "matches" in orig_route.__dict__:
-                return False
+                return False, False
             route_path = cand.path
             path_regex = cand.path_regex
             entry = _FlattenedIncludedEntry(
@@ -4925,7 +4942,7 @@ def _try_flatten_included_router_http(
                             route_path if brace_idx == -1 else route_path[:brace_idx]
                         )
                 flat_items.append((False, dyn_prefix, entry))
-        return True
+        return True, has_ws
     finally:
         seen_router_ids.remove(orig_id)
 
@@ -5125,11 +5142,15 @@ def _build_app_dispatch_state(
                 )
             continue
 
-        non_http_candidates.append(route)
         if isinstance(route, _IncludedRouter):
             flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]] = []
-            if _try_flatten_included_router_http(route, (), set(), flat_items):
+            flattened_ok, flattened_has_ws = _try_flatten_included_router_http(
+                route, (), set(), flat_items
+            )
+            if flattened_ok:
                 has_flattened_included = True
+                if flattened_has_ws:
+                    non_http_candidates.append(route)
                 for is_static, path_or_prefix, flat_entry in flat_items:
                     idx = next_idx
                     next_idx += 1
@@ -5149,12 +5170,14 @@ def _build_app_dispatch_state(
                             )
                         )
                 continue
+            non_http_candidates.append(route)
             idx = next_idx
             next_idx += 1
             dynamic_candidates.append(
                 (idx, route, _TOP_LEVEL_INCLUDED_ROUTER, "", False, None)
             )
         else:
+            non_http_candidates.append(route)
             idx = next_idx
             next_idx += 1
             dynamic_candidates.append((idx, route, _TOP_LEVEL_OTHER, "", False, None))
