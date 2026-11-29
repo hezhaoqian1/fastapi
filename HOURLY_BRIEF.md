@@ -1,6 +1,6 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 00:08 Milestone (PR #29 Merged `eb08568` — `5,975 passed`, Form `request_body_to_args` `4.55×`, Calls `-43.5%`!)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 00:27 Milestone (PR #30 Merged `814861f` — `5,978 passed`, WebSocket Dispatch `2.12×`, `_IncludedRouter._match` `8.25×`!)
 
-## PR #9 – PR #29 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
+## PR #9 – PR #30 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入）** — `5,640 passed`，`diff-reviewer` `APPROVE`，`SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零。
 - **PR #10（`9b09db2`，顶层 `APIRouter.app()` 分发表 + `astack` 退出清理）**：**✅ 可以并（已合入）** — `5,657 passed`，15,840 次差分 fuzz 0 偏差，`diff-reviewer` `APPROVE`，`contextlib.py:486` 打出 `tracemalloc` Top-10，`APIRouter.app()` 打出 `cProfile` Top-15。
 - **PR #11（`ce7719c`，P0/P1/P2 流式/SSE 断连死锁与取消竞态修复）**：**✅ 可以并（已合入）** — 修复 **F1/F2 P0 死锁**、**F3 P1 同步流竞态**、**F8a/F8b P2 启动前取消泄漏** 及 7 项并发边界（+37 零 sleep 单测），`5,694 passed`，`diff-reviewer` `APPROVE`。
@@ -62,6 +62,9 @@
 - **PR #29（`eb08568`，缓存 Form/Body `ModelField` 元数据并消除 `request_body_to_args` 冗余分析与死路径）**：**✅ 可以并（已合入）** — [dependencies/utils.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py) 扩展 slotted `_ParamFieldMeta` 预计算 `body_aliases`/`form_models`/`is_file`/`is_bytes_file`/`is_bytes_seq_file`/`is_form_not_model`/`is_nullable_form_model`（零全局缓存、零强引用环），短路 `_get_multidict_value` 跳过非空 `str`/`list` 的 `_is_empty_file_input()`，并在 `request_body_to_args` / `_extract_form_model` 消除每请求 8× `_get_form_models`、8× `_get_param_aliases`、16× `typing.get_origin`、死路径 `_get_multidict_extras` 及非字节文件场景的异步/同步生成器帧（完整保留 `bytes`/`list[bytes]` `File` 预读顺序与重复字段名两阶段语义）：
   - **4 字段 `POST /login` 实测**：`request_body_to_args` cumtime **`0.100s → 0.022s`（`4.55×`，`-78%`）**，总调用数 **`323,001 → 182,501`（`-43.5%`）**，`isinstance` **`75,000 → 16,500`（`-78%`）**，端到端延迟 **`150.25 → 129.12 µs/req`（`-14.1%`）**；
   - +3 条红→绿单测（[test_pr29_form_body_fast_extraction.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr29_form_body_fast_extraction.py)），全量 **`5,975 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 首轮 **`VERDICT: APPROVE`**！
+- **PR #30（`814861f`，WebSocket 路由匹配跳过纯 HTTP `APIRoute`/子树 + `_AsyncSSEChannel.__anext__` 先取消后弹栈）**：**✅ 可以并（已合入）** — [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 在 `_CandidatesState` 新增 `non_http_candidates` 排除未修改的精确 `APIRoute`（`APIRoute.__setattr__` 自动失效 + `use_fast_api_route` 守卫），并让 `_try_flatten_included_router_http` 返回 `(flattened_ok, flattened_has_ws)` 从而在 `_AppDispatchState.non_http_candidates` 中跳过纯 HTTP `_IncludedRouter` 子树（`_global_routes_version` + `_route_mutation_version` 自动失效）；同时修复四维审计 P3 `Defect 3.2`（`_AsyncSSEChannel.__anext__` 先 `await asyncio.sleep(0)` 检测取消再弹 `_buf_item` 与唤醒 `_space_waiter`）：
+  - **WebSocket 连接+DI 实测（7 HTTP + 1 WS）**：端到端延迟 **`89.71 → 42.39 µs/req`（`2.12×`，`-52.7%`）**，`_IncludedRouter._match` **`0.033s → 0.004s`（`8.25×`）**，总调用数 **`99,301 → 59,401`（`-40.2%`）**，`_match_api_route_via_scope` **`2,100 → 0`**；
+  - +3 条红→绿单测（[test_pr30_websocket_dispatch_and_sse_cancel.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr30_websocket_dispatch_and_sse_cancel.py)），全量 **`5,978 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 首轮 **`VERDICT: APPROVE`**！
 
 ## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：
@@ -82,7 +85,7 @@
 | `diamond_depth10_security` | `409.18 -> 0.90 ms` (**455.7×**) | `2,048 -> 22` | `8,280.90 -> 30.60 µs` (**270.6×**) | — |
 | `diamond_depth8_uploadfile` | `93.42 -> 0.39 ms` (**240.8×**) | `512 -> 18` | `296,010.55 -> 401.35 µs` (**737.5×**) | — |
 
-- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#29 连续 15 个小块全部 `APPROVE` 落地**（`5,975 passed`，Form `request_body_to_args` 提速 `4.55×`、调用 `-43.5%`）；四维只读深度审计收官（DI/OpenAPI/Streaming/Memory 0 泄漏/0 回归），正推进下一真实热点 **PR #30**（WebSocket 路由匹配跳过纯 HTTP `APIRoute` + `_AsyncSSEChannel.__anext__` 先取消后弹栈 P3 修复）。
+- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#30 连续 16 个小块全部 `APPROVE` 落地**（`5,978 passed`，WebSocket 分发实测提速 `2.12×`、`_IncludedRouter._match` `8.25×`、Form `request_body_to_args` `4.55×`）；正推进下一高频 REST 热点 **PR #31**（非空 Query 字符串零 `parse_qsl` 快速解析 + 编译态标量 Query/Header 提取，主攻 `W1` 多参数分页列表与 `W2` `Query(BaseModel)`）。
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
