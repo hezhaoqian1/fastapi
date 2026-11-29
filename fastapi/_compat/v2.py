@@ -318,6 +318,28 @@ def asdict(field_info: FieldInfo) -> dict[str, Any]:
 _BARE_TYPE_ADAPTER_ATTR = "_fastapi_bare_type_adapter"
 _bare_model_type_adapter_lock = threading.Lock()
 
+
+class _BareTypeAdapterCacheEntry:
+    __slots__ = ("schema", "adapter")
+
+    def __init__(self, schema: Any, adapter: TypeAdapter[Any]) -> None:
+        self.schema = schema
+        self.adapter = adapter
+
+
+def _has_user_bare_adapter_attr(model_cls: type[BaseModel]) -> bool:
+    if _BARE_TYPE_ADAPTER_ATTR in getattr(model_cls, "__private_attributes__", ()):
+        return True
+    if _BARE_TYPE_ADAPTER_ATTR in getattr(model_cls, "model_fields", ()):
+        return True
+    for base in model_cls.__mro__:
+        if _BARE_TYPE_ADAPTER_ATTR in base.__dict__ and not isinstance(
+            base.__dict__[_BARE_TYPE_ADAPTER_ATTR], _BareTypeAdapterCacheEntry
+        ):
+            return True
+    return False
+
+
 _SCALAR_TYPE_ADAPTER_CACHE_MAXSIZE = 2048
 _scalar_type_adapter_cache: OrderedDict[Any, TypeAdapter[Any]] = OrderedDict()
 _scalar_type_adapter_lock = threading.Lock()
@@ -675,11 +697,10 @@ class ModelField:
             model_cls, current_schema = cacheable
             cached = model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
             if (
-                isinstance(cached, tuple)
-                and len(cached) == 2
-                and cached[0] is current_schema
+                isinstance(cached, _BareTypeAdapterCacheEntry)
+                and cached.schema is current_schema
             ):
-                self._type_adapter: TypeAdapter[Any] = cached[1]
+                self._type_adapter: TypeAdapter[Any] = cached.adapter
                 return
         scalar_cache_key = (
             None
@@ -734,22 +755,28 @@ class ModelField:
         if cacheable is not None:
             model_cls, current_schema = cacheable
             with _bare_model_type_adapter_lock:
-                existing = model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
                 if (
-                    isinstance(existing, tuple)
-                    and len(existing) == 2
-                    and existing[0] is current_schema
+                    not _has_user_bare_adapter_attr(model_cls)
+                    and getattr(model_cls, "__pydantic_core_schema__", None)
+                    is current_schema
                 ):
-                    self._type_adapter = existing[1]
-                else:
-                    try:
-                        type.__setattr__(
-                            model_cls,
-                            _BARE_TYPE_ADAPTER_ATTR,
-                            (current_schema, self._type_adapter),
-                        )
-                    except (TypeError, AttributeError):
-                        pass
+                    existing = model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
+                    if (
+                        isinstance(existing, _BareTypeAdapterCacheEntry)
+                        and existing.schema is current_schema
+                    ):
+                        self._type_adapter = existing.adapter
+                    else:
+                        try:
+                            type.__setattr__(
+                                model_cls,
+                                _BARE_TYPE_ADAPTER_ATTR,
+                                _BareTypeAdapterCacheEntry(
+                                    current_schema, self._type_adapter
+                                ),
+                            )
+                        except (TypeError, AttributeError):
+                            pass
         elif (
             scalar_cache_key is not None
             and getattr(self._type_adapter, "pydantic_complete", False) is True

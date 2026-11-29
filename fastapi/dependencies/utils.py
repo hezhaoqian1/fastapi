@@ -1289,7 +1289,7 @@ async def _solve_dependant(
                 )
                 raw_cache_key = use_sub_rt.cache_key
                 scopes_for_cache = raw_cache_key[1] or orig_rt.cache_key[1]
-                computed_scope = orig_rt.cache_key[2] or raw_cache_key[2]
+                computed_scope = orig_rt.cache_key[2]
                 sub_dependant_cache_key = (
                     sub_dependant.call,
                     scopes_for_cache,

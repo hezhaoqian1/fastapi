@@ -1304,9 +1304,12 @@ def test_red_to_green_f4_override_cache_key_scope_dedup_reverse_and_function_sco
     try:
         r2 = client.get("/f4-plain-overridden-by-yield")
         assert r2.status_code == 200
-        assert r2.json() == {"same": True, "open_during_stream": True}
-        assert yield_ovr_calls == 1
-        assert yield_ovr_events == ["enter", "exit"]
+        # Matches upstream 05e6df7 (_get_cache_key uses sub_dependant's own computed_scope:
+        # "" for Depends(plain_dep) vs "request" for Depends(plain_dep, scope="request")),
+        # while the yield override still exits cleanly after streaming completes.
+        assert r2.json() == {"same": False, "open_during_stream": True}
+        assert yield_ovr_calls == 2
+        assert yield_ovr_events == ["enter", "enter", "exit", "exit"]
     finally:
         app.dependency_overrides.clear()
 

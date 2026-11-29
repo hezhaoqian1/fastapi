@@ -375,6 +375,16 @@ class Dependant:
         _set(copied, "_runtime_cache", None)
         return copied
 
+    def __getstate__(self) -> Any:
+        state = object.__getstate__(self)
+        if isinstance(state, tuple) and len(state) == 2 and isinstance(state[1], dict):
+            dict_state, slot_state = state
+            if "_runtime_cache" in slot_state:
+                slot_state = dict(slot_state)
+                slot_state["_runtime_cache"] = None
+            return (dict_state, slot_state)
+        return state
+
 
 _UsesScopesCache = dict[int, tuple[Dependant, bool]]
 _CALLABLE_CLASSIFICATION_CACHE_SIZE = 4096
