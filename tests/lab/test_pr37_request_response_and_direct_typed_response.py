@@ -131,13 +131,13 @@ def test_request_response_and_typed_response_eliminate_wrapper_frames() -> None:
         if "_compat" in filename and funcname == "serialize_json":
             counts["mf_serialize_json"] += nc
 
-    # Full app still invokes ExceptionMiddleware's wrap_app_handling_exceptions once
-    # per request (50), while request_response's second wrap_app_handling_exceptions
-    # (previously 50 -> 100 total), init_headers, Starlette.__call__, and ModelField
-    # validate/serialize_json wrappers all drop to 0.
+    # PR #37 eliminated request_response's wrap_app_handling_exceptions, init_headers,
+    # Starlette.__call__, and ModelField validate/serialize_json wrappers; PR #42
+    # also eliminates ExceptionMiddleware's outer wrap_app_handling_exceptions on
+    # default FastAPI apps, so all wrapper counts drop to 0.
     assert counts == {
-        "wrap_app": 50,
-        "wrapped_app": 50,
+        "wrap_app": 0,
+        "wrapped_app": 0,
         "init_headers": 0,
         "starlette_call": 0,
         "mf_validate": 0,
