@@ -2,19 +2,21 @@
 
 > Maintained by Coordinator (Main Thread). Updated continuously as subagents complete rounds, PRs land, and discoveries accumulate.
 
-## 1. Active Persistent Subagent Roles (`2026-11-29 01:49+08:00`)
+## 1. Active Persistent Subagent Roles (`2026-11-29 16:43+08:00`)
 
 > **PERSISTENT-PER-ROLE RULE**: Keep **one persistent session per role** and reuse it via `send_message` continuously (NEVER replace just to "refresh state" — re-reading the codebase is pure waste). Replace a role's session ONLY when: (1) its context window is nearly full, (2) it produces zero useful output for 2 consecutive rounds, or (3) the role's track is completely finished and switching tracks. Write a handoff entry to `MEMORY.md` ONLY when actually replacing a session — not on every round.
 
 | Active Role | Type | Active `conversationId` | Current Track & Scope |
 | :--- | :--- | :--- | :--- |
-| **Investigator** | `DeepInvestigator` | `5c11b707-cbea-4001-a926-61c0d70e59f7` | **ACTIVE TRACK**: OpenAPI 3.1 Schema Parity & Large-App `TypeAdapter` / Cold-OpenAPI Compilation Overhead (`fastapi/_compat/v2.py`, `fastapi/openapi/utils.py`, completed PR #15 blueprint + uncovered new P2 bug F8 alongside F7) |
-| **Coder** | `DeepCoder` | `4b4f7094-4c6e-4ca7-a1ec-cf40ef959bb7` | Landed PR #14 (`76e8509`, $O(|V|)$ observed-key override tracking + $O(1)$ cycle check, `5,755 passed`); persistent Coder continuing to PR #15 (`fastapi/_compat/v2.py` scalar/container `TypeAdapter` LRU + `get_definitions()` dedup) |
-| **Diff Reviewer** | `diff-reviewer` | `37e05bc5-b2ad-49d6-a0a5-20cdf576324c` | Pre-commit single-pass read-only diff review (`VERDICT: APPROVE` on PR #11, #12, #13, #14; caught `dict`-subclass `.get()` bug on PR #14!); continuing reuse on PR #15 |
+| **Runtime-Track Coder** | `DeepCoder` | `86bbbc50-d859-40f5-96fe-6f0f8212c933` | **ACTIVE TRACK (200-Route Runtime Perf)**: Implementing **PR #18** (General Composable Compiled DI Execution Plan + `_DirectAsyncGenCM` + `_AsyncCleanupScopeEntry` + unified bailout) on `70ad9e7` against the 71-test S1–S10 lock (`b804560`). |
+| **Round-5 Quality Auditor** | `DeepInvestigator` | `c5ba2a48-f3c5-4089-91d1-3684a666fadf` | Strictly read-only Round-5 Deep Quality & Hazard Audit across PR #10/#11/#14–#17 + `b1abb32` (Layer 1 finalizing). |
+| **Diff Reviewer** | `diff-reviewer` | `37e05bc5-b2ad-49d6-a0a5-20cdf576324c` | Pre-commit read-only diff review (`APPROVE` on PR #11–#17 + Round-4 Quality Fixes #1 & #2; ~420K tokens — rotate cleanly at PR #18 review if near context limit). |
 
 ### Retired Sessions Archive (Do NOT Revive)
 | Retired Slot | Former Name | Former `conversationId` | Handoff State |
 | :--- | :--- | :--- | :--- |
+| **OpenAPI & Audit Coder** | `DeepCoder` | `4b4f7094-4c6e-4ca7-a1ec-cf40ef959bb7` | Track complete: landed PR #14 (`76e8509`), PR #15 (`87e7546`), PR #16 (`cfadcc5`), PR #17 (`612640d`), PR #18 Step 0 S1–S10 lock (`eddb482` + `b804560`, 71 tests), and Round-4 Quality Fixes #1 (`b1abb32`) & #2 (`70ad9e7`, `5,908 passed`). Handed off to `86bbbc50` on track switch to PR #18 runtime optimization. |
+| **OpenAPI & Runtime Investigator** | `DeepInvestigator` | `5c11b707-cbea-4001-a926-61c0d70e59f7` | Track complete: delivered verified blueprints for PR #15, PR #16 (F7/F8), PR #17, and the Layer-1 verified 200-route runtime profile & PR #18 Compiled DI Plan blueprint (catching 8 Layer-0 flaws and confirming steady-state zero memory leaks). |
 | **DI Track Coder** | `DeepCoder` | `333c0f0a-95f7-4d88-9452-19628b32cea8` | Track complete: landed PR #12 (`9a3172c`, runtime DI DAG short-circuit + O(1) F4/F6, `5,709 passed`) and PR #13 (`6def4dc`, startup intra-build `get_dependant()` DAG memoization + `_get_flat_body_params()` dedup, `5,741 passed`). |
 | **DI Track Investigator** | `DeepInvestigator` | `4337cf0b-6e72-452c-8684-5dd67707a4c8` | Track complete: delivered verified blueprints for both PR #12 (runtime DI DAG) and PR #13 (startup DI DAG + 3 Form Union/scalar OpenAPI fixes). |
 | **Former Slot 1** | `fastapi-core-agent` | `c0b452d2-2bbd-4d7e-a026-84d8654779ef` | Completed PR #1–#7 (`d41058d`) and initial PR #8 edits before quota pause. |
@@ -23,7 +25,7 @@
 
 ## 2. Daemon & Environment Notes
 
-- **Heartbeat Daemon**: `62a8b3b2-4531-48fa-8f51-2bda91035b7c/task-2416` (`*/15 * * * *`, `IsDaemon: true`, silent no-op if nothing actionable)
+- **Heartbeat Daemon**: `62a8b3b2-4531-48fa-8f51-2bda91035b7c/task-2913` (`*/15 * * * *`, `IsDaemon: true`, silent no-op if nothing actionable)
 - **Branch**: `ai-lab/fastapi-hardening` (base `05e6df7`, FastAPI `0.165.0`)
 - **Remote Push Rule**: After every Coordinator `git commit`, run `git push github ai-lab/fastapi-hardening` (fork `hezhaoqian1/fastapi`). NEVER force push; NEVER push to `origin`.
 - **Virtual Environment**: `D:\oss-labs\fastapi\venv` (ignored by `.gitignore`; Python `3.13.15`; synced via `uv` with `--no-default-groups --group tests --extra all --frozen`)
