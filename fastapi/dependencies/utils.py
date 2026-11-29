@@ -1036,7 +1036,52 @@ async def _solve_generator(
     return await stack.enter_async_context(cm)
 
 
+_DEFAULT_STARLETTE_RESPONSE = Response
+_DEFAULT_STARLETTE_RESPONSE_INIT: Any = Response.__init__
+_DEFAULT_STARLETTE_RESPONSE_RENDER: Any = Response.render
+_DEFAULT_STARLETTE_RESPONSE_INIT_HEADERS: Any = Response.init_headers
+_DEFAULT_STARLETTE_RESPONSE_HEADERS: Any = Response.headers
+_CAN_FAST_EMPTY_RESPONSE: bool = (
+    isinstance(_DEFAULT_STARLETTE_RESPONSE_INIT, types.FunctionType)
+    and _DEFAULT_STARLETTE_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_STARLETTE_RESPONSE_INIT.__qualname__ == "Response.__init__"
+    and not hasattr(_DEFAULT_STARLETTE_RESPONSE_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_STARLETTE_RESPONSE_RENDER, types.FunctionType)
+    and _DEFAULT_STARLETTE_RESPONSE_RENDER.__module__ == "starlette.responses"
+    and _DEFAULT_STARLETTE_RESPONSE_RENDER.__qualname__ == "Response.render"
+    and not hasattr(_DEFAULT_STARLETTE_RESPONSE_RENDER, "__wrapped__")
+    and isinstance(_DEFAULT_STARLETTE_RESPONSE_INIT_HEADERS, types.FunctionType)
+    and _DEFAULT_STARLETTE_RESPONSE_INIT_HEADERS.__module__ == "starlette.responses"
+    and _DEFAULT_STARLETTE_RESPONSE_INIT_HEADERS.__qualname__ == "Response.init_headers"
+    and not hasattr(_DEFAULT_STARLETTE_RESPONSE_INIT_HEADERS, "__wrapped__")
+    and isinstance(_DEFAULT_STARLETTE_RESPONSE_HEADERS, property)
+    and isinstance(_DEFAULT_STARLETTE_RESPONSE_HEADERS.fget, types.FunctionType)
+    and _DEFAULT_STARLETTE_RESPONSE_HEADERS.fget.__module__ == "starlette.responses"
+    and _DEFAULT_STARLETTE_RESPONSE_HEADERS.fget.__qualname__ == "Response.headers"
+    and not hasattr(_DEFAULT_STARLETTE_RESPONSE_HEADERS.fget, "__wrapped__")
+    and Response.__new__ is object.__new__
+    and Response.media_type is None
+)
+
+
 def _create_empty_response() -> Response:
+    if (
+        _CAN_FAST_EMPTY_RESPONSE
+        and Response is _DEFAULT_STARLETTE_RESPONSE
+        and Response.__new__ is object.__new__
+        and Response.__init__ is _DEFAULT_STARLETTE_RESPONSE_INIT
+        and Response.render is _DEFAULT_STARLETTE_RESPONSE_RENDER
+        and Response.init_headers is _DEFAULT_STARLETTE_RESPONSE_INIT_HEADERS
+        and Response.headers is _DEFAULT_STARLETTE_RESPONSE_HEADERS
+        and Response.media_type is None
+    ):
+        response = _DEFAULT_STARLETTE_RESPONSE.__new__(_DEFAULT_STARLETTE_RESPONSE)
+        status_none: Any = None
+        response.status_code = status_none
+        response.background = None
+        response.body = b""
+        response.raw_headers = []
+        return response
     response = Response()
     del response.headers["content-length"]
     response.status_code = None  # type: ignore

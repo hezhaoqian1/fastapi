@@ -134,6 +134,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import (
+    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
@@ -157,7 +158,7 @@ _SCOPE_MISSING = object()
 _DEFAULT_STARLETTE_REQUEST_JSON: Any = Request.json
 _DEFAULT_STARLETTE_REQUEST_BODY: Any = Request.body
 _DEFAULT_STARLETTE_REQUEST_STREAM: Any = Request.stream
-_DEFAULT_CLIENT_DISCONNECT: Any = ClientDisconnect
+_DEFAULT_CLIENT_DISCONNECT = ClientDisconnect
 _STARLETTE_REQUESTS_NS: dict[str, Any] = (
     _DEFAULT_STARLETTE_REQUEST_BODY.__globals__
     if isinstance(_DEFAULT_STARLETTE_REQUEST_BODY, types.FunctionType)
@@ -195,10 +196,59 @@ _DEFAULT_JSONABLE_ENCODER = jsonable_encoder
 _DEFAULT_JSON_DUMPS = json.dumps
 _DEFAULT_JSON_ENCODER = json.JSONEncoder
 _DEFAULT_JSON_RESPONSE = JSONResponse
+_DEFAULT_STARLETTE_RESPONSE = Response
+_DEFAULT_PLAIN_TEXT_RESPONSE = PlainTextResponse
+_DEFAULT_HTML_RESPONSE = HTMLResponse
 _DEFAULT_RESPONSE_INIT: Any = Response.__init__
+_DEFAULT_STARLETTE_RESPONSE_RENDER: Any = Response.render
+_DEFAULT_STARLETTE_RESPONSE_CALL: Any = Response.__call__
 _DEFAULT_JSON_RESPONSE_INIT: Any = JSONResponse.__init__
 _DEFAULT_JSON_RESPONSE_RENDER: Any = JSONResponse.render
 _DEFAULT_JSON_RESPONSE_INIT_HEADERS: Any = JSONResponse.init_headers
+_DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS: Any = wrap_app_handling_exceptions
+_STARLETTE_EXC_HANDLER_NS: dict[str, Any] = (
+    _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS.__globals__
+    if isinstance(_DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS, types.FunctionType)
+    else {}
+)
+_DEFAULT_LOOKUP_EXCEPTION_HANDLER: Callable[[Any, Exception], Any] | None = (
+    _STARLETTE_EXC_HANDLER_NS.get("_lookup_exception_handler")
+)
+_CAN_FAST_REQUEST_RESPONSE: bool = (
+    isinstance(_DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS, types.FunctionType)
+    and _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS.__module__
+    == "starlette._exception_handler"
+    and _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS.__qualname__
+    == "wrap_app_handling_exceptions"
+    and not hasattr(_DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS, "__wrapped__")
+    and _STARLETTE_EXC_HANDLER_NS.get("__name__") == "starlette._exception_handler"
+    and isinstance(_DEFAULT_LOOKUP_EXCEPTION_HANDLER, types.FunctionType)
+    and _DEFAULT_LOOKUP_EXCEPTION_HANDLER.__module__ == "starlette._exception_handler"
+    and _DEFAULT_LOOKUP_EXCEPTION_HANDLER.__qualname__ == "_lookup_exception_handler"
+    and not hasattr(_DEFAULT_LOOKUP_EXCEPTION_HANDLER, "__wrapped__")
+    and _STARLETTE_EXC_HANDLER_NS.get("HTTPException") is HTTPException
+    and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable") is is_async_callable
+    and _STARLETTE_EXC_HANDLER_NS.get("run_in_threadpool") is run_in_threadpool
+    and isinstance(_DEFAULT_STARLETTE_RESPONSE_CALL, types.FunctionType)
+    and _DEFAULT_STARLETTE_RESPONSE_CALL.__module__ == "starlette.responses"
+    and _DEFAULT_STARLETTE_RESPONSE_CALL.__qualname__ == "Response.__call__"
+    and not hasattr(_DEFAULT_STARLETTE_RESPONSE_CALL, "__wrapped__")
+)
+_CAN_FAST_STARLETTE_RESPONSE: bool = (
+    isinstance(_DEFAULT_RESPONSE_INIT, types.FunctionType)
+    and _DEFAULT_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_INIT.__qualname__ == "Response.__init__"
+    and not hasattr(_DEFAULT_RESPONSE_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_STARLETTE_RESPONSE_RENDER, types.FunctionType)
+    and _DEFAULT_STARLETTE_RESPONSE_RENDER.__module__ == "starlette.responses"
+    and _DEFAULT_STARLETTE_RESPONSE_RENDER.__qualname__ == "Response.render"
+    and not hasattr(_DEFAULT_STARLETTE_RESPONSE_RENDER, "__wrapped__")
+    and isinstance(_DEFAULT_JSON_RESPONSE_INIT_HEADERS, types.FunctionType)
+    and _DEFAULT_JSON_RESPONSE_INIT_HEADERS.__module__ == "starlette.responses"
+    and _DEFAULT_JSON_RESPONSE_INIT_HEADERS.__qualname__ == "Response.init_headers"
+    and not hasattr(_DEFAULT_JSON_RESPONSE_INIT_HEADERS, "__wrapped__")
+    and Response.__new__ is object.__new__
+)
 _STARLETTE_RESPONSES_NS: dict[str, Any] = (
     _DEFAULT_JSON_RESPONSE_RENDER.__globals__
     if isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
@@ -691,118 +741,246 @@ def request_response(
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive, send)
+        lookup_exc_handler = _DEFAULT_LOOKUP_EXCEPTION_HANDLER
+        if (
+            _CAN_FAST_REQUEST_RESPONSE
+            and lookup_exc_handler is not None
+            and wrap_app_handling_exceptions is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
+            and _STARLETTE_EXC_HANDLER_NS.get("HTTPException") is HTTPException
+            and _STARLETTE_EXC_HANDLER_NS.get(
+                "_lookup_exception_handler", _SCOPE_MISSING
+            )
+            is lookup_exc_handler
+            and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable") is is_async_callable
+            and _STARLETTE_EXC_HANDLER_NS.get("run_in_threadpool") is run_in_threadpool
+        ):
+            try:
+                exception_handlers, status_handlers = request.scope[
+                    "starlette.exception_handlers"
+                ]
+            except KeyError:
+                exception_handlers, status_handlers = None, None
+            response_started = False
+            try:
+                previous_inner_astack = scope.get(
+                    "fastapi_inner_astack", _SCOPE_MISSING
+                )
+                response_awaited = False
+                try:
+                    if (
+                        _CAN_FAST_EXIT_EMPTY_ASTACK
+                        and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                        and _DEFAULT_ASYNC_EXIT_STACK.__aenter__
+                        is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+                        and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                        is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                    ):
+                        request_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope["fastapi_inner_astack"] = request_stack
+                        try:
+                            previous_function_astack = scope.get(
+                                "fastapi_function_astack", _SCOPE_MISSING
+                            )
+                            response: Any = _SCOPE_MISSING
+                            try:
+                                function_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                scope["fastapi_function_astack"] = function_stack
+                                try:
+                                    response = await f(request)
+                                except BaseException as exc:
+                                    try:
+                                        fn_has_callbacks = bool(
+                                            function_stack.__dict__["_exit_callbacks"]
+                                        )
+                                    except KeyError:
+                                        fn_has_callbacks = True
+                                    if fn_has_callbacks:
+                                        if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            function_stack,
+                                            type(exc),
+                                            exc,
+                                            exc.__traceback__,
+                                        ):
+                                            raise
+                                    else:
+                                        raise
+                                else:
+                                    try:
+                                        fn_has_callbacks = bool(
+                                            function_stack.__dict__["_exit_callbacks"]
+                                        )
+                                    except KeyError:
+                                        fn_has_callbacks = True
+                                    if fn_has_callbacks:
+                                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            function_stack, None, None, None
+                                        )
+                            finally:
+                                if previous_function_astack is _SCOPE_MISSING:
+                                    scope.pop("fastapi_function_astack", None)
+                                else:
+                                    scope["fastapi_function_astack"] = (
+                                        previous_function_astack
+                                    )
+                            if response is not _SCOPE_MISSING:
+                                resp_type = type(response)
+                                if (
+                                    scope["type"] == "http"
+                                    and (
+                                        resp_type is _DEFAULT_STARLETTE_RESPONSE
+                                        or resp_type is _DEFAULT_JSON_RESPONSE
+                                        or resp_type is _DEFAULT_PLAIN_TEXT_RESPONSE
+                                        or resp_type is _DEFAULT_HTML_RESPONSE
+                                    )
+                                    and resp_type.__call__
+                                    is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                    and "__call__" not in response.__dict__
+                                ):
+                                    start_message: Message = {
+                                        "type": "http.response.start",
+                                        "status": response.status_code,
+                                        "headers": response.raw_headers,
+                                    }
+                                    response_started = True
+                                    await send(start_message)
+                                    await send(
+                                        {
+                                            "type": "http.response.body",
+                                            "body": response.body,
+                                        }
+                                    )
+                                    bg = response.background
+                                    if bg is not None:
+                                        await bg()
+                                else:
 
-        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+                                    async def _sender(message: Message) -> None:
+                                        nonlocal response_started
+                                        if message["type"] == "http.response.start":
+                                            response_started = True
+                                        await send(message)
+
+                                    await response(scope, receive, _sender)
+                                # Continues customization
+                                response_awaited = True
+                        except BaseException as exc:
+                            try:
+                                req_has_callbacks = bool(
+                                    request_stack.__dict__["_exit_callbacks"]
+                                )
+                            except KeyError:
+                                req_has_callbacks = True
+                            if req_has_callbacks:
+                                if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    request_stack, type(exc), exc, exc.__traceback__
+                                ):
+                                    raise
+                            else:
+                                raise
+                        else:
+                            try:
+                                req_has_callbacks = bool(
+                                    request_stack.__dict__["_exit_callbacks"]
+                                )
+                            except KeyError:
+                                req_has_callbacks = True
+                            if req_has_callbacks:
+                                await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    request_stack, None, None, None
+                                )
+                    else:
+                        async with AsyncExitStack() as request_stack:
+                            scope["fastapi_inner_astack"] = request_stack
+                            previous_function_astack = scope.get(
+                                "fastapi_function_astack", _SCOPE_MISSING
+                            )
+                            response = _SCOPE_MISSING
+                            try:
+                                async with AsyncExitStack() as function_stack:
+                                    scope["fastapi_function_astack"] = function_stack
+                                    response = await f(request)
+                            finally:
+                                if previous_function_astack is _SCOPE_MISSING:
+                                    scope.pop("fastapi_function_astack", None)
+                                else:
+                                    scope["fastapi_function_astack"] = (
+                                        previous_function_astack
+                                    )
+                            if response is not _SCOPE_MISSING:
+
+                                async def _sender_fallback(message: Message) -> None:
+                                    nonlocal response_started
+                                    if message["type"] == "http.response.start":
+                                        response_started = True
+                                    await send(message)
+
+                                await response(scope, receive, _sender_fallback)
+                                # Continues customization
+                                response_awaited = True
+                    if not response_awaited:
+                        raise FastAPIError(
+                            "Response not awaited. There's a high chance that the "
+                            "application code is raising an exception and a dependency with yield "
+                            "has a block with a bare except, or a block with except Exception, "
+                            "and is not raising the exception again. Read more about it in the "
+                            "docs: https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#dependencies-with-yield-and-except"
+                        )
+                finally:
+                    if previous_inner_astack is _SCOPE_MISSING:
+                        scope.pop("fastapi_inner_astack", None)
+                    else:
+                        scope["fastapi_inner_astack"] = previous_inner_astack
+            except Exception as exc:
+                handler = None
+                if status_handlers is not None and isinstance(exc, HTTPException):
+                    handler = status_handlers.get(exc.status_code)
+                if handler is None and exception_handlers is not None:
+                    handler = lookup_exc_handler(exception_handlers, exc)
+                if handler is None:
+                    raise exc
+                if response_started:
+                    raise RuntimeError(
+                        "Caught handled exception, but response already started."
+                    ) from exc
+                if is_async_callable(handler):
+                    exc_response = await handler(request, exc)
+                else:
+                    exc_response = await run_in_threadpool(handler, request, exc)
+                if exc_response is not None:
+
+                    async def _exc_sender(message: Message) -> None:
+                        nonlocal response_started
+                        if message["type"] == "http.response.start":
+                            response_started = True
+                        await send(message)
+
+                    await exc_response(scope, receive, _exc_sender)
+            return
+
+        async def inner_app(scope: Scope, receive: Receive, send: Send) -> None:
             # Starts customization
             previous_inner_astack = scope.get("fastapi_inner_astack", _SCOPE_MISSING)
             response_awaited = False
             try:
-                if (
-                    _CAN_FAST_EXIT_EMPTY_ASTACK
-                    and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
-                    and _DEFAULT_ASYNC_EXIT_STACK.__aenter__
-                    is _DEFAULT_ASYNC_EXIT_STACK_AENTER
-                    and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                    is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
-                ):
-                    request_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                async with AsyncExitStack() as request_stack:
                     scope["fastapi_inner_astack"] = request_stack
+                    previous_function_astack = scope.get(
+                        "fastapi_function_astack", _SCOPE_MISSING
+                    )
+                    response: Any = _SCOPE_MISSING
                     try:
-                        previous_function_astack = scope.get(
-                            "fastapi_function_astack", _SCOPE_MISSING
-                        )
-                        response: Any = _SCOPE_MISSING
-                        try:
-                            function_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        async with AsyncExitStack() as function_stack:
                             scope["fastapi_function_astack"] = function_stack
-                            try:
-                                response = await f(request)
-                            except BaseException as exc:
-                                try:
-                                    fn_has_callbacks = bool(
-                                        function_stack.__dict__["_exit_callbacks"]
-                                    )
-                                except KeyError:
-                                    fn_has_callbacks = True
-                                if fn_has_callbacks:
-                                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
-                                        function_stack,
-                                        type(exc),
-                                        exc,
-                                        exc.__traceback__,
-                                    ):
-                                        raise
-                                else:
-                                    raise
-                            else:
-                                try:
-                                    fn_has_callbacks = bool(
-                                        function_stack.__dict__["_exit_callbacks"]
-                                    )
-                                except KeyError:
-                                    fn_has_callbacks = True
-                                if fn_has_callbacks:
-                                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
-                                        function_stack, None, None, None
-                                    )
-                        finally:
-                            if previous_function_astack is _SCOPE_MISSING:
-                                scope.pop("fastapi_function_astack", None)
-                            else:
-                                scope["fastapi_function_astack"] = (
-                                    previous_function_astack
-                                )
-                        if response is not _SCOPE_MISSING:
-                            await response(scope, receive, send)
-                            # Continues customization
-                            response_awaited = True
-                    except BaseException as exc:
-                        try:
-                            req_has_callbacks = bool(
-                                request_stack.__dict__["_exit_callbacks"]
-                            )
-                        except KeyError:
-                            req_has_callbacks = True
-                        if req_has_callbacks:
-                            if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
-                                request_stack, type(exc), exc, exc.__traceback__
-                            ):
-                                raise
+                            response = await f(request)
+                    finally:
+                        if previous_function_astack is _SCOPE_MISSING:
+                            scope.pop("fastapi_function_astack", None)
                         else:
-                            raise
-                    else:
-                        try:
-                            req_has_callbacks = bool(
-                                request_stack.__dict__["_exit_callbacks"]
-                            )
-                        except KeyError:
-                            req_has_callbacks = True
-                        if req_has_callbacks:
-                            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
-                                request_stack, None, None, None
-                            )
-                else:
-                    async with AsyncExitStack() as request_stack:
-                        scope["fastapi_inner_astack"] = request_stack
-                        previous_function_astack = scope.get(
-                            "fastapi_function_astack", _SCOPE_MISSING
-                        )
-                        response = _SCOPE_MISSING
-                        try:
-                            async with AsyncExitStack() as function_stack:
-                                scope["fastapi_function_astack"] = function_stack
-                                response = await f(request)
-                        finally:
-                            if previous_function_astack is _SCOPE_MISSING:
-                                scope.pop("fastapi_function_astack", None)
-                            else:
-                                scope["fastapi_function_astack"] = (
-                                    previous_function_astack
-                                )
-                        if response is not _SCOPE_MISSING:
-                            await response(scope, receive, send)
-                            # Continues customization
-                            response_awaited = True
+                            scope["fastapi_function_astack"] = previous_function_astack
+                    if response is not _SCOPE_MISSING:
+                        await response(scope, receive, send)
+                        # Continues customization
+                        response_awaited = True
                 if not response_awaited:
                     raise FastAPIError(
                         "Response not awaited. There's a high chance that the "
@@ -818,7 +996,7 @@ def request_response(
                     scope["fastapi_inner_astack"] = previous_inner_astack
 
         # Same as in Starlette
-        await wrap_app_handling_exceptions(app, request)(scope, receive, send)
+        await wrap_app_handling_exceptions(inner_app, request)(scope, receive, send)
 
     return app
 
@@ -2214,8 +2392,7 @@ def get_request_handler(
                         elif request._stream_consumed:
                             raise RuntimeError("Stream consumed")
                         else:
-                            receive = request._receive
-                            message = await receive()
+                            message = await request._receive()
                             msg_type = message["type"]
                             if msg_type == "http.request" and not message.get(
                                 "more_body", False
@@ -2236,15 +2413,14 @@ def get_request_handler(
                                         chunk = message.get("body", b"")
                                         if not message.get("more_body", False):
                                             request._stream_consumed = True
-                                            if chunk:
-                                                chunks.append(chunk)
-                                            break
                                         if chunk:
                                             chunks.append(chunk)
                                     elif msg_type == "http.disconnect":
                                         request._is_disconnected = True
-                                        raise ClientDisconnect()
-                                    message = await receive()
+                                        raise _DEFAULT_CLIENT_DISCONNECT()
+                                    if request._stream_consumed:
+                                        break
+                                    message = await request._receive()
                                     msg_type = message["type"]
                                 body_bytes = b"".join(chunks)
                                 req_dict["_body"] = body_bytes
@@ -2923,18 +3099,79 @@ def get_request_handler(
                                     is _DEFAULT_SERIALIZE_RESPONSE
                                 ):
                                     if response_field is not None:
-                                        content = _validate_and_serialize_response(
-                                            field=response_field,
-                                            response_content=raw_response,
-                                            include=response_model_include,
-                                            exclude=response_model_exclude,
-                                            by_alias=response_model_by_alias,
-                                            exclude_unset=response_model_exclude_unset,
-                                            exclude_defaults=response_model_exclude_defaults,
-                                            exclude_none=response_model_exclude_none,
-                                            endpoint_ctx=None,
-                                            dump_json=use_dump_json,
-                                        )
+                                        if (
+                                            use_dump_json
+                                            and _CAN_FAST_STREAM_ITEM_FIELD
+                                            and type(response_field) is ModelField
+                                            and ModelField.validate
+                                            is _DEFAULT_MODEL_FIELD_VALIDATE
+                                            and ModelField.serialize_json
+                                            is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
+                                            and "validate"
+                                            not in response_field.__dict__
+                                            and "serialize_json"
+                                            not in response_field.__dict__
+                                            and type(response_field._type_adapter)
+                                            is TypeAdapter
+                                            and TypeAdapter.validate_python
+                                            is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                                            and TypeAdapter.dump_json
+                                            is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
+                                            and "validate_python"
+                                            not in response_field._type_adapter.__dict__
+                                            and "dump_json"
+                                            not in response_field._type_adapter.__dict__
+                                        ):
+                                            ta = response_field._type_adapter
+                                            resp_errors: list[dict[str, Any]] | None = (
+                                                None
+                                            )
+                                            try:
+                                                validated_resp = (
+                                                    ta.validator.validate_python(
+                                                        raw_response,
+                                                        from_attributes=True,
+                                                    )
+                                                )
+                                            except ValidationError as exc:
+                                                resp_errors = (
+                                                    _regenerate_error_with_loc(
+                                                        errors=exc.errors(
+                                                            include_url=False
+                                                        ),
+                                                        loc_prefix=_RESPONSE_LOC,
+                                                    )
+                                                )
+                                            if resp_errors is not None:
+                                                raise ResponseValidationError(
+                                                    errors=resp_errors,
+                                                    body=raw_response,
+                                                    endpoint_ctx=_get_request_endpoint_context(
+                                                        dependant, request
+                                                    ),
+                                                )
+                                            content = ta.serializer.to_json(
+                                                validated_resp,
+                                                include=response_model_include,
+                                                exclude=response_model_exclude,
+                                                by_alias=response_model_by_alias,
+                                                exclude_unset=response_model_exclude_unset,
+                                                exclude_defaults=response_model_exclude_defaults,
+                                                exclude_none=response_model_exclude_none,
+                                            )
+                                        else:
+                                            content = _validate_and_serialize_response(
+                                                field=response_field,
+                                                response_content=raw_response,
+                                                include=response_model_include,
+                                                exclude=response_model_exclude,
+                                                by_alias=response_model_by_alias,
+                                                exclude_unset=response_model_exclude_unset,
+                                                exclude_defaults=response_model_exclude_defaults,
+                                                exclude_none=response_model_exclude_none,
+                                                endpoint_ctx=None,
+                                                dump_json=use_dump_json,
+                                            )
                                     else:
                                         content = jsonable_encoder(raw_response)
                                 else:
@@ -2981,7 +3218,38 @@ def get_request_handler(
                         response = fast_resp
                     elif dep_response is None:
                         if use_dump_json:
-                            if default_status_code is not None:
+                            if (
+                                skip_static_body_allowed_check
+                                and _CAN_FAST_STARLETTE_RESPONSE
+                                and Response is _DEFAULT_STARLETTE_RESPONSE
+                                and Response.__new__ is object.__new__
+                                and Response.__init__ is _DEFAULT_RESPONSE_INIT
+                                and Response.render
+                                is _DEFAULT_STARLETTE_RESPONSE_RENDER
+                                and Response.init_headers
+                                is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                and type(content) is bytes
+                            ):
+                                fast_plain = _DEFAULT_STARLETTE_RESPONSE.__new__(
+                                    _DEFAULT_STARLETTE_RESPONSE
+                                )
+                                fast_plain.status_code = (
+                                    default_status_code
+                                    if default_status_code is not None
+                                    else 200
+                                )
+                                fast_plain.media_type = "application/json"
+                                fast_plain.background = solved_result.background_tasks
+                                fast_plain.body = content
+                                fast_plain.raw_headers = [
+                                    (
+                                        b"content-length",
+                                        str(len(content)).encode("latin-1"),
+                                    ),
+                                    (b"content-type", b"application/json"),
+                                ]
+                                response = fast_plain
+                            elif default_status_code is not None:
                                 response = Response(
                                     content=content,
                                     media_type="application/json",

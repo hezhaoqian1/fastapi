@@ -1,4 +1,5 @@
 import os
+import types
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from enum import Enum
@@ -49,6 +50,14 @@ from starlette.types import ASGIApp, ExceptionHandler, Lifespan, Receive, Scope,
 from typing_extensions import deprecated
 
 AppType = TypeVar("AppType", bound="FastAPI")
+
+_DEFAULT_STARLETTE_CALL: Any = Starlette.__call__
+_CAN_FAST_STARLETTE_CALL: bool = (
+    isinstance(_DEFAULT_STARLETTE_CALL, types.FunctionType)
+    and _DEFAULT_STARLETTE_CALL.__module__ == "starlette.applications"
+    and _DEFAULT_STARLETTE_CALL.__qualname__ == "Starlette.__call__"
+    and not hasattr(_DEFAULT_STARLETTE_CALL, "__wrapped__")
+)
 
 
 class FastAPI(Starlette):
@@ -1224,6 +1233,18 @@ class FastAPI(Starlette):
             or "fastapi.telemetry" in scope
             or not self._native_telemetry.enabled()
         ):
+            if (
+                _CAN_FAST_STARLETTE_CALL
+                and type(self) is FastAPI
+                and Starlette.__call__ is _DEFAULT_STARLETTE_CALL
+            ):
+                scope["app"] = self
+                middleware_stack = self.middleware_stack
+                if middleware_stack is None:
+                    middleware_stack = self.build_middleware_stack()
+                    self.middleware_stack = middleware_stack
+                await middleware_stack(scope, receive, send)
+                return
             await super().__call__(scope, receive, send)
             return
         if self.middleware_stack is None:

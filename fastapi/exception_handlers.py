@@ -18,6 +18,7 @@ _VALIDATION_JSON_ENCODE = json.JSONEncoder(
     separators=(",", ":"),
 ).encode
 _DEFAULT_JSON_DUMPS = json.dumps
+_DEFAULT_JSON_ENCODER = json.JSONEncoder
 _DEFAULT_JSON_RESPONSE = JSONResponse
 _DEFAULT_RESPONSE_INIT: Any = Response.__init__
 _DEFAULT_JSON_RESPONSE_INIT: Any = JSONResponse.__init__
@@ -164,6 +165,7 @@ async def request_validation_exception_handler(
         and JSONResponse.charset == "utf-8"
         and _STARLETTE_RESPONSES_NS.get("json") is json
         and json.dumps is _DEFAULT_JSON_DUMPS
+        and json.JSONEncoder is _DEFAULT_JSON_ENCODER
         and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
     ):
         detail = (
