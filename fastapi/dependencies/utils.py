@@ -1,9 +1,10 @@
+import binascii
 import dataclasses
-import http.cookies
 import inspect
 import operator
 import sys
 import types
+from base64 import b64decode as _DEFAULT_B64DECODE
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -30,7 +31,6 @@ from typing import (
     get_args,
     get_origin,
 )
-from urllib.parse import parse_qsl
 
 from anyio import CancelScope
 from fastapi import params
@@ -86,7 +86,49 @@ from fastapi.dependencies.models import (
 )
 from fastapi.exceptions import DependencyScopeError, FastAPIError
 from fastapi.logger import logger
-from fastapi.security.oauth2 import SecurityScopes
+from fastapi.security import api_key as _sec_api_key
+from fastapi.security import http as _sec_http
+from fastapi.security import oauth2 as _sec_oauth2
+from fastapi.security import open_id_connect_url as _sec_oidc
+from fastapi.security.api_key import (
+    APIKeyBase,
+    APIKeyCookie,
+    APIKeyHeader,
+    APIKeyQuery,
+    _get_api_key_header_value,
+)
+from fastapi.security.http import (
+    HTTPAuthorizationCredentials,
+    HTTPBase,
+    HTTPBasic,
+    HTTPBasicCredentials,
+    HTTPBearer,
+    HTTPDigest,
+)
+from fastapi.security.oauth2 import (
+    OAuth2,
+    OAuth2AuthorizationCodeBearer,
+    OAuth2PasswordBearer,
+    SecurityScopes,
+)
+from fastapi.security.open_id_connect_url import OpenIdConnect
+from fastapi.security.utils import (
+    _CAN_FAST_HEADERS,
+    _CAN_FAST_QUERY_PARAMS,
+    _DEFAULT_HEADERS,
+    _DEFAULT_HEADERS_GET,
+    _DEFAULT_HEADERS_GETITEM,
+    _DEFAULT_HEADERS_GETLIST,
+    _DEFAULT_QUERY_PARAMS,
+    _DEFAULT_QUERY_PARAMS_GET,
+    _DEFAULT_QUERY_PARAMS_GETITEM,
+    _get_cookies_fast,
+    _get_header_value_fast,
+    _get_query_param_value_fast,
+    _get_query_params_fast,
+    _get_raw_headers_fast,
+    get_authorization_scheme_param,
+)
 from fastapi.types import DependencyCacheKey, UnionType
 from fastapi.utils import create_model_field, get_path_param_names
 from pydantic import (
@@ -2041,41 +2083,6 @@ def _compile_fast_empty_query(
     return tuple(specs)
 
 
-def _get_raw_headers_fast(
-    request: Request | WebSocket,
-) -> Sequence[tuple[bytes, bytes]] | None:
-    req_type = type(request)
-    if req_type is not Request and req_type is not WebSocket:
-        return None
-    if not (
-        _CAN_FAST_HEADERS
-        and Headers is _DEFAULT_HEADERS
-        and req_type.headers is _DEFAULT_HTTP_CONN_HEADERS
-        and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
-        and _DEFAULT_HEADERS.__getitem__ is _DEFAULT_HEADERS_GETITEM
-        and _DEFAULT_HEADERS.getlist is _DEFAULT_HEADERS_GETLIST
-        and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
-        and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
-    ):
-        return None
-    hdr_obj = request.__dict__.get("_headers", _MISSING)
-    if hdr_obj is not _MISSING:
-        if (
-            type(hdr_obj) is not _DEFAULT_HEADERS
-            or "get" in hdr_obj.__dict__
-            or "getlist" in hdr_obj.__dict__
-            or "__getitem__" in hdr_obj.__dict__
-        ):
-            return None
-        return cast(Sequence[tuple[bytes, bytes]], hdr_obj._list)
-    if type(request.scope) is not dict:
-        return None
-    raw_h = request.scope.get("headers")
-    if type(raw_h) not in (list, tuple):
-        return None
-    return raw_h
-
-
 def _extract_raw_header_model_params(
     raw_h: Sequence[tuple[bytes, bytes]],
     header_bytes_map: dict[bytes, tuple[str, bool]],
@@ -2341,67 +2348,6 @@ def _extract_fast_path(
     return True, errs
 
 
-_DEFAULT_QUERY_PARAMS = QueryParams
-_DEFAULT_QUERY_PARAMS_INIT: Any = QueryParams.__init__
-_DEFAULT_QUERY_PARAMS_GET: Any = QueryParams.get
-_DEFAULT_QUERY_PARAMS_GETITEM: Any = QueryParams.__getitem__
-_DEFAULT_HTTP_CONN_QUERY_PARAMS: Any = HTTPConnection.query_params
-_DEFAULT_PARSE_QSL: Any = parse_qsl
-_STARLETTE_DS_NS: dict[str, Any] = (
-    _DEFAULT_QUERY_PARAMS_INIT.__globals__
-    if isinstance(_DEFAULT_QUERY_PARAMS_INIT, types.FunctionType)
-    else {}
-)
-_STARLETTE_REQ_QP_NS: dict[str, Any] = (
-    _DEFAULT_HTTP_CONN_QUERY_PARAMS.fget.__globals__
-    if isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS, property)
-    and isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS.fget, types.FunctionType)
-    else {}
-)
-_SAMPLE_QP = QueryParams(b"a=1&b=2&a=3")
-_CAN_FAST_QUERY_PARAMS: bool = (
-    QueryParams.__module__ == "starlette.datastructures"
-    and isinstance(_DEFAULT_QUERY_PARAMS_INIT, types.FunctionType)
-    and _DEFAULT_QUERY_PARAMS_INIT.__qualname__ == "QueryParams.__init__"
-    and not hasattr(_DEFAULT_QUERY_PARAMS_INIT, "__wrapped__")
-    and isinstance(_DEFAULT_QUERY_PARAMS_GET, types.FunctionType)
-    and _DEFAULT_QUERY_PARAMS_GET.__module__ == "collections.abc"
-    and _DEFAULT_QUERY_PARAMS_GET.__qualname__ == "Mapping.get"
-    and not hasattr(_DEFAULT_QUERY_PARAMS_GET, "__wrapped__")
-    and isinstance(_DEFAULT_QUERY_PARAMS_GETITEM, types.FunctionType)
-    and _DEFAULT_QUERY_PARAMS_GETITEM.__module__ == "starlette.datastructures"
-    and _DEFAULT_QUERY_PARAMS_GETITEM.__qualname__ == "ImmutableMultiDict.__getitem__"
-    and not hasattr(_DEFAULT_QUERY_PARAMS_GETITEM, "__wrapped__")
-    and isinstance(_DEFAULT_PARSE_QSL, types.FunctionType)
-    and _DEFAULT_PARSE_QSL.__module__ == "urllib.parse"
-    and _DEFAULT_PARSE_QSL.__qualname__ == "parse_qsl"
-    and not hasattr(_DEFAULT_PARSE_QSL, "__wrapped__")
-    and isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS, property)
-    and isinstance(_DEFAULT_HTTP_CONN_QUERY_PARAMS.fget, types.FunctionType)
-    and _DEFAULT_HTTP_CONN_QUERY_PARAMS.fget.__qualname__
-    == "HTTPConnection.query_params"
-    and not hasattr(_DEFAULT_HTTP_CONN_QUERY_PARAMS.fget, "__wrapped__")
-    and _STARLETTE_DS_NS.get("__name__") == "starlette.datastructures"
-    and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
-    and _STARLETTE_REQ_QP_NS.get("__name__") == "starlette.requests"
-    and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
-    and _SAMPLE_QP.__dict__
-    == {
-        "_dict": {"a": "3", "b": "2"},
-        "_list": [("a", "1"), ("b", "2"), ("a", "3")],
-    }
-)
-del _SAMPLE_QP
-
-_DEFAULT_HEADERS = Headers
-_DEFAULT_HEADERS_INIT: Any = Headers.__init__
-_DEFAULT_HEADERS_GETITEM: Any = Headers.__getitem__
-_DEFAULT_HEADERS_GETLIST: Any = Headers.getlist
-_DEFAULT_HEADERS_GET: Any = Headers.get
-_DEFAULT_HTTP_CONN_HEADERS: Any = HTTPConnection.headers
-_DEFAULT_HTTP_CONN_COOKIES: Any = HTTPConnection.cookies
-_DEFAULT_COOKIE_PARSER: Any = _STARLETTE_REQ_QP_NS.get("cookie_parser")
-_DEFAULT_HTTP_COOKIES_UNQUOTE: Any = http.cookies.__dict__.get("_unquote")
 _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON: Any = TypeAdapter.validate_python
 _CAN_FAST_TYPE_ADAPTER_VALIDATE: bool = (
     isinstance(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, types.FunctionType)
@@ -2411,129 +2357,6 @@ _CAN_FAST_TYPE_ADAPTER_VALIDATE: bool = (
     and not hasattr(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, "__wrapped__")
     and isinstance(getattr(TypeAdapter(int), "__dict__", None), dict)
 )
-_SAMPLE_HEADERS = Headers(raw=[(b"a", b"1")])
-_CAN_FAST_HEADERS: bool = (
-    Headers.__module__ == "starlette.datastructures"
-    and isinstance(_DEFAULT_HEADERS_INIT, types.FunctionType)
-    and _DEFAULT_HEADERS_INIT.__module__ == "starlette.datastructures"
-    and _DEFAULT_HEADERS_INIT.__qualname__ == "Headers.__init__"
-    and not hasattr(_DEFAULT_HEADERS_INIT, "__wrapped__")
-    and isinstance(_DEFAULT_HEADERS_GETITEM, types.FunctionType)
-    and _DEFAULT_HEADERS_GETITEM.__module__ == "starlette.datastructures"
-    and _DEFAULT_HEADERS_GETITEM.__qualname__ == "Headers.__getitem__"
-    and not hasattr(_DEFAULT_HEADERS_GETITEM, "__wrapped__")
-    and isinstance(_DEFAULT_HEADERS_GETLIST, types.FunctionType)
-    and _DEFAULT_HEADERS_GETLIST.__module__ == "starlette.datastructures"
-    and _DEFAULT_HEADERS_GETLIST.__qualname__ == "Headers.getlist"
-    and not hasattr(_DEFAULT_HEADERS_GETLIST, "__wrapped__")
-    and isinstance(_DEFAULT_HEADERS_GET, types.FunctionType)
-    and _DEFAULT_HEADERS_GET.__module__ == "collections.abc"
-    and _DEFAULT_HEADERS_GET.__qualname__ == "Mapping.get"
-    and not hasattr(_DEFAULT_HEADERS_GET, "__wrapped__")
-    and isinstance(_DEFAULT_HTTP_CONN_HEADERS, property)
-    and isinstance(_DEFAULT_HTTP_CONN_HEADERS.fget, types.FunctionType)
-    and _DEFAULT_HTTP_CONN_HEADERS.fget.__module__ == "starlette.requests"
-    and _DEFAULT_HTTP_CONN_HEADERS.fget.__qualname__ == "HTTPConnection.headers"
-    and not hasattr(_DEFAULT_HTTP_CONN_HEADERS.fget, "__wrapped__")
-    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
-    and _SAMPLE_HEADERS.__dict__ == {"_list": [(b"a", b"1")]}
-)
-del _SAMPLE_HEADERS
-_CAN_FAST_COOKIES: bool = (
-    _CAN_FAST_HEADERS
-    and isinstance(_DEFAULT_HTTP_CONN_COOKIES, property)
-    and isinstance(_DEFAULT_HTTP_CONN_COOKIES.fget, types.FunctionType)
-    and _DEFAULT_HTTP_CONN_COOKIES.fget.__module__ == "starlette.requests"
-    and _DEFAULT_HTTP_CONN_COOKIES.fget.__qualname__ == "HTTPConnection.cookies"
-    and not hasattr(_DEFAULT_HTTP_CONN_COOKIES.fget, "__wrapped__")
-    and isinstance(_DEFAULT_COOKIE_PARSER, types.FunctionType)
-    and _DEFAULT_COOKIE_PARSER.__module__ == "starlette.requests"
-    and _DEFAULT_COOKIE_PARSER.__qualname__ == "cookie_parser"
-    and not hasattr(_DEFAULT_COOKIE_PARSER, "__wrapped__")
-    and _STARLETTE_REQ_QP_NS.get("http_cookies") is http.cookies
-    and isinstance(_DEFAULT_HTTP_COOKIES_UNQUOTE, types.FunctionType)
-    and _DEFAULT_HTTP_COOKIES_UNQUOTE.__module__ == "http.cookies"
-    and _DEFAULT_HTTP_COOKIES_UNQUOTE.__qualname__ == "_unquote"
-    and not hasattr(_DEFAULT_HTTP_COOKIES_UNQUOTE, "__wrapped__")
-)
-
-
-def _get_cookies_fast(request: Request | WebSocket) -> dict[str, str]:
-    req_type = type(request)
-    if (
-        (req_type is Request or req_type is WebSocket)
-        and _CAN_FAST_COOKIES
-        and req_type.cookies is _DEFAULT_HTTP_CONN_COOKIES
-    ):
-        cached = request.__dict__.get("_cookies", _MISSING)
-        if cached is not _MISSING:
-            return cast(dict[str, str], cached)
-        if (
-            _STARLETTE_REQ_QP_NS.get("cookie_parser") is _DEFAULT_COOKIE_PARSER
-            and _STARLETTE_REQ_QP_NS.get("http_cookies") is http.cookies
-            and http.cookies.__dict__.get("_unquote") is _DEFAULT_HTTP_COOKIES_UNQUOTE
-        ):
-            raw_h = _get_raw_headers_fast(request)
-            if raw_h is not None:
-                cookies: dict[str, str] = {}
-                for k, v in raw_h:
-                    if k == b"cookie":
-                        for chunk in v.decode("latin-1").split(";"):
-                            ck, sep, cv = chunk.partition("=")
-                            if not sep:
-                                ck, cv = "", ck
-                            ck = ck.strip()
-                            cv = cv.strip()
-                            if ck or cv:
-                                if (
-                                    cv
-                                    and cv[0] == '"'
-                                    and len(cv) >= 2
-                                    and cv[-1] == '"'
-                                ):
-                                    cv = _DEFAULT_HTTP_COOKIES_UNQUOTE(cv)
-                                cookies[ck] = cv
-                request._cookies = cookies
-                return cookies
-    return request.cookies
-
-
-def _get_query_params_fast(request: Request | WebSocket) -> QueryParams:
-    req_type = type(request)
-    if (
-        (req_type is Request or req_type is WebSocket)
-        and _CAN_FAST_QUERY_PARAMS
-        and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
-    ):
-        cached_qp = request.__dict__.get("_query_params", _MISSING)
-        if cached_qp is not _MISSING:
-            return cast(QueryParams, cached_qp)
-        if (
-            QueryParams is _DEFAULT_QUERY_PARAMS
-            and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
-            and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
-            and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
-            and type(request.scope) is dict
-        ):
-            qs = request.scope.get("query_string", _MISSING)
-            if type(qs) is bytes and b"%" not in qs:
-                qs_str = qs.decode("latin-1")
-                if b"+" in qs:
-                    qs_str = qs_str.replace("+", " ")
-                pairs: list[tuple[str, str]] = []
-                d: dict[str, str] = {}
-                if qs_str:
-                    for part in qs_str.split("&"):
-                        if part:
-                            k, _, v = part.partition("=")
-                            pairs.append((k, v))
-                            d[k] = v
-                qp = _DEFAULT_QUERY_PARAMS.__new__(_DEFAULT_QUERY_PARAMS)
-                qp._list = pairs
-                qp._dict = d
-                request._query_params = qp
-                return qp
-    return request.query_params
 
 
 def _extract_fast_empty_query(
@@ -2664,6 +2487,345 @@ def _extract_fast_single_body(
         )
 
 
+_AUTHORIZATION_HEADER_BYTES = b"authorization"
+_SEC_HTTP_NS: dict[str, Any] = _sec_http.__dict__
+_SEC_OAUTH2_NS: dict[str, Any] = _sec_oauth2.__dict__
+_DEFAULT_GET_AUTH_SCHEME_PARAM = get_authorization_scheme_param
+_DEFAULT_HTTP_AUTH_CREDENTIALS = HTTPAuthorizationCredentials
+_DEFAULT_HTTP_BASIC_CREDENTIALS = HTTPBasicCredentials
+_DEFAULT_API_KEY_CHECK: Any = APIKeyBase.check_api_key
+
+
+@dataclass(frozen=True, slots=True)
+class _FastSecuritySpec:
+    solver: Callable[["_FastSecuritySpec", Request | WebSocket], tuple[bool, Any]]
+    scheme: Any
+    expected_cls: type[Any]
+    expected_call: Any
+
+
+def _solve_fast_oauth2_bearer(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    try:
+        if (
+            type(scheme) is not cls
+            or "__call__" in scheme.__dict__
+            or cls.__call__ is not spec.expected_call
+            or _SEC_OAUTH2_NS["get_authorization_scheme_param"]
+            is not _DEFAULT_GET_AUTH_SCHEME_PARAM
+        ):
+            return False, None
+    except KeyError:
+        return False, None
+    authorization = _get_header_value_fast(
+        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+    )
+    if not authorization:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    scheme_str, _, raw_param = authorization.partition(" ")
+    if scheme_str.lower() != "bearer":
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, raw_param.strip()
+
+
+def _solve_fast_http_bearer(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    try:
+        if (
+            type(scheme) is not cls
+            or "__call__" in scheme.__dict__
+            or cls.__call__ is not spec.expected_call
+            or _SEC_HTTP_NS["get_authorization_scheme_param"]
+            is not _DEFAULT_GET_AUTH_SCHEME_PARAM
+            or _sec_http.HTTPAuthorizationCredentials
+            is not _DEFAULT_HTTP_AUTH_CREDENTIALS
+        ):
+            return False, None
+    except KeyError:
+        return False, None
+    authorization = _get_header_value_fast(
+        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+    )
+    if not authorization:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    scheme_str, _, raw_cred = authorization.partition(" ")
+    credentials = raw_cred.strip()
+    if not (scheme_str and credentials) or scheme_str.lower() != "bearer":
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, _DEFAULT_HTTP_AUTH_CREDENTIALS(
+        scheme=scheme_str, credentials=credentials
+    )
+
+
+def _solve_fast_api_key_header(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    s_dict = scheme.__dict__
+    if (
+        type(scheme) is not cls
+        or "__call__" in s_dict
+        or cls.__call__ is not spec.expected_call
+        or "check_api_key" in s_dict
+        or cls.check_api_key is not _DEFAULT_API_KEY_CHECK
+        or _sec_api_key.APIKeyBase is not APIKeyBase
+    ):
+        return False, None
+    api_key = _get_api_key_header_value(scheme, request)
+    if not api_key:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, api_key
+
+
+def _solve_fast_api_key_cookie(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    s_dict = scheme.__dict__
+    if (
+        type(scheme) is not cls
+        or "__call__" in s_dict
+        or cls.__call__ is not spec.expected_call
+        or "check_api_key" in s_dict
+        or cls.check_api_key is not _DEFAULT_API_KEY_CHECK
+        or _sec_api_key.APIKeyBase is not APIKeyBase
+    ):
+        return False, None
+    api_key = _get_cookies_fast(request).get(scheme.model.name)
+    if not api_key:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, api_key
+
+
+def _solve_fast_api_key_query(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    s_dict = scheme.__dict__
+    if (
+        type(scheme) is not cls
+        or "__call__" in s_dict
+        or cls.__call__ is not spec.expected_call
+        or "check_api_key" in s_dict
+        or cls.check_api_key is not _DEFAULT_API_KEY_CHECK
+        or _sec_api_key.APIKeyBase is not APIKeyBase
+    ):
+        return False, None
+    api_key = _get_query_param_value_fast(request, scheme.model.name)
+    if not api_key:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, api_key
+
+
+def _solve_fast_http_basic(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    try:
+        if (
+            type(scheme) is not cls
+            or "__call__" in scheme.__dict__
+            or cls.__call__ is not spec.expected_call
+            or _SEC_HTTP_NS["get_authorization_scheme_param"]
+            is not _DEFAULT_GET_AUTH_SCHEME_PARAM
+            or _sec_http.HTTPBasicCredentials is not _DEFAULT_HTTP_BASIC_CREDENTIALS
+            or _SEC_HTTP_NS["b64decode"] is not _DEFAULT_B64DECODE
+        ):
+            return False, None
+    except KeyError:
+        return False, None
+    authorization = _get_header_value_fast(
+        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+    )
+    if not authorization:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    scheme_str, _, raw_param = authorization.partition(" ")
+    if scheme_str.lower() != "basic":
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    param = raw_param.strip()
+    try:
+        data = _DEFAULT_B64DECODE(param, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError, binascii.Error) as e:
+        raise scheme.make_not_authenticated_error() from e
+    username, separator, password = data.partition(":")
+    if not separator:
+        raise scheme.make_not_authenticated_error()
+    return True, _DEFAULT_HTTP_BASIC_CREDENTIALS(username=username, password=password)
+
+
+def _solve_fast_raw_auth_header(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    if (
+        type(scheme) is not cls
+        or "__call__" in scheme.__dict__
+        or cls.__call__ is not spec.expected_call
+        or (cls is OpenIdConnect and _sec_oidc.OpenIdConnect is not OpenIdConnect)
+    ):
+        return False, None
+    authorization = _get_header_value_fast(
+        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+    )
+    if not authorization:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, authorization
+
+
+def _solve_fast_http_digest(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    try:
+        if (
+            type(scheme) is not cls
+            or "__call__" in scheme.__dict__
+            or cls.__call__ is not spec.expected_call
+            or _SEC_HTTP_NS["get_authorization_scheme_param"]
+            is not _DEFAULT_GET_AUTH_SCHEME_PARAM
+            or _sec_http.HTTPAuthorizationCredentials
+            is not _DEFAULT_HTTP_AUTH_CREDENTIALS
+        ):
+            return False, None
+    except KeyError:
+        return False, None
+    authorization = _get_header_value_fast(
+        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+    )
+    if not authorization:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    scheme_str, _, raw_cred = authorization.partition(" ")
+    credentials = raw_cred.strip()
+    if not (scheme_str and credentials) or scheme_str.lower() != "digest":
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, _DEFAULT_HTTP_AUTH_CREDENTIALS(
+        scheme=scheme_str, credentials=credentials
+    )
+
+
+def _solve_fast_http_base(
+    spec: _FastSecuritySpec, request: Request | WebSocket
+) -> tuple[bool, Any]:
+    scheme = spec.scheme
+    cls = spec.expected_cls
+    try:
+        if (
+            type(scheme) is not cls
+            or "__call__" in scheme.__dict__
+            or cls.__call__ is not spec.expected_call
+            or _SEC_HTTP_NS["get_authorization_scheme_param"]
+            is not _DEFAULT_GET_AUTH_SCHEME_PARAM
+            or _sec_http.HTTPAuthorizationCredentials
+            is not _DEFAULT_HTTP_AUTH_CREDENTIALS
+        ):
+            return False, None
+    except KeyError:
+        return False, None
+    authorization = _get_header_value_fast(
+        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+    )
+    if not authorization:
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    scheme_str, _, raw_cred = authorization.partition(" ")
+    credentials = raw_cred.strip()
+    if not (scheme_str and credentials):
+        if scheme.auto_error:
+            raise scheme.make_not_authenticated_error()
+        return True, None
+    return True, _DEFAULT_HTTP_AUTH_CREDENTIALS(
+        scheme=scheme_str, credentials=credentials
+    )
+
+
+_FAST_SECURITY_CLASS_MAP: dict[
+    type[Any],
+    tuple[
+        Callable[[_FastSecuritySpec, Request | WebSocket], tuple[bool, Any]],
+        Any,
+    ],
+] = {
+    HTTPBase: (_solve_fast_http_base, HTTPBase.__call__),
+    HTTPBasic: (_solve_fast_http_basic, HTTPBasic.__call__),
+    HTTPBearer: (_solve_fast_http_bearer, HTTPBearer.__call__),
+    HTTPDigest: (_solve_fast_http_digest, HTTPDigest.__call__),
+    OAuth2: (_solve_fast_raw_auth_header, OAuth2.__call__),
+    OAuth2PasswordBearer: (_solve_fast_oauth2_bearer, OAuth2PasswordBearer.__call__),
+    OAuth2AuthorizationCodeBearer: (
+        _solve_fast_oauth2_bearer,
+        OAuth2AuthorizationCodeBearer.__call__,
+    ),
+    OpenIdConnect: (_solve_fast_raw_auth_header, OpenIdConnect.__call__),
+    APIKeyHeader: (_solve_fast_api_key_header, APIKeyHeader.__call__),
+    APIKeyCookie: (_solve_fast_api_key_cookie, APIKeyCookie.__call__),
+    APIKeyQuery: (_solve_fast_api_key_query, APIKeyQuery.__call__),
+}
+
+
+def _compile_fast_security(
+    call: Callable[..., Any],
+    call_kind: int,
+    has_sub_deps: bool,
+    has_other_params: bool,
+    http_connection_param_name: str | None,
+) -> _FastSecuritySpec | None:
+    if (
+        call_kind != _CALL_CORO
+        or has_sub_deps
+        or has_other_params
+        or http_connection_param_name != "request"
+    ):
+        return None
+    cls = type(call)
+    entry = _FAST_SECURITY_CLASS_MAP.get(cls)
+    if entry is None:
+        return None
+    solver, expected_call = entry
+    return _FastSecuritySpec(
+        solver=solver,
+        scheme=call,
+        expected_cls=cls,
+        expected_call=expected_call,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _PlanNode:
     dep: Dependant
@@ -2673,6 +2835,7 @@ class _PlanNode:
     use_function_stack: bool
     named_deps: tuple[tuple[str, int], ...]
     is_pure_dep_only: bool
+    fast_security: _FastSecuritySpec | None
     path_params: list[ModelField] | None
     query_params: list[ModelField] | None
     header_params: list[ModelField] | None
@@ -2863,18 +3026,25 @@ def _compile_solve_plan(
             bg_nm = sub_dep.background_tasks_param_name or None
             resp_nm = sub_dep.response_param_name or None
             sec_nm = sub_dep.security_scopes_param_name or None
-            is_pure = not (
+            has_other_params = bool(
                 path_p
                 or query_p
                 or header_p
                 or cookie_p
                 or body_p
-                or http_nm
                 or req_nm
                 or ws_nm
                 or bg_nm
                 or resp_nm
                 or sec_nm
+            )
+            is_pure = not (has_other_params or http_nm)
+            fast_sec = _compile_fast_security(
+                call=call,
+                call_kind=sub_rt.call_kind,
+                has_sub_deps=bool(sub_named or sub_dep.dependencies),
+                has_other_params=has_other_params,
+                http_connection_param_name=http_nm,
             )
             steps.append(
                 _PlanNode(
@@ -2885,6 +3055,7 @@ def _compile_solve_plan(
                     use_function_stack=(sub_dep.scope == "function"),
                     named_deps=sub_named,
                     is_pure_dep_only=is_pure,
+                    fast_security=fast_sec,
                     path_params=path_p,
                     query_params=query_p,
                     header_params=header_p,
@@ -3178,6 +3349,39 @@ async def _execute_compiled_plan(
     cleanup_scope: CancelScope | None = None
 
     for idx, step in enumerate(steps):
+        fast_sec = step.fast_security
+        if fast_sec is not None:
+            handled_sec, solved_sec = fast_sec.solver(fast_sec, request)
+            if handled_sec:
+                slots[idx] = solved_sec
+                dependency_cache[step.cache_key] = solved_sec
+                if (
+                    overrides
+                    or (
+                        dependency_overrides_provider
+                        and dependency_overrides_provider.dependency_overrides
+                        is not overrides
+                    )
+                    or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
+                    or (has_untracked and not _plan_is_valid(plan))
+                ):
+                    return await _resume_from_plan_bailout(
+                        request=request,
+                        body=body,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_overrides_provider=dependency_overrides_provider,
+                        dependency_cache=dependency_cache,
+                        request_astack=request_astack,
+                        function_astack=function_astack,
+                        embed_body_fields=embed_body_fields,
+                        uses_scopes_cache=uses_scopes_cache,
+                        slots=slots,
+                        step=step,
+                        step_failed_errors=None,
+                        step_succeeded_val=solved_sec,
+                    )
+                continue
         named_deps = step.named_deps
         vals: dict[str, Any] | None
         if step.is_pure_dep_only:

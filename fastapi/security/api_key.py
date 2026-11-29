@@ -4,6 +4,11 @@ from annotated_doc import Doc
 from fastapi.exceptions import HTTPException
 from fastapi.openapi.models import APIKey, APIKeyIn
 from fastapi.security.base import SecurityBase
+from fastapi.security.utils import (
+    _get_cookies_fast,
+    _get_header_value_fast,
+    _get_query_param_value_fast,
+)
 from starlette.requests import HTTPConnection
 from starlette.status import HTTP_401_UNAUTHORIZED
 
@@ -140,7 +145,7 @@ class APIKeyQuery(APIKeyBase):
         )
 
     async def __call__(self, request: HTTPConnection) -> str | None:
-        api_key = request.query_params.get(self.model.name)
+        api_key = _get_query_param_value_fast(request, self.model.name)
         return self.check_api_key(api_key)
 
 
@@ -226,10 +231,36 @@ class APIKeyHeader(APIKeyBase):
             description=description,
             auto_error=auto_error,
         )
+        self._header_key_name: str = name
+        self._header_key_bytes: bytes | None
+        try:
+            self._header_key_bytes = name.lower().encode("latin-1")
+        except UnicodeEncodeError:
+            self._header_key_bytes = None
 
     async def __call__(self, request: HTTPConnection) -> str | None:
-        api_key = request.headers.get(self.model.name)
+        api_key = _get_api_key_header_value(self, request)
         return self.check_api_key(api_key)
+
+
+def _get_api_key_header_value(
+    scheme: APIKeyHeader, request: HTTPConnection
+) -> str | None:
+    name = scheme.model.name
+    if (
+        name == scheme.__dict__.get("_header_key_name")
+        and (key_bytes := scheme.__dict__.get("_header_key_bytes")) is not None
+    ):
+        return _get_header_value_fast(request, key_bytes, name)
+    if type(name) is str:
+        try:
+            key_bytes = name.lower().encode("latin-1")
+        except UnicodeEncodeError:
+            return request.headers.get(name)
+        scheme._header_key_name = name
+        scheme._header_key_bytes = key_bytes
+        return _get_header_value_fast(request, key_bytes, name)
+    return request.headers.get(name)
 
 
 class APIKeyCookie(APIKeyBase):
@@ -316,5 +347,5 @@ class APIKeyCookie(APIKeyBase):
         )
 
     async def __call__(self, request: HTTPConnection) -> str | None:
-        api_key = request.cookies.get(self.model.name)
+        api_key = _get_cookies_fast(request).get(self.model.name)
         return self.check_api_key(api_key)

@@ -6,9 +6,14 @@ from fastapi.openapi.models import OAuth2 as OAuth2Model
 from fastapi.openapi.models import OAuthFlows as OAuthFlowsModel
 from fastapi.param_functions import Form
 from fastapi.security.base import SecurityBase
-from fastapi.security.utils import get_authorization_scheme_param
+from fastapi.security.utils import (
+    _get_header_value_fast,
+    get_authorization_scheme_param,
+)
 from starlette.requests import HTTPConnection
 from starlette.status import HTTP_401_UNAUTHORIZED
+
+_AUTHORIZATION_HEADER_BYTES = b"authorization"
 
 
 class OAuth2PasswordRequestForm:
@@ -421,7 +426,9 @@ class OAuth2(SecurityBase):
         )
 
     async def __call__(self, request: HTTPConnection) -> str | None:
-        authorization = request.headers.get("Authorization")
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
         if not authorization:
             if self.auto_error:
                 raise self.make_not_authenticated_error()
@@ -534,7 +541,9 @@ class OAuth2PasswordBearer(OAuth2):
         )
 
     async def __call__(self, request: HTTPConnection) -> str | None:
-        authorization = request.headers.get("Authorization")
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
         scheme, param = get_authorization_scheme_param(authorization)
         if not authorization or scheme.lower() != "bearer":
             if self.auto_error:
@@ -640,7 +649,9 @@ class OAuth2AuthorizationCodeBearer(OAuth2):
         )
 
     async def __call__(self, request: HTTPConnection) -> str | None:
-        authorization = request.headers.get("Authorization")
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
         scheme, param = get_authorization_scheme_param(authorization)
         if not authorization or scheme.lower() != "bearer":
             if self.auto_error:

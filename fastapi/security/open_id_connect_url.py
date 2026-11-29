@@ -4,8 +4,11 @@ from annotated_doc import Doc
 from fastapi.exceptions import HTTPException
 from fastapi.openapi.models import OpenIdConnect as OpenIdConnectModel
 from fastapi.security.base import SecurityBase
+from fastapi.security.utils import _get_header_value_fast
 from starlette.requests import HTTPConnection
 from starlette.status import HTTP_401_UNAUTHORIZED
+
+_AUTHORIZATION_HEADER_BYTES = b"authorization"
 
 
 class OpenIdConnect(SecurityBase):
@@ -85,7 +88,9 @@ class OpenIdConnect(SecurityBase):
         )
 
     async def __call__(self, request: HTTPConnection) -> str | None:
-        authorization = request.headers.get("Authorization")
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
         if not authorization:
             if self.auto_error:
                 raise self.make_not_authenticated_error()
