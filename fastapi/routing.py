@@ -93,6 +93,12 @@ from fastapi.exceptions import (
     ResponseValidationError,
     WebSocketRequestValidationError,
 )
+from fastapi.middleware.asyncexitstack import (
+    _CAN_FAST_EXIT_EMPTY_ASTACK,
+    _DEFAULT_ASYNC_EXIT_STACK,
+    _DEFAULT_ASYNC_EXIT_STACK_AENTER,
+    _DEFAULT_ASYNC_EXIT_STACK_AEXIT,
+)
 from fastapi.sse import (
     _PING_INTERVAL,
     KEEPALIVE_COMMENT,
@@ -171,25 +177,121 @@ def request_response(
             previous_inner_astack = scope.get("fastapi_inner_astack", _SCOPE_MISSING)
             response_awaited = False
             try:
-                async with AsyncExitStack() as request_stack:
+                if (
+                    _CAN_FAST_EXIT_EMPTY_ASTACK
+                    and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                    and _DEFAULT_ASYNC_EXIT_STACK.__aenter__
+                    is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+                    and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                    is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                ):
+                    request_stack = _DEFAULT_ASYNC_EXIT_STACK()
                     scope["fastapi_inner_astack"] = request_stack
-                    previous_function_astack = scope.get(
-                        "fastapi_function_astack", _SCOPE_MISSING
-                    )
-                    response: Any = _SCOPE_MISSING
                     try:
-                        async with AsyncExitStack() as function_stack:
+                        previous_function_astack = scope.get(
+                            "fastapi_function_astack", _SCOPE_MISSING
+                        )
+                        response: Any = _SCOPE_MISSING
+                        try:
+                            function_stack = _DEFAULT_ASYNC_EXIT_STACK()
                             scope["fastapi_function_astack"] = function_stack
-                            response = await f(request)
-                    finally:
-                        if previous_function_astack is _SCOPE_MISSING:
-                            scope.pop("fastapi_function_astack", None)
+                            try:
+                                response = await f(request)
+                            except BaseException as exc:
+                                fn_dict = function_stack.__dict__
+                                try:
+                                    fn_needs_aexit = (
+                                        bool(fn_dict["_exit_callbacks"])
+                                        or "__aexit__" in fn_dict
+                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    )
+                                except KeyError:
+                                    fn_needs_aexit = True
+                                if fn_needs_aexit:
+                                    if not await function_stack.__aexit__(
+                                        type(exc), exc, exc.__traceback__
+                                    ):
+                                        raise
+                                else:
+                                    raise
+                            else:
+                                fn_dict = function_stack.__dict__
+                                try:
+                                    fn_needs_aexit = (
+                                        bool(fn_dict["_exit_callbacks"])
+                                        or "__aexit__" in fn_dict
+                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    )
+                                except KeyError:
+                                    fn_needs_aexit = True
+                                if fn_needs_aexit:
+                                    await function_stack.__aexit__(None, None, None)
+                        finally:
+                            if previous_function_astack is _SCOPE_MISSING:
+                                scope.pop("fastapi_function_astack", None)
+                            else:
+                                scope["fastapi_function_astack"] = (
+                                    previous_function_astack
+                                )
+                        if response is not _SCOPE_MISSING:
+                            await response(scope, receive, send)
+                            # Continues customization
+                            response_awaited = True
+                    except BaseException as exc:
+                        req_dict = request_stack.__dict__
+                        try:
+                            req_needs_aexit = (
+                                bool(req_dict["_exit_callbacks"])
+                                or "__aexit__" in req_dict
+                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            )
+                        except KeyError:
+                            req_needs_aexit = True
+                        if req_needs_aexit:
+                            if not await request_stack.__aexit__(
+                                type(exc), exc, exc.__traceback__
+                            ):
+                                raise
                         else:
-                            scope["fastapi_function_astack"] = previous_function_astack
-                    if response is not _SCOPE_MISSING:
-                        await response(scope, receive, send)
-                        # Continues customization
-                        response_awaited = True
+                            raise
+                    else:
+                        req_dict = request_stack.__dict__
+                        try:
+                            req_needs_aexit = (
+                                bool(req_dict["_exit_callbacks"])
+                                or "__aexit__" in req_dict
+                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            )
+                        except KeyError:
+                            req_needs_aexit = True
+                        if req_needs_aexit:
+                            await request_stack.__aexit__(None, None, None)
+                else:
+                    async with AsyncExitStack() as request_stack:
+                        scope["fastapi_inner_astack"] = request_stack
+                        previous_function_astack = scope.get(
+                            "fastapi_function_astack", _SCOPE_MISSING
+                        )
+                        response = _SCOPE_MISSING
+                        try:
+                            async with AsyncExitStack() as function_stack:
+                                scope["fastapi_function_astack"] = function_stack
+                                response = await f(request)
+                        finally:
+                            if previous_function_astack is _SCOPE_MISSING:
+                                scope.pop("fastapi_function_astack", None)
+                            else:
+                                scope["fastapi_function_astack"] = (
+                                    previous_function_astack
+                                )
+                        if response is not _SCOPE_MISSING:
+                            await response(scope, receive, send)
+                            # Continues customization
+                            response_awaited = True
                 if not response_awaited:
                     raise FastAPIError(
                         "Response not awaited. There's a high chance that the "
@@ -236,20 +338,111 @@ def websocket_session(
         async def app(scope: Scope, receive: Receive, send: Send) -> None:
             previous_inner_astack = scope.get("fastapi_inner_astack", _SCOPE_MISSING)
             try:
-                async with AsyncExitStack() as request_stack:
+                if (
+                    _CAN_FAST_EXIT_EMPTY_ASTACK
+                    and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                    and _DEFAULT_ASYNC_EXIT_STACK.__aenter__
+                    is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+                    and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                    is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                ):
+                    request_stack = _DEFAULT_ASYNC_EXIT_STACK()
                     scope["fastapi_inner_astack"] = request_stack
-                    previous_function_astack = scope.get(
-                        "fastapi_function_astack", _SCOPE_MISSING
-                    )
                     try:
-                        async with AsyncExitStack() as function_stack:
+                        previous_function_astack = scope.get(
+                            "fastapi_function_astack", _SCOPE_MISSING
+                        )
+                        try:
+                            function_stack = _DEFAULT_ASYNC_EXIT_STACK()
                             scope["fastapi_function_astack"] = function_stack
-                            await func(session)
-                    finally:
-                        if previous_function_astack is _SCOPE_MISSING:
-                            scope.pop("fastapi_function_astack", None)
+                            try:
+                                await func(session)
+                            except BaseException as exc:
+                                fn_dict = function_stack.__dict__
+                                try:
+                                    fn_needs_aexit = (
+                                        bool(fn_dict["_exit_callbacks"])
+                                        or "__aexit__" in fn_dict
+                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    )
+                                except KeyError:
+                                    fn_needs_aexit = True
+                                if fn_needs_aexit:
+                                    if not await function_stack.__aexit__(
+                                        type(exc), exc, exc.__traceback__
+                                    ):
+                                        raise
+                                else:
+                                    raise
+                            else:
+                                fn_dict = function_stack.__dict__
+                                try:
+                                    fn_needs_aexit = (
+                                        bool(fn_dict["_exit_callbacks"])
+                                        or "__aexit__" in fn_dict
+                                        or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                                    )
+                                except KeyError:
+                                    fn_needs_aexit = True
+                                if fn_needs_aexit:
+                                    await function_stack.__aexit__(None, None, None)
+                        finally:
+                            if previous_function_astack is _SCOPE_MISSING:
+                                scope.pop("fastapi_function_astack", None)
+                            else:
+                                scope["fastapi_function_astack"] = (
+                                    previous_function_astack
+                                )
+                    except BaseException as exc:
+                        req_dict = request_stack.__dict__
+                        try:
+                            req_needs_aexit = (
+                                bool(req_dict["_exit_callbacks"])
+                                or "__aexit__" in req_dict
+                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            )
+                        except KeyError:
+                            req_needs_aexit = True
+                        if req_needs_aexit:
+                            if not await request_stack.__aexit__(
+                                type(exc), exc, exc.__traceback__
+                            ):
+                                raise
                         else:
-                            scope["fastapi_function_astack"] = previous_function_astack
+                            raise
+                    else:
+                        req_dict = request_stack.__dict__
+                        try:
+                            req_needs_aexit = (
+                                bool(req_dict["_exit_callbacks"])
+                                or "__aexit__" in req_dict
+                                or _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                                is not _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                            )
+                        except KeyError:
+                            req_needs_aexit = True
+                        if req_needs_aexit:
+                            await request_stack.__aexit__(None, None, None)
+                else:
+                    async with AsyncExitStack() as request_stack:
+                        scope["fastapi_inner_astack"] = request_stack
+                        previous_function_astack = scope.get(
+                            "fastapi_function_astack", _SCOPE_MISSING
+                        )
+                        try:
+                            async with AsyncExitStack() as function_stack:
+                                scope["fastapi_function_astack"] = function_stack
+                                await func(session)
+                        finally:
+                            if previous_function_astack is _SCOPE_MISSING:
+                                scope.pop("fastapi_function_astack", None)
+                            else:
+                                scope["fastapi_function_astack"] = (
+                                    previous_function_astack
+                                )
             finally:
                 if previous_inner_astack is _SCOPE_MISSING:
                     scope.pop("fastapi_inner_astack", None)
