@@ -1,3 +1,4 @@
+import threading
 from collections.abc import Callable, Iterator, MutableMapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -129,9 +130,25 @@ class _RequestTelemetry:
 
 _REQUEST_TELEMETRY_KEY = otel_context.create_key("fastapi.request")
 _NO_OPERATION = nullcontext()
+_ACTIVE_TELEMETRY_LOCK = threading.Lock()
+_active_telemetry_count: int = 0
+
+
+def _enter_active_telemetry() -> None:
+    global _active_telemetry_count
+    with _ACTIVE_TELEMETRY_LOCK:
+        _active_telemetry_count += 1
+
+
+def _exit_active_telemetry() -> None:
+    global _active_telemetry_count
+    with _ACTIVE_TELEMETRY_LOCK:
+        _active_telemetry_count -= 1
 
 
 def _get_request_telemetry(context: Context | None = None) -> _RequestTelemetry | None:
+    if not _active_telemetry_count:
+        return None
     value = otel_context.get_value(_REQUEST_TELEMETRY_KEY, context)
     return value if isinstance(value, _RequestTelemetry) else None
 
@@ -240,6 +257,8 @@ def _traced_operation(
 def _run_sync_endpoint(
     *, function: Callable[..., Any], arguments: dict[str, Any]
 ) -> Any:
+    if not _active_telemetry_count:
+        return function(**arguments)
     with _operation(name="endpoint", function=function):
         return function(**arguments)
 

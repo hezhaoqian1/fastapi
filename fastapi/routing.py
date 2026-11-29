@@ -100,6 +100,7 @@ from fastapi.sse import (
     ServerSentEvent,
     format_sse_event,
 )
+from fastapi.telemetry import _api as _telemetry_api
 from fastapi.telemetry._api import (
     _operation,
     _route_selected,
@@ -1137,8 +1138,10 @@ async def run_endpoint_function(
     assert dependant.call is not None, "dependant.call must be a function"
 
     if is_coroutine:
-        with _operation(name="endpoint", function=dependant.call):
-            return await dependant.call(**values)
+        if _telemetry_api._active_telemetry_count:
+            with _operation(name="endpoint", function=dependant.call):
+                return await dependant.call(**values)
+        return await dependant.call(**values)
     else:
         return await run_in_threadpool(
             _run_sync_endpoint, function=dependant.call, arguments=values
@@ -1238,9 +1241,12 @@ def get_request_handler(
             return _dumps_json_str(data).encode("utf-8")
 
     async def app(request: Request) -> Response:
-        telemetry_data = get_telemetry_data()
-        if telemetry_data is not None:
-            telemetry_data.request = request
+        if _telemetry_api._active_telemetry_count:
+            telemetry_data = get_telemetry_data()
+            if telemetry_data is not None:
+                telemetry_data.request = request
+        else:
+            telemetry_data = None
         response: Response | None = None
         file_stack = request.scope.get("fastapi_middleware_astack")
         assert isinstance(file_stack, AsyncExitStack), (
@@ -1309,7 +1315,20 @@ def get_request_handler(
         assert isinstance(async_exit_stack, AsyncExitStack), (
             "fastapi_inner_astack not found in request scope"
         )
-        with _operation(name="dependencies", function=dependant.call):
+        if _telemetry_api._active_telemetry_count:
+            with _operation(name="dependencies", function=dependant.call):
+                solved_result = await solve_dependencies(
+                    request=request,
+                    dependant=dependant,
+                    body=body,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    async_exit_stack=async_exit_stack,
+                    embed_body_fields=embed_body_fields,
+                )
+                if telemetry_data is not None:
+                    telemetry_data.values = solved_result.values
+                    telemetry_data.errors = solved_result.errors
+        else:
             solved_result = await solve_dependencies(
                 request=request,
                 dependant=dependant,
@@ -1318,9 +1337,6 @@ def get_request_handler(
                 async_exit_stack=async_exit_stack,
                 embed_body_fields=embed_body_fields,
             )
-            if telemetry_data is not None:
-                telemetry_data.values = solved_result.values
-                telemetry_data.errors = solved_result.errors
         errors = solved_result.errors
         assert dependant.call  # For types
         if not errors:
@@ -1726,7 +1742,32 @@ def get_request_handler(
                     response_args = _build_response_args(
                         status_code=status_code, solved_result=solved_result
                     )
-                    with _operation(name="serialization", function=dependant.call):
+                    if _telemetry_api._active_telemetry_count:
+                        with _operation(name="serialization", function=dependant.call):
+                            try:
+                                content = await serialize_response(
+                                    field=response_field,
+                                    response_content=raw_response,
+                                    include=response_model_include,
+                                    exclude=response_model_exclude,
+                                    by_alias=response_model_by_alias,
+                                    exclude_unset=response_model_exclude_unset,
+                                    exclude_defaults=response_model_exclude_defaults,
+                                    exclude_none=response_model_exclude_none,
+                                    is_coroutine=is_coroutine,
+                                    dump_json=use_dump_json,
+                                )
+                            except ResponseValidationError as exc:
+                                if not exc.endpoint_ctx:
+                                    raise ResponseValidationError(
+                                        errors=exc.errors(),
+                                        body=exc.body,
+                                        endpoint_ctx=_get_request_endpoint_context(
+                                            dependant, request
+                                        ),
+                                    ) from None
+                                raise
+                    else:
                         try:
                             content = await serialize_response(
                                 field=response_field,
@@ -1784,14 +1825,29 @@ def get_websocket_app(
     embed_body_fields: bool = False,
 ) -> Callable[[WebSocket], Coroutine[Any, Any, Any]]:
     async def app(websocket: WebSocket) -> None:
-        telemetry_data = get_telemetry_data()
-        if telemetry_data is not None:
-            telemetry_data.websocket = websocket
+        if _telemetry_api._active_telemetry_count:
+            telemetry_data = get_telemetry_data()
+            if telemetry_data is not None:
+                telemetry_data.websocket = websocket
+        else:
+            telemetry_data = None
         async_exit_stack = websocket.scope.get("fastapi_inner_astack")
         assert isinstance(async_exit_stack, AsyncExitStack), (
             "fastapi_inner_astack not found in request scope"
         )
-        with _operation(name="dependencies", function=dependant.call):
+        if _telemetry_api._active_telemetry_count:
+            with _operation(name="dependencies", function=dependant.call):
+                solved_result = await solve_dependencies(
+                    request=websocket,
+                    dependant=dependant,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    async_exit_stack=async_exit_stack,
+                    embed_body_fields=embed_body_fields,
+                )
+                if telemetry_data is not None:
+                    telemetry_data.values = solved_result.values
+                    telemetry_data.errors = solved_result.errors
+        else:
             solved_result = await solve_dependencies(
                 request=websocket,
                 dependant=dependant,
@@ -1799,9 +1855,6 @@ def get_websocket_app(
                 async_exit_stack=async_exit_stack,
                 embed_body_fields=embed_body_fields,
             )
-            if telemetry_data is not None:
-                telemetry_data.values = solved_result.values
-                telemetry_data.errors = solved_result.errors
         if solved_result.errors:
             validation_error = WebSocketRequestValidationError(
                 solved_result.errors,
@@ -1810,7 +1863,10 @@ def get_websocket_app(
             _validation_failed(validation_error)
             raise validation_error
         assert dependant.call is not None, "dependant.call must be a function"
-        with _operation(name="endpoint", function=dependant.call):
+        if _telemetry_api._active_telemetry_count:
+            with _operation(name="endpoint", function=dependant.call):
+                await dependant.call(**solved_result.values)
+        else:
             await dependant.call(**solved_result.values)
         if solved_result.background_tasks is not None:
             function_stack = websocket.scope.get("fastapi_function_astack")

@@ -1,4 +1,5 @@
 import os
+import types
 from contextlib import nullcontext
 from time import perf_counter, time_ns
 from typing import Any
@@ -9,7 +10,9 @@ from fastapi.telemetry._api import (
     _HTTP_METHODS,
     _REQUEST_TELEMETRY_KEY,
     TelemetryConfig,
+    _enter_active_telemetry,
     _exception_type,
+    _exit_active_telemetry,
     _normal_websocket_disconnect,
     _RequestTelemetry,
     _unconfigured,
@@ -17,11 +20,102 @@ from fastapi.telemetry._api import (
 from opentelemetry import _logs, metrics, propagate, trace
 from opentelemetry import context as otel_context
 from opentelemetry._logs import SeverityNumber
+from opentelemetry._logs import _internal as _logs_internal
 from opentelemetry.metrics import Histogram, UpDownCounter
+from opentelemetry.metrics import _internal as _metrics_internal
 from opentelemetry.propagators.textmap import Getter
 from opentelemetry.trace import SpanKind, StatusCode
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+_DEFAULT_ENVIRON = os.environ
+_OS_ENVIRON_TYPE: Any = getattr(os, "_Environ", None)
+_DEFAULT_ENVIRON_NS_RAW: Any = (
+    getattr(_DEFAULT_ENVIRON, "__dict__", None)
+    if _OS_ENVIRON_TYPE is not None and type(_DEFAULT_ENVIRON) is _OS_ENVIRON_TYPE
+    else None
+)
+_DEFAULT_ENVIRON_NS: dict[str, Any] = (
+    _DEFAULT_ENVIRON_NS_RAW if isinstance(_DEFAULT_ENVIRON_NS_RAW, dict) else {}
+)
+_DEFAULT_ENCODEKEY: Any = _DEFAULT_ENVIRON_NS.get("encodekey")
+_ENVIRON_DATA: dict[Any, Any] | None = (
+    _DEFAULT_ENVIRON_NS["_data"]
+    if _DEFAULT_ENVIRON_NS_RAW is not None
+    and isinstance(_DEFAULT_ENVIRON_NS.get("_data"), dict)
+    and callable(_DEFAULT_ENCODEKEY)
+    else None
+)
+_TRACE_NS: dict[str, Any] = trace.__dict__
+_METRICS_NS: dict[str, Any] = metrics.__dict__
+_METRICS_INTERNAL_NS: dict[str, Any] = _metrics_internal.__dict__
+_LOGS_NS: dict[str, Any] = _logs.__dict__
+_LOGS_INTERNAL_NS: dict[str, Any] = _logs_internal.__dict__
+_DEFAULT_GET_TRACER_PROVIDER = trace.get_tracer_provider
+_DEFAULT_GET_METER_PROVIDER = metrics.get_meter_provider
+_DEFAULT_GET_LOGGER_PROVIDER = _logs.get_logger_provider
+_DEFAULT_PROXY_TRACER_PROVIDER = _TRACE_NS.get("_PROXY_TRACER_PROVIDER")
+_DEFAULT_PROXY_METER_PROVIDER = _METRICS_INTERNAL_NS.get("_PROXY_METER_PROVIDER")
+_DEFAULT_PROXY_LOGGER_PROVIDER = _LOGS_INTERNAL_NS.get("_PROXY_LOGGER_PROVIDER")
+_TRACER_ENV_NAME = _TRACE_NS.get("OTEL_PYTHON_TRACER_PROVIDER")
+_METER_ENV_NAME = _METRICS_INTERNAL_NS.get("OTEL_PYTHON_METER_PROVIDER")
+_LOGGER_ENV_NAME = _LOGS_INTERNAL_NS.get("_OTEL_PYTHON_LOGGER_PROVIDER")
+_TRACER_ENV_KEY: Any = None
+_METER_ENV_KEY: Any = None
+_LOGGER_ENV_KEY: Any = None
+_CAN_FAST_CHECK_GLOBAL_PROVIDERS = False
+
+
+def _is_unmodified_otel_getter(
+    fn: Any, *, expected_globals: dict[str, Any], expected_qualname: str
+) -> bool:
+    return (
+        isinstance(fn, types.FunctionType)
+        and fn.__globals__ is expected_globals
+        and fn.__qualname__ == expected_qualname
+        and not hasattr(fn, "__wrapped__")
+    )
+
+
+if (
+    _ENVIRON_DATA is not None
+    and _is_unmodified_otel_getter(
+        _DEFAULT_GET_TRACER_PROVIDER,
+        expected_globals=_TRACE_NS,
+        expected_qualname="get_tracer_provider",
+    )
+    and _is_unmodified_otel_getter(
+        _DEFAULT_GET_METER_PROVIDER,
+        expected_globals=_METRICS_INTERNAL_NS,
+        expected_qualname="get_meter_provider",
+    )
+    and _DEFAULT_GET_METER_PROVIDER is _METRICS_INTERNAL_NS.get("get_meter_provider")
+    and _is_unmodified_otel_getter(
+        _DEFAULT_GET_LOGGER_PROVIDER,
+        expected_globals=_LOGS_INTERNAL_NS,
+        expected_qualname="get_logger_provider",
+    )
+    and _DEFAULT_GET_LOGGER_PROVIDER is _LOGS_INTERNAL_NS.get("get_logger_provider")
+    and "_TRACER_PROVIDER" in _TRACE_NS
+    and "_METER_PROVIDER" in _METRICS_INTERNAL_NS
+    and "_LOGGER_PROVIDER" in _LOGS_INTERNAL_NS
+    and _DEFAULT_PROXY_TRACER_PROVIDER is not None
+    and _DEFAULT_PROXY_METER_PROVIDER is not None
+    and _DEFAULT_PROXY_LOGGER_PROVIDER is not None
+    and _unconfigured(_DEFAULT_PROXY_TRACER_PROVIDER)
+    and _unconfigured(_DEFAULT_PROXY_METER_PROVIDER)
+    and _unconfigured(_DEFAULT_PROXY_LOGGER_PROVIDER)
+    and _TRACE_NS.get("os") is os
+    and _METRICS_INTERNAL_NS.get("environ") is _DEFAULT_ENVIRON
+    and _LOGS_INTERNAL_NS.get("environ") is _DEFAULT_ENVIRON
+    and isinstance(_TRACER_ENV_NAME, str)
+    and isinstance(_METER_ENV_NAME, str)
+    and isinstance(_LOGGER_ENV_NAME, str)
+):
+    _TRACER_ENV_KEY = _DEFAULT_ENCODEKEY(_TRACER_ENV_NAME)
+    _METER_ENV_KEY = _DEFAULT_ENCODEKEY(_METER_ENV_NAME)
+    _LOGGER_ENV_KEY = _DEFAULT_ENCODEKEY(_LOGGER_ENV_NAME)
+    _CAN_FAST_CHECK_GLOBAL_PROVIDERS = True
 
 _DURATION_BUCKETS = (
     0.005,
@@ -173,6 +267,52 @@ class NativeTelemetry:
 
     def enabled(self) -> bool:
         config = self.config
+        if (
+            not config.get("tracing")
+            and not config.get("metrics")
+            and not config.get("logs")
+        ):
+            return False
+        if (
+            _CAN_FAST_CHECK_GLOBAL_PROVIDERS
+            and config.get("tracer_provider") is None
+            and config.get("meter_provider") is None
+            and config.get("logger_provider") is None
+        ):
+            try:
+                env_data = _ENVIRON_DATA
+                if (
+                    env_data is not None
+                    and os.environ is _DEFAULT_ENVIRON
+                    and _DEFAULT_ENVIRON_NS["_data"] is env_data
+                    and _DEFAULT_ENVIRON_NS["encodekey"] is _DEFAULT_ENCODEKEY
+                    and _TRACE_NS["_TRACER_PROVIDER"] is None
+                    and _METRICS_INTERNAL_NS["_METER_PROVIDER"] is None
+                    and _LOGS_INTERNAL_NS["_LOGGER_PROVIDER"] is None
+                    and _TRACE_NS["get_tracer_provider"] is _DEFAULT_GET_TRACER_PROVIDER
+                    and _METRICS_NS["get_meter_provider"] is _DEFAULT_GET_METER_PROVIDER
+                    and _LOGS_NS["get_logger_provider"] is _DEFAULT_GET_LOGGER_PROVIDER
+                    and _TRACE_NS["_PROXY_TRACER_PROVIDER"]
+                    is _DEFAULT_PROXY_TRACER_PROVIDER
+                    and _METRICS_INTERNAL_NS["_PROXY_METER_PROVIDER"]
+                    is _DEFAULT_PROXY_METER_PROVIDER
+                    and _LOGS_INTERNAL_NS["_PROXY_LOGGER_PROVIDER"]
+                    is _DEFAULT_PROXY_LOGGER_PROVIDER
+                    and _TRACE_NS["os"] is os
+                    and _METRICS_INTERNAL_NS["environ"] is _DEFAULT_ENVIRON
+                    and _LOGS_INTERNAL_NS["environ"] is _DEFAULT_ENVIRON
+                    and _TRACE_NS["OTEL_PYTHON_TRACER_PROVIDER"] is _TRACER_ENV_NAME
+                    and _METRICS_INTERNAL_NS["OTEL_PYTHON_METER_PROVIDER"]
+                    is _METER_ENV_NAME
+                    and _LOGS_INTERNAL_NS["_OTEL_PYTHON_LOGGER_PROVIDER"]
+                    is _LOGGER_ENV_NAME
+                    and _TRACER_ENV_KEY not in env_data
+                    and _METER_ENV_KEY not in env_data
+                    and _LOGGER_ENV_KEY not in env_data
+                ):
+                    return False
+            except KeyError:
+                pass
         return bool(
             (
                 config["tracing"]
@@ -341,10 +481,6 @@ class NativeTelemetry:
                 "/"
             ),
         )
-        scope["fastapi.telemetry"] = request_telemetry
-        token = otel_context.attach(
-            otel_context.set_value(_REQUEST_TELEMETRY_KEY, request_telemetry)
-        )
         finished = False
         trailers = False
         disconnected = False
@@ -423,35 +559,47 @@ class NativeTelemetry:
             if span is not None
             else nullcontext()
         )
+        request_token: Any = None
+        _enter_active_telemetry()
         try:
-            with context:
-                try:
-                    await app(
-                        scope,
-                        receive if is_websocket else wrapped_receive,
-                        send if is_websocket else wrapped_send,
-                    )
-                except BaseException as exc:
-                    _exception(scope=scope, exc=exc)
-                    finish(
-                        None
-                        if is_websocket and _normal_websocket_disconnect(exc)
-                        else exc
-                    )
-                    raise
-                finally:
-                    if not finished:
+            try:
+                scope["fastapi.telemetry"] = request_telemetry
+                request_token = otel_context.attach(
+                    otel_context.set_value(_REQUEST_TELEMETRY_KEY, request_telemetry)
+                )
+                with context:
+                    try:
+                        await app(
+                            scope,
+                            receive if is_websocket else wrapped_receive,
+                            send if is_websocket else wrapped_send,
+                        )
+                    except BaseException as exc:
+                        _exception(scope=scope, exc=exc)
                         finish(
                             None
-                            if is_websocket
-                            else ConnectionError("Client disconnected")
-                            if disconnected
-                            else RuntimeError("Incomplete ASGI response")
+                            if is_websocket and _normal_websocket_disconnect(exc)
+                            else exc
                         )
+                        raise
+                    finally:
+                        if not finished:
+                            finish(
+                                None
+                                if is_websocket
+                                else ConnectionError("Client disconnected")
+                                if disconnected
+                                else RuntimeError("Incomplete ASGI response")
+                            )
+            finally:
+                request_telemetry.data = None
+                request_telemetry._exceptions.clear()
+                try:
+                    if request_token is not None:
+                        otel_context.detach(request_token)
+                finally:
+                    scope.pop("fastapi.telemetry", None)
+                    if parent_token is not None:
+                        otel_context.detach(parent_token)
         finally:
-            request_telemetry.data = None
-            request_telemetry._exceptions.clear()
-            otel_context.detach(token)
-            scope.pop("fastapi.telemetry", None)
-            if parent_token is not None:
-                otel_context.detach(parent_token)
+            _exit_active_telemetry()
