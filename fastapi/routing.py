@@ -132,7 +132,7 @@ from starlette.datastructures import URL, URLPath
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import (
     JSONResponse,
     PlainTextResponse,
@@ -156,9 +156,11 @@ from typing_extensions import deprecated
 _SCOPE_MISSING = object()
 _DEFAULT_STARLETTE_REQUEST_JSON: Any = Request.json
 _DEFAULT_STARLETTE_REQUEST_BODY: Any = Request.body
+_DEFAULT_STARLETTE_REQUEST_STREAM: Any = Request.stream
+_DEFAULT_CLIENT_DISCONNECT: Any = ClientDisconnect
 _STARLETTE_REQUESTS_NS: dict[str, Any] = (
-    _DEFAULT_STARLETTE_REQUEST_JSON.__globals__
-    if isinstance(_DEFAULT_STARLETTE_REQUEST_JSON, types.FunctionType)
+    _DEFAULT_STARLETTE_REQUEST_BODY.__globals__
+    if isinstance(_DEFAULT_STARLETTE_REQUEST_BODY, types.FunctionType)
     else {}
 )
 _CAN_FAST_PARSE_REQUEST_JSON: bool = (
@@ -172,6 +174,18 @@ _CAN_FAST_PARSE_REQUEST_JSON: bool = (
     and not hasattr(_DEFAULT_STARLETTE_REQUEST_JSON, "__wrapped__")
     and _DEFAULT_STARLETTE_REQUEST_BODY.__qualname__ == "Request.body"
     and not hasattr(_DEFAULT_STARLETTE_REQUEST_BODY, "__wrapped__")
+)
+_CAN_FAST_READ_REQUEST_BODY: bool = (
+    isinstance(_DEFAULT_STARLETTE_REQUEST_BODY, types.FunctionType)
+    and inspect.isasyncgenfunction(_DEFAULT_STARLETTE_REQUEST_STREAM)
+    and _DEFAULT_STARLETTE_REQUEST_BODY.__globals__ is _STARLETTE_REQUESTS_NS
+    and _DEFAULT_STARLETTE_REQUEST_STREAM.__globals__ is _STARLETTE_REQUESTS_NS
+    and _STARLETTE_REQUESTS_NS.get("__name__") == "starlette.requests"
+    and _DEFAULT_STARLETTE_REQUEST_BODY.__qualname__ == "Request.body"
+    and not hasattr(_DEFAULT_STARLETTE_REQUEST_BODY, "__wrapped__")
+    and _DEFAULT_STARLETTE_REQUEST_STREAM.__qualname__ == "Request.stream"
+    and not hasattr(_DEFAULT_STARLETTE_REQUEST_STREAM, "__wrapped__")
+    and _STARLETTE_REQUESTS_NS.get("ClientDisconnect") is _DEFAULT_CLIENT_DISCONNECT
 )
 _RESPONSE_LOC: tuple[str, ...] = ("response",)
 _DEFAULT_FORMAT_SSE_EVENT = format_sse_event
@@ -1738,7 +1752,58 @@ def get_request_handler(
                     body = await request.form(**limits)
                     file_stack.push_async_callback(body.close)
                 else:
-                    body_bytes = await request.body()
+                    if (
+                        _CAN_FAST_READ_REQUEST_BODY
+                        and type(request) is Request
+                        and Request.body is _DEFAULT_STARLETTE_REQUEST_BODY
+                        and Request.stream is _DEFAULT_STARLETTE_REQUEST_STREAM
+                        and _STARLETTE_REQUESTS_NS.get("ClientDisconnect")
+                        is _DEFAULT_CLIENT_DISCONNECT
+                        and "body" not in request.__dict__
+                        and "stream" not in request.__dict__
+                    ):
+                        req_dict = request.__dict__
+                        if "_body" in req_dict:
+                            body_bytes = req_dict["_body"]
+                        elif request._stream_consumed:
+                            raise RuntimeError("Stream consumed")
+                        else:
+                            receive = request._receive
+                            message = await receive()
+                            msg_type = message["type"]
+                            if msg_type == "http.request" and not message.get(
+                                "more_body", False
+                            ):
+                                request._stream_consumed = True
+                                raw_body = message.get("body", b"")
+                                if not raw_body:
+                                    body_bytes = b""
+                                elif type(raw_body) is bytes:
+                                    body_bytes = raw_body
+                                else:
+                                    body_bytes = b"".join((raw_body,))
+                                req_dict["_body"] = body_bytes
+                            else:
+                                chunks: list[bytes] = []
+                                while True:
+                                    if msg_type == "http.request":
+                                        chunk = message.get("body", b"")
+                                        if not message.get("more_body", False):
+                                            request._stream_consumed = True
+                                            if chunk:
+                                                chunks.append(chunk)
+                                            break
+                                        if chunk:
+                                            chunks.append(chunk)
+                                    elif msg_type == "http.disconnect":
+                                        request._is_disconnected = True
+                                        raise ClientDisconnect()
+                                    message = await receive()
+                                    msg_type = message["type"]
+                                body_bytes = b"".join(chunks)
+                                req_dict["_body"] = body_bytes
+                    else:
+                        body_bytes = await request.body()
                     if body_bytes:
                         json_body: Any = Undefined
                         content_type_value = request.headers.get("content-type")

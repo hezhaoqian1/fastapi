@@ -1,3 +1,5 @@
+import json
+import types
 from typing import Any, overload
 
 from fastapi.encoders import jsonable_encoder
@@ -8,6 +10,96 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.status import WS_1008_POLICY_VIOLATION
+
+_VALIDATION_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False,
+    allow_nan=False,
+    indent=None,
+    separators=(",", ":"),
+).encode
+_DEFAULT_JSON_DUMPS = json.dumps
+_DEFAULT_JSON_RESPONSE = JSONResponse
+_DEFAULT_RESPONSE_INIT: Any = Response.__init__
+_DEFAULT_JSON_RESPONSE_INIT: Any = JSONResponse.__init__
+_DEFAULT_JSON_RESPONSE_RENDER: Any = JSONResponse.render
+_DEFAULT_JSON_RESPONSE_INIT_HEADERS: Any = JSONResponse.init_headers
+_DEFAULT_JSONABLE_ENCODER = jsonable_encoder
+_STARLETTE_RESPONSES_NS: dict[str, Any] = (
+    _DEFAULT_JSON_RESPONSE_RENDER.__globals__
+    if isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
+    else {}
+)
+_CAN_FAST_VALIDATION_JSON_RESPONSE: bool = (
+    isinstance(_DEFAULT_RESPONSE_INIT, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_RESPONSE_INIT, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_RESPONSE_INIT_HEADERS, types.FunctionType)
+    and isinstance(_DEFAULT_JSONABLE_ENCODER, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_DUMPS, types.FunctionType)
+    and _STARLETTE_RESPONSES_NS.get("__name__") == "starlette.responses"
+    and "json" in _STARLETTE_RESPONSES_NS
+    and _DEFAULT_JSON_DUMPS.__module__ == "json"
+    and _DEFAULT_JSON_DUMPS.__qualname__ == "dumps"
+    and not hasattr(_DEFAULT_JSON_DUMPS, "__wrapped__")
+    and json.JSONEncoder.__module__ == "json.encoder"
+    and json.JSONEncoder.__qualname__ == "JSONEncoder"
+    and _DEFAULT_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_INIT.__qualname__ == "Response.__init__"
+    and not hasattr(_DEFAULT_RESPONSE_INIT, "__wrapped__")
+    and _DEFAULT_JSON_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_JSON_RESPONSE_INIT.__qualname__ == "JSONResponse.__init__"
+    and not hasattr(_DEFAULT_JSON_RESPONSE_INIT, "__wrapped__")
+    and _DEFAULT_JSON_RESPONSE_RENDER.__module__ == "starlette.responses"
+    and _DEFAULT_JSON_RESPONSE_RENDER.__qualname__ == "JSONResponse.render"
+    and not hasattr(_DEFAULT_JSON_RESPONSE_RENDER, "__wrapped__")
+    and _DEFAULT_JSON_RESPONSE_INIT_HEADERS.__module__ == "starlette.responses"
+    and _DEFAULT_JSON_RESPONSE_INIT_HEADERS.__qualname__ == "Response.init_headers"
+    and not hasattr(_DEFAULT_JSON_RESPONSE_INIT_HEADERS, "__wrapped__")
+    and _DEFAULT_JSONABLE_ENCODER.__module__ == "fastapi.encoders"
+    and _DEFAULT_JSONABLE_ENCODER.__qualname__ == "jsonable_encoder"
+    and not hasattr(_DEFAULT_JSONABLE_ENCODER, "__wrapped__")
+    and JSONResponse.media_type == "application/json"
+    and JSONResponse.charset == "utf-8"
+    and JSONResponse.__new__ is object.__new__
+)
+_PURE_JSON_PRIMITIVE_TYPES = frozenset((str, int, float, bool, type(None)))
+
+
+def _is_pure_json_validation_value(obj: Any, depth: int = 0) -> bool:
+    obj_type = type(obj)
+    if obj_type in _PURE_JSON_PRIMITIVE_TYPES:
+        return True
+    if depth >= 32:
+        return False
+    if obj_type is list or obj_type is tuple:
+        next_depth = depth + 1
+        for item in obj:
+            item_type = type(item)
+            if item_type in _PURE_JSON_PRIMITIVE_TYPES:
+                continue
+            if (
+                item_type is dict or item_type is list or item_type is tuple
+            ) and _is_pure_json_validation_value(item, next_depth):
+                continue
+            return False
+        return True
+    if obj_type is dict:
+        next_depth = depth + 1
+        for key, value in obj.items():
+            if type(key) is not str or (
+                key and key[0] == "_" and key.startswith("_sa")
+            ):
+                return False
+            val_type = type(value)
+            if val_type in _PURE_JSON_PRIMITIVE_TYPES:
+                continue
+            if (
+                val_type is dict or val_type is list or val_type is tuple
+            ) and _is_pure_json_validation_value(value, next_depth):
+                continue
+            return False
+        return True
+    return False
 
 
 def _truncate_ws_reason(detail: Any, max_bytes: int = 123) -> str:
@@ -59,9 +151,39 @@ async def http_exception_handler(
 async def request_validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
+    errors = exc.errors()
+    if (
+        _CAN_FAST_VALIDATION_JSON_RESPONSE
+        and JSONResponse is _DEFAULT_JSON_RESPONSE
+        and JSONResponse.__new__ is object.__new__
+        and Response.__init__ is _DEFAULT_RESPONSE_INIT
+        and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+        and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+        and JSONResponse.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+        and JSONResponse.media_type == "application/json"
+        and JSONResponse.charset == "utf-8"
+        and _STARLETTE_RESPONSES_NS.get("json") is json
+        and json.dumps is _DEFAULT_JSON_DUMPS
+        and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
+    ):
+        detail = (
+            errors
+            if _is_pure_json_validation_value(errors)
+            else jsonable_encoder(errors)
+        )
+        body = _VALIDATION_JSON_ENCODE({"detail": detail}).encode("utf-8")
+        response = _DEFAULT_JSON_RESPONSE.__new__(_DEFAULT_JSON_RESPONSE)
+        response.status_code = 422
+        response.background = None
+        response.body = body
+        response.raw_headers = [
+            (b"content-length", str(len(body)).encode("latin-1")),
+            (b"content-type", b"application/json"),
+        ]
+        return response
     return JSONResponse(
         status_code=422,
-        content={"detail": jsonable_encoder(exc.errors())},
+        content={"detail": jsonable_encoder(errors)},
     )
 
 
