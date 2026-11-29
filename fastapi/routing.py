@@ -970,6 +970,144 @@ class _SyncGeneratorStreamGuard:
             )
 
 
+_DEFAULT_CHECKPOINT_IF_CANCELLED = checkpoint_if_cancelled
+_DEFAULT_ASYNCIO_CURRENT_TASK = asyncio.current_task
+_CAN_FAST_ASYNCIO_CHECKPOINT = False
+_ANYIO_LOWLEVEL_DICT: dict[str, Any] = {}
+_ANYIO_EVENTLOOP_DICT: dict[str, Any] = {}
+_ANYIO_ASYNCIO_MODULE_DICT: dict[str, Any] = {}
+_SNIFFIO_MODULE_DICT: dict[str, Any] = {}
+_ANYIO_LOADED_BACKENDS: dict[str, Any] = {}
+_ANYIO_ASYNCIO_BACKEND: Any = None
+_ANYIO_ASYNCIO_BACKEND_DICT: Mapping[str, Any] = {}
+_ANYIO_ASYNCIO_TASK_STATES: Any = None
+_ANYIO_ASYNCIO_TASK_STATES_DATA: dict[Any, Any] = {}
+_ANYIO_ASYNCIO_CANCEL_SCOPE: type[Any] = object
+_DEFAULT_ANYIO_GET_ASYNC_BACKEND: Any = None
+_DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY: Any = None
+_DEFAULT_EVENTLOOP_SNIFFIO: Any = None
+_DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY: Any = None
+_DEFAULT_ASYNCIO_CHECKPOINT_IF_CANCELLED_ATTR: Any = None
+_SNIFFIO_THREAD_LOCAL: Any = None
+_SNIFFIO_CVAR: Any = None
+
+try:
+    import anyio._backends._asyncio as _anyio_asyncio_mod
+    import anyio._core._eventloop as _anyio_eventloop_mod
+    import anyio.lowlevel as _anyio_lowlevel_mod
+    import sniffio as _sniffio_mod
+
+    _probe_task_states = _anyio_asyncio_mod._task_states
+    _probe_task_states_data: Any = getattr(_probe_task_states, "data", None)
+    _probe_backend = _anyio_asyncio_mod.AsyncIOBackend
+    _probe_backend_cp_attr: Any = _probe_backend.__dict__.get("checkpoint_if_cancelled")
+    _probe_backend_cp_func: Any = (
+        _probe_backend_cp_attr.__func__
+        if isinstance(_probe_backend_cp_attr, classmethod)
+        else None
+    )
+    _probe_get_backend: Any = _anyio_lowlevel_mod.__dict__.get("get_async_backend")
+    _probe_ev_current_lib: Any = _anyio_eventloop_mod.__dict__.get(
+        "current_async_library"
+    )
+    _probe_ev_sniffio: Any = _anyio_eventloop_mod.__dict__.get("sniffio")
+    _probe_sniffio_current_lib: Any = _sniffio_mod.__dict__.get("current_async_library")
+    _probe_cancel_scope = _anyio_asyncio_mod.CancelScope
+    _probe_task_state = _anyio_asyncio_mod.TaskState
+    _probe_cs_instance = _probe_cancel_scope()
+    if (
+        isinstance(_probe_task_states, weakref.WeakKeyDictionary)
+        and type(_probe_task_states_data) is dict
+        and type(_DEFAULT_CHECKPOINT_IF_CANCELLED) is types.FunctionType
+        and _DEFAULT_CHECKPOINT_IF_CANCELLED.__module__ == "anyio.lowlevel"
+        and _DEFAULT_CHECKPOINT_IF_CANCELLED.__qualname__ == "checkpoint_if_cancelled"
+        and not hasattr(_DEFAULT_CHECKPOINT_IF_CANCELLED, "__wrapped__")
+        and type(_probe_get_backend) is types.FunctionType
+        and _probe_get_backend.__module__ == "anyio._core._eventloop"
+        and _probe_get_backend.__qualname__ == "get_async_backend"
+        and not hasattr(_probe_get_backend, "__wrapped__")
+        and type(_probe_ev_current_lib) is types.FunctionType
+        and _probe_ev_current_lib.__module__
+        in ("anyio._core._eventloop", "sniffio", "sniffio._impl")
+        and _probe_ev_current_lib.__qualname__ == "current_async_library"
+        and not hasattr(_probe_ev_current_lib, "__wrapped__")
+        and _probe_ev_sniffio in (None, _sniffio_mod)
+        and type(_probe_sniffio_current_lib) is types.FunctionType
+        and _probe_sniffio_current_lib.__module__.startswith("sniffio")
+        and _probe_sniffio_current_lib.__qualname__ == "current_async_library"
+        and not hasattr(_probe_sniffio_current_lib, "__wrapped__")
+        and type(_probe_backend_cp_func) is types.FunctionType
+        and _probe_backend_cp_func.__module__ == "anyio._backends._asyncio"
+        and _probe_backend_cp_func.__qualname__
+        == "AsyncIOBackend.checkpoint_if_cancelled"
+        and not hasattr(_probe_backend_cp_func, "__wrapped__")
+        and _anyio_asyncio_mod.__dict__.get("backend_class") is _probe_backend
+        and "cancel_scope" in getattr(_probe_task_state, "__slots__", ())
+        and isinstance(_probe_cancel_scope.__dict__.get("cancel_called"), property)
+        and isinstance(_probe_cancel_scope.__dict__.get("shield"), property)
+        and hasattr(_probe_cs_instance, "_cancel_called")
+        and hasattr(_probe_cs_instance, "_shield")
+        and hasattr(_probe_cs_instance, "_parent_scope")
+        and hasattr(_sniffio_mod, "thread_local")
+        and hasattr(type(_sniffio_mod.thread_local), "name")
+        and hasattr(_sniffio_mod, "current_async_library_cvar")
+        and isinstance(_anyio_eventloop_mod.loaded_backends, dict)
+    ):
+        _ANYIO_LOWLEVEL_DICT = _anyio_lowlevel_mod.__dict__
+        _ANYIO_EVENTLOOP_DICT = _anyio_eventloop_mod.__dict__
+        _ANYIO_ASYNCIO_MODULE_DICT = _anyio_asyncio_mod.__dict__
+        _SNIFFIO_MODULE_DICT = _sniffio_mod.__dict__
+        _ANYIO_LOADED_BACKENDS = _anyio_eventloop_mod.loaded_backends
+        _ANYIO_ASYNCIO_BACKEND = _probe_backend
+        _ANYIO_ASYNCIO_BACKEND_DICT = _probe_backend.__dict__
+        _ANYIO_ASYNCIO_TASK_STATES = _probe_task_states
+        _ANYIO_ASYNCIO_TASK_STATES_DATA = _probe_task_states_data
+        _ANYIO_ASYNCIO_CANCEL_SCOPE = _probe_cancel_scope
+        _DEFAULT_ANYIO_GET_ASYNC_BACKEND = _probe_get_backend
+        _DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY = _probe_ev_current_lib
+        _DEFAULT_EVENTLOOP_SNIFFIO = _probe_ev_sniffio
+        _DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY = _probe_sniffio_current_lib
+        _DEFAULT_ASYNCIO_CHECKPOINT_IF_CANCELLED_ATTR = _probe_backend_cp_attr
+        _SNIFFIO_THREAD_LOCAL = _sniffio_mod.thread_local
+        _SNIFFIO_CVAR = _sniffio_mod.current_async_library_cvar
+        _CAN_FAST_ASYNCIO_CHECKPOINT = True
+    del (
+        _anyio_asyncio_mod,
+        _anyio_eventloop_mod,
+        _anyio_lowlevel_mod,
+        _sniffio_mod,
+        _probe_task_states,
+        _probe_task_states_data,
+        _probe_backend,
+        _probe_backend_cp_attr,
+        _probe_backend_cp_func,
+        _probe_get_backend,
+        _probe_ev_current_lib,
+        _probe_ev_sniffio,
+        _probe_sniffio_current_lib,
+        _probe_cancel_scope,
+        _probe_task_state,
+        _probe_cs_instance,
+    )
+except Exception:  # pragma: no cover
+    _CAN_FAST_ASYNCIO_CHECKPOINT = False
+
+
+_SSE_KEEPALIVE = object()
+
+
+@types.coroutine
+def _yield_once() -> Generator[None, None, None]:
+    yield
+
+
+def _on_sse_timeout(channel: "_AsyncSSEChannel", waiter: asyncio.Future[Any]) -> None:
+    if not waiter.done():
+        if channel._item_waiter is waiter:
+            channel._item_waiter = None
+        waiter.set_result(_SSE_KEEPALIVE)
+
+
 class _AsyncGeneratorStreamRunner:
     """Pull-on-demand async generator runner backed by a standalone asyncio Task.
 
@@ -988,6 +1126,7 @@ class _AsyncGeneratorStreamRunner:
         "_pull_waiter",
         "_item_future",
         "_task",
+        "_consumer_task_ref",
         "_close_done",
         "_close_waiters",
         "_closed",
@@ -1009,6 +1148,7 @@ class _AsyncGeneratorStreamRunner:
         self._pull_waiter: asyncio.Future[None] | None = None
         self._item_future: asyncio.Future[Any] | None = None
         self._task: asyncio.Task[None] | None = None
+        self._consumer_task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None
         self._close_done: asyncio.Future[None] | None = None
         self._close_waiters = 0
         self._closed = False
@@ -1019,6 +1159,9 @@ class _AsyncGeneratorStreamRunner:
         aiter = self._aiter
         gen = self._gen
         assert aiter is not None
+        create_future = self._loop.create_future
+        aiter_anext = aiter.__anext__
+        transform = self._transform
         active_fut: asyncio.Future[Any] | None = None
         try:
             self._started = True
@@ -1027,7 +1170,7 @@ class _AsyncGeneratorStreamRunner:
                     break
                 fut = self._item_future
                 if fut is None:
-                    waiter: asyncio.Future[None] = self._loop.create_future()
+                    waiter: asyncio.Future[None] = create_future()
                     self._pull_waiter = waiter
                     await waiter
                     if self._closed:
@@ -1040,14 +1183,10 @@ class _AsyncGeneratorStreamRunner:
                     break
                 active_fut = fut
                 try:
-                    raw_item = await aiter.__anext__()
+                    raw_item = await aiter_anext()
                     if self._closed:
                         break
-                    item = (
-                        self._transform(raw_item)
-                        if self._transform is not None
-                        else raw_item
-                    )
+                    item = transform(raw_item) if transform is not None else raw_item
                 except StopAsyncIteration:
                     self._finishing = True
                     if not fut.done():
@@ -1083,11 +1222,58 @@ class _AsyncGeneratorStreamRunner:
         # Check for cancellation BEFORE pulling the next chunk so fast
         # producers stop promptly on disconnect (Issue #14680) without an
         # extra post-yield sleep(0) loop turn per chunk.
-        try:
-            await checkpoint_if_cancelled()
-        except BaseException:
-            await self.aclose()
-            raise
+        need_checkpoint = True
+        if (
+            _CAN_FAST_ASYNCIO_CHECKPOINT
+            and checkpoint_if_cancelled is _DEFAULT_CHECKPOINT_IF_CANCELLED
+            and _ANYIO_LOWLEVEL_DICT.get("get_async_backend")
+            is _DEFAULT_ANYIO_GET_ASYNC_BACKEND
+            and _ANYIO_EVENTLOOP_DICT.get("current_async_library")
+            is _DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY
+            and _ANYIO_EVENTLOOP_DICT.get("loaded_backends") is _ANYIO_LOADED_BACKENDS
+            and _ANYIO_EVENTLOOP_DICT.get("sniffio") is _DEFAULT_EVENTLOOP_SNIFFIO
+            and _SNIFFIO_MODULE_DICT.get("current_async_library")
+            is _DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY
+            and _ANYIO_LOADED_BACKENDS.get("asyncio") in (None, _ANYIO_ASYNCIO_BACKEND)
+            and _ANYIO_ASYNCIO_MODULE_DICT.get("backend_class")
+            is _ANYIO_ASYNCIO_BACKEND
+            and _ANYIO_ASYNCIO_BACKEND_DICT.get("checkpoint_if_cancelled")
+            is _DEFAULT_ASYNCIO_CHECKPOINT_IF_CANCELLED_ATTR
+            and _ANYIO_ASYNCIO_MODULE_DICT.get("_task_states")
+            is _ANYIO_ASYNCIO_TASK_STATES
+            and _ANYIO_ASYNCIO_MODULE_DICT.get("current_task")
+            is _DEFAULT_ASYNCIO_CURRENT_TASK
+            and _SNIFFIO_THREAD_LOCAL.name in (None, "asyncio")
+            and _SNIFFIO_CVAR.get() in (None, "asyncio")
+        ):
+            task = _DEFAULT_ASYNCIO_CURRENT_TASK()
+            if task is not None:
+                task_ref = self._consumer_task_ref
+                if task_ref is None or task_ref() is not task:
+                    task_ref = weakref.ref(task)
+                    self._consumer_task_ref = task_ref
+                state = _ANYIO_ASYNCIO_TASK_STATES_DATA.get(task_ref)
+                if state is None:
+                    need_checkpoint = False
+                else:
+                    cancel_scope = state.cancel_scope
+                    need_checkpoint = False
+                    while cancel_scope is not None:
+                        if type(cancel_scope) is not _ANYIO_ASYNCIO_CANCEL_SCOPE:
+                            need_checkpoint = True
+                            break
+                        if cancel_scope._cancel_called:
+                            need_checkpoint = True
+                            break
+                        if cancel_scope._shield:
+                            break
+                        cancel_scope = cancel_scope._parent_scope
+        if need_checkpoint:
+            try:
+                await checkpoint_if_cancelled()
+            except BaseException:
+                await self.aclose()
+                raise
         if self._closed:
             raise StopAsyncIteration
         fut: asyncio.Future[Any] = self._loop.create_future()
@@ -1118,6 +1304,7 @@ class _AsyncGeneratorStreamRunner:
         first_close = not self._closed
         if first_close:
             self._closed = True
+            self._consumer_task_ref = None
             item_future = self._item_future
             self._item_future = None
             if item_future is not None and not item_future.done():
@@ -1193,6 +1380,7 @@ class _AsyncSSEChannel:
         "_space_waiter",
         "_send_closed",
         "_recv_closed",
+        "_producer_woken",
     )
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -1203,6 +1391,7 @@ class _AsyncSSEChannel:
         self._space_waiter: asyncio.Future[None] | None = None
         self._send_closed = False
         self._recv_closed = False
+        self._producer_woken = False
 
     async def send(self, item: bytes) -> bool:
         if self._recv_closed or self._send_closed:
@@ -1221,6 +1410,7 @@ class _AsyncSSEChannel:
             try:
                 await space
             finally:
+                self._producer_woken = False
                 if self._space_waiter is space:
                     self._space_waiter = None
         if self._recv_closed or self._send_closed:
@@ -1239,6 +1429,7 @@ class _AsyncSSEChannel:
         if self._send_closed:
             return
         self._send_closed = True
+        self._producer_woken = False
         waiter = self._item_waiter
         if waiter is not None:
             self._item_waiter = None
@@ -1249,6 +1440,7 @@ class _AsyncSSEChannel:
         if self._recv_closed:
             return
         self._recv_closed = True
+        self._producer_woken = False
         self._buf_item = None
         self._buf_has_item = False
         space = self._space_waiter
@@ -1266,10 +1458,12 @@ class _AsyncSSEChannel:
         return self
 
     async def __anext__(self) -> bytes:
-        if self._buf_has_item:
-            # Yield once to the asyncio event loop so disconnect listeners and
-            # pending Task.cancel() scopes fire before popping/returning buffered items.
-            await asyncio.sleep(0)
+        if self._buf_has_item or self._producer_woken:
+            # Yield once to the asyncio event loop so disconnect listeners,
+            # pending Task.cancel() scopes, and any woken producer run before
+            # popping buffered items or arming a keepalive timer.
+            await _yield_once()
+            self._producer_woken = False
             if self._recv_closed:
                 await checkpoint_if_cancelled()
                 raise StopAsyncIteration
@@ -1283,6 +1477,7 @@ class _AsyncSSEChannel:
                     self._space_waiter = None
                     if not space.done():
                         space.set_result(None)
+                        self._producer_woken = True
                 return item
         if self._recv_closed:
             await checkpoint_if_cancelled()
@@ -1292,30 +1487,21 @@ class _AsyncSSEChannel:
             raise StopAsyncIteration
         waiter: asyncio.Future[Any] = self._loop.create_future()
         self._item_waiter = waiter
-        timed_out = False
-
-        def _on_timeout() -> None:
-            nonlocal timed_out
-            if not waiter.done():
-                timed_out = True
-                if self._item_waiter is waiter:
-                    self._item_waiter = None
-                waiter.set_result(KEEPALIVE_COMMENT)
-
-        timer = self._loop.call_later(_PING_INTERVAL, _on_timeout)
+        timer = self._loop.call_later(_PING_INTERVAL, _on_sse_timeout, self, waiter)
         try:
             res = await waiter
         finally:
             timer.cancel()
             if self._item_waiter is waiter:
                 self._item_waiter = None
-        if timed_out:
+        if res is _SSE_KEEPALIVE:
             return KEEPALIVE_COMMENT
         if res is _STREAM_END:
             if self._recv_closed:
                 await checkpoint_if_cancelled()
             raise StopAsyncIteration
-        return cast(bytes, res)
+        assert isinstance(res, bytes)
+        return res
 
 
 def _create_async_stream_content(
