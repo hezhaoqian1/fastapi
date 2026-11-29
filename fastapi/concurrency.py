@@ -1,5 +1,5 @@
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from contextlib import asynccontextmanager as asynccontextmanager
 from types import TracebackType
@@ -230,6 +230,110 @@ def _asynccontextmanager_with_shielded_exit(
     cm: AbstractAsyncContextManager[_T], cleanup_scope: CancelScope
 ) -> AbstractAsyncContextManager[_T]:
     return _ShieldedExitAsyncContextManager(cm, cleanup_scope)
+
+
+class _AsyncCleanupScopeEntry:
+    __slots__ = ("_cleanup_scopes", "_request_stack", "scope")
+
+    def __init__(
+        self,
+        cleanup_scopes: dict[Any, CancelScope],
+        request_stack: Any,
+    ) -> None:
+        self._cleanup_scopes = cleanup_scopes
+        self._request_stack = request_stack
+        self.scope = CancelScope()
+
+    def __enter__(self) -> CancelScope:
+        scope = self.scope.__enter__()
+        self._cleanup_scopes[self._request_stack] = scope
+        return scope
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        self._cleanup_scopes.pop(self._request_stack, None)
+        return self.scope.__exit__(exc_type, exc_value, traceback)
+
+
+class _DirectAsyncGenCM(AbstractAsyncContextManager[_T]):
+    __slots__ = ("_agen", "_cleanup_scope", "_was_shielded")
+
+    def __init__(
+        self,
+        agen: AsyncGenerator[_T, None],
+        cleanup_scope: CancelScope,
+    ) -> None:
+        self._agen = agen
+        self._cleanup_scope = cleanup_scope
+        self._was_shielded = False
+
+    async def __aenter__(self) -> _T:
+        self._was_shielded = self._cleanup_scope.shield
+        try:
+            return await anext(self._agen)
+        except StopAsyncIteration:
+            self._cleanup_scope.shield = self._was_shielded
+            raise RuntimeError("generator didn't yield") from None
+        except BaseException:
+            self._cleanup_scope.shield = self._was_shielded
+            raise
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        self._cleanup_scope.shield = True
+        suppressed = False
+        try:
+            if exc_type is None:
+                try:
+                    await anext(self._agen)
+                except StopAsyncIteration:
+                    pass
+                else:
+                    try:
+                        raise RuntimeError("generator didn't stop")
+                    finally:
+                        await self._agen.aclose()
+            else:
+                if exc_value is None:
+                    exc_value = exc_type()
+                try:
+                    await self._agen.athrow(exc_value)
+                except StopAsyncIteration as exc:
+                    suppressed = exc is not exc_value
+                except RuntimeError as exc:
+                    if exc is exc_value:
+                        exc.__traceback__ = traceback
+                        return False
+                    if (
+                        isinstance(exc_value, (StopIteration, StopAsyncIteration))
+                        and exc.__cause__ is exc_value
+                    ):
+                        exc_value.__traceback__ = traceback
+                        return False
+                    raise
+                except BaseException as exc:
+                    if exc is not exc_value:
+                        raise
+                    exc.__traceback__ = traceback
+                    return False
+                else:
+                    try:
+                        raise RuntimeError("generator didn't stop after athrow()")
+                    finally:
+                        await self._agen.aclose()
+        finally:
+            self._cleanup_scope.shield = self._was_shielded
+        if exc_type is None or suppressed:
+            await checkpoint_if_cancelled()
+        return suppressed
 
 
 class _DependencyConcurrency:

@@ -14,7 +14,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from functools import partial, reduce
@@ -55,13 +55,16 @@ from fastapi._compat import (
 )
 from fastapi.background import BackgroundTasks
 from fastapi.concurrency import (
+    _AsyncCleanupScopeEntry,
     _asynccontextmanager_with_shielded_exit,
     _contextmanager_with_concurrency_limit,
     _deferred_contextmanager_in_threadpool,
     _DependencyConcurrency,
+    _DirectAsyncGenCM,
     asynccontextmanager,
     contextmanager_in_threadpool,
 )
+from fastapi.dependencies import models as _dep_models
 from fastapi.dependencies.models import (
     _CALL_ASYNC_GEN,
     _CALL_CORO,
@@ -916,6 +919,10 @@ def add_param_to_fields(*, field: ModelField, dependant: Dependant) -> None:
         dependant.cookie_params.append(field)
 
 
+_DEFAULT_ASYNCCONTEXTMANAGER = asynccontextmanager
+_DEFAULT_SHIELDED_EXIT = _asynccontextmanager_with_shielded_exit
+
+
 async def _solve_generator(
     *,
     dependant: Dependant,
@@ -938,23 +945,43 @@ async def _solve_generator(
             _impartial(dependant.call)
         )
     if is_async_gen:
-        cm = (
-            cm_factory(**sub_values)
-            if cm_factory is not None
-            else asynccontextmanager(dependant.call)(**sub_values)
+        use_direct = (
+            _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
+            and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+            and _dep_models.asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
         )
-        cleanup_scopes: dict[AsyncExitStack, CancelScope] = request.scope.setdefault(
-            "fastapi_async_cleanup_scopes", {}
-        )
-        request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
-        cleanup_scope = cleanup_scopes.get(request_stack)
-        if cleanup_scope is None:
-            # The request stack outlives both dependency scopes. Enter this
-            # before the first async generator so it encloses their own scopes.
-            cleanup_scope = request_stack.enter_context(CancelScope())
-            cleanup_scopes[request_stack] = cleanup_scope
-            request_stack.callback(cleanup_scopes.pop, request_stack)
-        cm = _asynccontextmanager_with_shielded_exit(cm, cleanup_scope)
+        if use_direct:
+            agen = dependant.call(**sub_values)
+            cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
+                request.scope.setdefault("fastapi_async_cleanup_scopes", {})
+            )
+            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
+            cleanup_scope = cleanup_scopes.get(request_stack)
+            if cleanup_scope is None:
+                # The request stack outlives both dependency scopes. Enter this
+                # before the first async generator so it encloses their own scopes.
+                cleanup_scope = request_stack.enter_context(
+                    _AsyncCleanupScopeEntry(cleanup_scopes, request_stack)
+                )
+            cm: AbstractAsyncContextManager[Any] = _DirectAsyncGenCM(
+                agen, cleanup_scope
+            )
+        else:
+            cm = (
+                cm_factory(**sub_values)
+                if cm_factory is not None
+                else asynccontextmanager(dependant.call)(**sub_values)
+            )
+            cleanup_scopes = request.scope.setdefault(
+                "fastapi_async_cleanup_scopes", {}
+            )
+            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
+            cleanup_scope = cleanup_scopes.get(request_stack)
+            if cleanup_scope is None:
+                cleanup_scope = request_stack.enter_context(
+                    _AsyncCleanupScopeEntry(cleanup_scopes, request_stack)
+                )
+            cm = _asynccontextmanager_with_shielded_exit(cm, cleanup_scope)
     elif is_gen:
         resolved_cm_factory = (
             cm_factory if cm_factory is not None else contextmanager(dependant.call)
