@@ -1659,6 +1659,19 @@ class APIWebSocketRoute(routing.WebSocketRoute):
             child_scope["route"] = self
         return match, child_scope
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "matches":
+            _mark_route_mutated()
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "matches":
+            _mark_route_mutated()
+
+
+_DEFAULT_API_WEBSOCKET_ROUTE_MATCHES = APIWebSocketRoute.matches
+
 
 _FASTAPI_SCOPE_KEY = "fastapi"
 _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY = "effective_route_context"
@@ -1676,6 +1689,17 @@ _routes_version_lock = threading.Lock()
 _ROUTE_DISPATCH_MUTATION_ATTRS = frozenset(
     {"path_regex", "matches", "path", "param_convertors"}
 )
+_ROUTER_DISPATCH_MUTATION_ATTRS = frozenset(
+    {
+        "matches",
+        "handle",
+        "_get_routes_version",
+        "form_limits",
+        "include_context",
+        "original_router",
+    }
+)
+_ROUTER_ALWAYS_MARK_ATTRS = frozenset({"matches", "handle", "_get_routes_version"})
 
 
 def _mark_route_mutated() -> None:
@@ -3030,6 +3054,19 @@ class _IncludedRouter(BaseRoute):
     )
     _effective_low_priority_routes_version: int | None = None
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        should_mark = name in _ROUTER_DISPATCH_MUTATION_ATTRS and (
+            name in _ROUTER_ALWAYS_MARK_ATTRS or name in self.__dict__
+        )
+        super().__setattr__(name, value)
+        if should_mark:
+            _mark_route_mutated()
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name in _ROUTER_DISPATCH_MUTATION_ATTRS:
+            _mark_route_mutated()
+
     def _get_static_prefix(self) -> str | None:
         if (
             APIRouter.matches is not _DEFAULT_API_ROUTER_MATCHES
@@ -4175,11 +4212,30 @@ class _TrackedRouteList(list[BaseRoute]):
 _TOP_LEVEL_DYNAMIC_HTTP = 0
 _TOP_LEVEL_INCLUDED_ROUTER = 1
 _TOP_LEVEL_OTHER = 2
+_TOP_LEVEL_FLATTENED_API_ROUTE = 3
 
-_TopLevelStaticEntry = tuple[int, routing.Route, bool, re.Pattern[str]]
+
+@dataclass(frozen=True, slots=True)
+class _FlattenedIncludedEntry:
+    owner_router: _IncludedRouter
+    effective_context: _EffectiveRouteContext
+    original_route: APIRoute
+    form_limits_chain: tuple[_FormLimits, ...]
+
+    @property
+    def path(self) -> str:
+        return self.effective_context.path
+
+
+_TopLevelStaticEntry = tuple[
+    int,
+    routing.Route | _FlattenedIncludedEntry,
+    bool,
+    re.Pattern[str] | None,
+]
 _TopLevelDynamicEntry = tuple[
     int,
-    BaseRoute,
+    BaseRoute | _FlattenedIncludedEntry,
     int,
     str,
     bool,
@@ -4191,11 +4247,101 @@ _TopLevelDynamicEntry = tuple[
 class _AppDispatchState:
     routes_obj: _TrackedRouteList
     version: int
+    global_version: int
     mutation_version: int
+    has_flattened_included: bool
     static_http_routes: dict[str, tuple[_TopLevelStaticEntry, ...]]
     dynamic_candidates: tuple[_TopLevelDynamicEntry, ...]
     non_http_candidates: tuple[BaseRoute, ...]
     starlette_route_guards: tuple[tuple[routing.Route, re.Pattern[str]], ...]
+
+
+def _try_flatten_included_router_http(
+    inc: _IncludedRouter,
+    parent_form_limits: tuple[_FormLimits, ...],
+    seen_router_ids: set[int],
+    flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]],
+) -> bool:
+    if (
+        type(inc) is not _IncludedRouter
+        or "matches" in inc.__dict__
+        or "handle" in inc.__dict__
+    ):
+        return False
+    orig_router = inc.original_router
+    if (
+        type(orig_router) is not APIRouter
+        or "matches" in orig_router.__dict__
+        or "handle" in orig_router.__dict__
+        or type(orig_router)._get_routes_version is not _DEFAULT_GET_ROUTES_VERSION
+        or "_get_routes_version" in orig_router.__dict__
+    ):
+        return False
+    orig_routes = orig_router.routes
+    if (
+        type(orig_routes) is not _TrackedRouteList
+        or orig_routes._router_ref() is not orig_router
+    ):
+        return False
+    orig_id = id(orig_router)
+    if orig_id in seen_router_ids:
+        return False
+    seen_router_ids.add(orig_id)
+    try:
+        cand_state = inc._get_candidates_state()
+        chain_limits = (*parent_form_limits, inc.include_context.form_limits)
+        for cand in cand_state.candidates:
+            if isinstance(cand, _IncludedRouter):
+                if not _try_flatten_included_router_http(
+                    cand, chain_limits, seen_router_ids, flat_items
+                ):
+                    return False
+                continue
+            orig_route = cand.original_route
+            orig_type = type(orig_route)
+            if orig_type is APIWebSocketRoute and "matches" not in orig_route.__dict__:
+                continue
+            if orig_type is not APIRoute or "matches" in orig_route.__dict__:
+                return False
+            route_path = cand.path
+            path_regex = cand.path_regex
+            entry = _FlattenedIncludedEntry(
+                owner_router=inc,
+                effective_context=cand,
+                original_route=cast(APIRoute, orig_route),
+                form_limits_chain=chain_limits,
+            )
+            if (
+                not cand.param_convertors
+                and route_path.startswith("/")
+                and path_regex.pattern == f"^{re.escape(route_path)}$"
+                and path_regex.flags == re.UNICODE
+            ):
+                flat_items.append((True, route_path, entry))
+            else:
+                dyn_prefix = ""
+                if route_path.startswith("/"):
+                    expected_regex: re.Pattern[str] | None = None
+                    expected_convertors: dict[str, Any] | None = None
+                    try:
+                        expected_regex, _, expected_convertors = compile_path(
+                            route_path
+                        )
+                    except (AssertionError, ValueError):
+                        pass
+                    if (
+                        expected_regex is not None
+                        and path_regex == expected_regex
+                        and cand.param_convertors == expected_convertors
+                    ):
+                        brace_idx = route_path.find("{")
+                        dyn_prefix = (
+                            route_path if brace_idx == -1 else route_path[:brace_idx]
+                        )
+                flat_items.append((False, dyn_prefix, entry))
+        return True
+    finally:
+        seen_router_ids.remove(orig_id)
 
 
 def _build_top_level_static_http_child_scope(
@@ -4260,16 +4406,21 @@ def _build_app_dispatch_state(
     routes_obj: _TrackedRouteList,
     routes_snapshot: tuple[BaseRoute, ...],
     version: int,
+    global_version: int,
     mutation_version: int,
 ) -> _AppDispatchState:
     static_buckets: dict[str, list[_TopLevelStaticEntry]] = {}
     dynamic_candidates: list[_TopLevelDynamicEntry] = []
     non_http_candidates: list[BaseRoute] = []
     starlette_route_guards: list[tuple[routing.Route, re.Pattern[str]]] = []
+    has_flattened_included = False
+    next_idx = 0
 
-    for idx, route in enumerate(routes_snapshot):
+    for route in routes_snapshot:
         route_type = type(route)
         if route_type is APIRoute or route_type is routing.Route:
+            idx = next_idx
+            next_idx += 1
             http_route = cast(routing.Route, route)
             if "matches" in http_route.__dict__:
                 dynamic_candidates.append(
@@ -4327,10 +4478,36 @@ def _build_app_dispatch_state(
 
         non_http_candidates.append(route)
         if isinstance(route, _IncludedRouter):
+            flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]] = []
+            if _try_flatten_included_router_http(route, (), set(), flat_items):
+                has_flattened_included = True
+                for is_static, path_or_prefix, flat_entry in flat_items:
+                    idx = next_idx
+                    next_idx += 1
+                    if is_static:
+                        static_buckets.setdefault(path_or_prefix, []).append(
+                            (idx, flat_entry, True, None)
+                        )
+                    else:
+                        dynamic_candidates.append(
+                            (
+                                idx,
+                                flat_entry,
+                                _TOP_LEVEL_FLATTENED_API_ROUTE,
+                                path_or_prefix,
+                                True,
+                                None,
+                            )
+                        )
+                continue
+            idx = next_idx
+            next_idx += 1
             dynamic_candidates.append(
                 (idx, route, _TOP_LEVEL_INCLUDED_ROUTER, "", False, None)
             )
         else:
+            idx = next_idx
+            next_idx += 1
             dynamic_candidates.append((idx, route, _TOP_LEVEL_OTHER, "", False, None))
 
     static_http_routes = {
@@ -4339,7 +4516,9 @@ def _build_app_dispatch_state(
     return _AppDispatchState(
         routes_obj=routes_obj,
         version=version,
+        global_version=global_version,
         mutation_version=mutation_version,
+        has_flattened_included=has_flattened_included,
         static_http_routes=static_http_routes,
         dynamic_candidates=tuple(dynamic_candidates),
         non_http_candidates=tuple(non_http_candidates),
@@ -4718,12 +4897,26 @@ class APIRouter(routing.Router):
             self._app_dispatch_state = None
             _global_routes_version += 1
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        should_mark = name in _ROUTER_DISPATCH_MUTATION_ATTRS and (
+            name in _ROUTER_ALWAYS_MARK_ATTRS or name in self.__dict__
+        )
+        super().__setattr__(name, value)
+        if should_mark:
+            _mark_route_mutated()
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name in _ROUTER_DISPATCH_MUTATION_ATTRS:
+            _mark_route_mutated()
+
     def _get_app_dispatch_state(
         self, routes: list[BaseRoute]
     ) -> _AppDispatchState | None:
         if type(routes) is not _TrackedRouteList or routes._router_ref() is not self:
             return None
         version = self._routes_version
+        global_version = _global_routes_version
         mutation_version = _route_mutation_version
         state = self._app_dispatch_state
         if (
@@ -4731,6 +4924,10 @@ class APIRouter(routing.Router):
             and state.routes_obj is routes
             and state.version == version
             and state.mutation_version == mutation_version
+            and (
+                not state.has_flattened_included
+                or state.global_version == global_version
+            )
         ):
             guards = state.starlette_route_guards
             if not guards:
@@ -4748,6 +4945,7 @@ class APIRouter(routing.Router):
             routes_obj=routes,
             routes_snapshot=snapshot,
             version=version,
+            global_version=global_version,
             mutation_version=mutation_version,
         )
         with _routes_version_lock:
@@ -4755,6 +4953,10 @@ class APIRouter(routing.Router):
                 self.routes is routes
                 and self._routes_version == version
                 and _route_mutation_version == mutation_version
+                and (
+                    not new_state.has_flattened_included
+                    or _global_routes_version == global_version
+                )
             ):
                 self._app_dispatch_state = new_state
         return new_state
@@ -4928,16 +5130,27 @@ class APIRouter(routing.Router):
             routing.Route.matches is _DEFAULT_STARLETTE_ROUTE_MATCHES
         )
         use_fast_router = APIRouter.matches is _DEFAULT_API_ROUTER_MATCHES
+        use_fast_router_handle = APIRouter.handle is _DEFAULT_API_ROUTER_HANDLE
+        use_fast_ws_route = (
+            APIWebSocketRoute.matches is _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES
+        )
         state = (
             self._get_app_dispatch_state(routes)
             if (use_fast_api_route and use_fast_starlette_route and not has_eff_ctx)
             else None
         )
+        if (
+            state is not None
+            and state.has_flattened_included
+            and not (use_fast_router and use_fast_router_handle and use_fast_ws_route)
+        ):
+            state = None
 
         match_plan_installed = False
         previous_match_plan: Any = _SCOPE_MISSING
         partial: tuple[BaseRoute, Scope] | None = None
         selected: tuple[BaseRoute, Scope] | None = None
+        selected_flat: tuple[_FlattenedIncludedEntry, Scope] | None = None
         fallback_to_linear = False
         try:
             if state is not None and scope_type == "http":
@@ -4947,19 +5160,38 @@ class APIRouter(routing.Router):
                         method: str = scope["method"]
                         best_full_idx: int | None = None
                         best_full_route: routing.Route | None = None
+                        best_full_flat: _FlattenedIncludedEntry | None = None
                         best_full_is_api = False
                         best_partial_idx: int | None = None
                         best_partial_route: routing.Route | None = None
+                        best_partial_flat: _FlattenedIncludedEntry | None = None
                         best_partial_is_api = False
 
                         static_entries = state.static_http_routes.get(route_path)
                         if static_entries is not None:
                             for (
                                 static_idx,
-                                static_route,
+                                static_target,
                                 is_api_route,
                                 built_regex,
                             ) in static_entries:
+                                if built_regex is None:
+                                    flat_static = cast(
+                                        _FlattenedIncludedEntry, static_target
+                                    )
+                                    if "matches" in flat_static.original_route.__dict__:
+                                        fallback_to_linear = True
+                                        break
+                                    flat_methods = flat_static.effective_context.methods
+                                    if not flat_methods or method in flat_methods:
+                                        best_full_idx = static_idx
+                                        best_full_flat = flat_static
+                                        break
+                                    if best_partial_idx is None:
+                                        best_partial_idx = static_idx
+                                        best_partial_flat = flat_static
+                                    continue
+                                static_route = cast(routing.Route, static_target)
                                 if (
                                     "matches" in static_route.__dict__
                                     or static_route.path_regex is not built_regex
@@ -4978,7 +5210,15 @@ class APIRouter(routing.Router):
                                     best_partial_is_api = is_api_route
 
                         if not fallback_to_linear:
-                            dyn_partial: tuple[int, BaseRoute, Scope] | None = None
+                            dyn_partial: (
+                                tuple[
+                                    int,
+                                    BaseRoute | _FlattenedIncludedEntry,
+                                    Scope,
+                                    bool,
+                                ]
+                                | None
+                            ) = None
                             for (
                                 dyn_idx,
                                 dyn_route,
@@ -4992,6 +5232,32 @@ class APIRouter(routing.Router):
                                     and dyn_idx > best_full_idx
                                 ):
                                     break
+                                if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
+                                    flat_dyn = cast(_FlattenedIncludedEntry, dyn_route)
+                                    if "matches" in flat_dyn.original_route.__dict__:
+                                        fallback_to_linear = True
+                                        break
+                                    if dyn_prefix and not route_path.startswith(
+                                        dyn_prefix
+                                    ):
+                                        continue
+                                    match, child_scope = _match_http_route(
+                                        flat_dyn.effective_context,
+                                        route_path,
+                                        method,
+                                        scope,
+                                    )
+                                    if match == Match.FULL:
+                                        selected_flat = (flat_dyn, child_scope)
+                                        break
+                                    if match == Match.PARTIAL and dyn_partial is None:
+                                        dyn_partial = (
+                                            dyn_idx,
+                                            flat_dyn,
+                                            child_scope,
+                                            True,
+                                        )
+                                    continue
                                 if kind == _TOP_LEVEL_DYNAMIC_HTTP:
                                     http_route = cast(routing.Route, dyn_route)
                                     if "matches" in http_route.__dict__:
@@ -5044,16 +5310,35 @@ class APIRouter(routing.Router):
                                     else:
                                         match, child_scope = inc_router.matches(scope)
                                 else:
-                                    match, child_scope = dyn_route.matches(scope)
+                                    match, child_scope = cast(
+                                        BaseRoute, dyn_route
+                                    ).matches(scope)
 
                                 if match == Match.FULL:
-                                    selected = (dyn_route, child_scope)
+                                    selected = (cast(BaseRoute, dyn_route), child_scope)
                                     break
                                 if match == Match.PARTIAL and dyn_partial is None:
-                                    dyn_partial = (dyn_idx, dyn_route, child_scope)
+                                    dyn_partial = (
+                                        dyn_idx,
+                                        cast(BaseRoute, dyn_route),
+                                        child_scope,
+                                        False,
+                                    )
 
-                            if selected is None:
-                                if best_full_route is not None:
+                            if (
+                                not fallback_to_linear
+                                and selected is None
+                                and selected_flat is None
+                            ):
+                                if best_full_flat is not None:
+                                    selected_flat = (
+                                        best_full_flat,
+                                        _build_static_http_child_scope(
+                                            best_full_flat.effective_context,
+                                            scope,
+                                        ),
+                                    )
+                                elif best_full_route is not None:
                                     selected = (
                                         best_full_route,
                                         _build_top_level_static_http_child_scope(
@@ -5066,7 +5351,26 @@ class APIRouter(routing.Router):
                                     best_partial_idx is None
                                     or dyn_partial[0] < best_partial_idx
                                 ):
-                                    selected = (dyn_partial[1], dyn_partial[2])
+                                    if dyn_partial[3]:
+                                        selected_flat = (
+                                            cast(
+                                                _FlattenedIncludedEntry, dyn_partial[1]
+                                            ),
+                                            dyn_partial[2],
+                                        )
+                                    else:
+                                        selected = (
+                                            cast(BaseRoute, dyn_partial[1]),
+                                            dyn_partial[2],
+                                        )
+                                elif best_partial_flat is not None:
+                                    selected_flat = (
+                                        best_partial_flat,
+                                        _build_static_http_child_scope(
+                                            best_partial_flat.effective_context,
+                                            scope,
+                                        ),
+                                    )
                                 elif best_partial_route is not None:
                                     selected = (
                                         best_partial_route,
@@ -5136,6 +5440,33 @@ class APIRouter(routing.Router):
                         partial = (route, child_scope)
                 if selected is None and partial is not None:
                     selected = partial
+
+            if selected_flat is not None:
+                flat_entry, child_scope = selected_flat
+                if match_plan_installed:
+                    _restore_fastapi_scope_key(
+                        scope, _FASTAPI_MATCH_PLAN_KEY, previous_match_plan
+                    )
+                    match_plan_installed = False
+                for lim in flat_entry.form_limits_chain:
+                    if lim:
+                        _apply_router_form_limits(scope, lim)
+                if child_scope:
+                    _update_scope(scope, child_scope)
+                eff_ctx = flat_entry.effective_context
+                if scope.get("fastapi.telemetry") is not None:
+                    _route_selected(
+                        scope=scope,
+                        path=getattr(eff_ctx.starlette_route, "path_format", None)
+                        or eff_ctx.path_format,
+                        mount=False,
+                    )
+                fastapi_scope = _get_fastapi_scope(scope)
+                fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = flat_entry.owner_router
+                fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = eff_ctx
+                scope["route"] = flat_entry.original_route
+                await flat_entry.original_route.handle(scope, receive, send)
+                return
 
             if selected is not None:
                 route, child_scope = selected
