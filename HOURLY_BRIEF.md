@@ -1,4 +1,4 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 02:57 Milestone (Audit-7 Compat Fix `a423aca` + PR #33 `c5575ed` — `5,991 passed`, 0 Open Audit Findings!)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 03:15 Milestone (PR #34 Merged `6c7f341` — `5,994 passed`, Direct `Request._receive()` Eliminates AsyncGen/`_weakrefset.add` on POST/PUT/PATCH, 422 Handler `1.74×`!)
 
 ## PR #9 – PR #32 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入）** — `5,640 passed`，`diff-reviewer` `APPROVE`，`SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零。
@@ -75,6 +75,9 @@
   - **100 req × 100 chunk 实测收益**：`W10_sse_async_stream_100` **`2,386.29 → 1,583.41 µs/req`（`1.51×`，`-33.6%`，`-77,400` calls）**；`W9_jsonl_async_stream_100` **`1,943.21 → 1,478.85 µs/req`（`1.31×`，`-23.9%`，`-50,500` calls）**；
   - +4 条红→绿单测（[test_pr33_streaming_loop_and_checkpoint_fast_path.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr33_streaming_loop_and_checkpoint_fast_path.py)），全量 **`5,988 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 复审 **`VERDICT: APPROVE`**！
 - **Audit-7 增量审计修复（`a423aca`，PR #26–#32 独立只读审计 3 项实锤缺陷 100% 清零）**：**✅ 可以并（已合入）** — 严格 3/3 先红测再修：修 `P1`（[dependencies/utils.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py) 去除 `is_bytes_seq_file` 互斥条件，恢复 `list[bytes] | bytes = File()` 直接/可选/Form `BaseModel` 返回 200）、修 `P2`（[dependencies/models.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/models.py) + `utils.py` 新增 `sync_cm_decorator` 校验与对称复用，消除 `dep_models.contextmanager` 双包与解绑残留）、修 `P3`（[routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) `_RouterIncludeContext.__post_init__` `_initialized` 标记捕获 `delattr` 后重赋值），+3 条回归单测（[test_audit7_pr28_pr29_compat_fixes.py](file:///D:/oss-labs/fastapi/tests/lab/test_audit7_pr28_pr29_compat_fixes.py)），全量 **`5,991 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 首轮 **`VERDICT: APPROVE`**！
+- **PR #34（`6c7f341`，直接 `Request._receive()` 请求体直读 + 预构 `JSONEncoder` 快速 422 响应）**：**✅ 可以并（已合入）** — [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 在未篡改 `Request.body`/`Request.stream`/`ClientDisconnect` 且 `type(request) is Request` 时直接调用 `request._receive()` 写入 `request._body` 与 `_stream_consumed`，彻底消除每次非表单 `POST`/`PUT`/`PATCH` 的 `Request.stream()` 异步生成器与 `_weakrefset.add` 开销（完整保留多 chunk/空体/`bytearray`/`http.disconnect`/后续 `request.body()` 与 `request.stream()` 语义）；[exception_handlers.py](file:///D:/oss-labs/fastapi/fastapi/exception_handlers.py) 为纯 JSON 422 错误跳过 `jsonable_encoder`（精确类型校验 + 深度 32 防环 + 拒绝 `"_sa"` 键）并用预构标准库 `json.JSONEncoder(...).encode` 直构 `JSONResponse`：
+  - **实测收益**：`POST /items` 200 **`40.04 → 36.39 µs/req`（`1.10×`，`-9.1%`，calls `-9.0%`）**；`request_validation_exception_handler` 微基准 **`13.56 → 7.78 µs`（`1.74×`，`-42.6%`）**，`POST /items` 422 calls **`-18.0%`**，`_weakrefset.add`/`Request.body`/`encoders.py` 全部跌出 Top-12；
+  - +3 条红→绿单测（[test_pr34_fast_body_read_and_422_handler.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr34_fast_body_read_and_422_handler.py)），全量 **`5,994 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 复审 **`VERDICT: APPROVE`**！
 
 ## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：
@@ -95,7 +98,7 @@
 | `diamond_depth10_security` | `409.18 -> 0.90 ms` (**455.7×**) | `2,048 -> 22` | `8,280.90 -> 30.60 µs` (**270.6×**) | — |
 | `diamond_depth8_uploadfile` | `93.42 -> 0.39 ms` (**240.8×**) | `512 -> 18` | `296,010.55 -> 401.35 µs` (**737.5×**) | — |
 
-- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#33 + Audit-7 连续 20 个小块全部 `APPROVE` 落地**（`5,991 passed`，全四维审计 0 遗留缺陷）；立即切入 **PR #34（`routing.py` 直接 `Request._receive()` 读取 JSON/bytes 请求体彻底消除每 POST 的 `Request.stream()` asyncgen 与 `_weakrefset.add` + `exception_handlers.py` 预构 `JSONEncoder` 快速 422 编码）**，随后推进 **PR #35（`Header(BaseModel)` 单遍扫描 + 快速 Cookie 解析）**。
+- **当前单点（快节奏小切片，工作区 0 文件）**：**PR #18A–#34 + Audit-7 连续 21 个小块全部 `APPROVE` 落地**（`5,994 passed`，`POST` 直接读体消除 `Request.stream()` asyncgen/`_weakrefset.add`，422 handler `1.74×`）；立即切入 **PR #35（`Header(BaseModel)` 单遍原始字节扫描消除 $F\times H$ `Headers.__getitem__` + 快速 Cookie 解析跳过无引号 `http.cookies._unquote` 正则）**，完成后跑 200 路由真实 `uvicorn` `cProfile` 阶段验收！
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
