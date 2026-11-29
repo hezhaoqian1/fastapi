@@ -871,7 +871,8 @@ def test_locked_contract_computed_fields_build_counts_2_2() -> None:
         schemas.append(app.openapi()["components"]["schemas"])
         build_counts.append(schema_builds)
 
-    assert build_counts == [2, 2]
+    # PR #16 removed the redundant get_flat_models_from_fields() pass inside get_definitions().
+    assert build_counts == [1, 1]
     assert schemas[0] == schemas[1]
     assert set(schemas[0]) == {"Item", "Envelope"}
 

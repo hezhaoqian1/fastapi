@@ -4,7 +4,7 @@ import threading
 import types
 import typing
 import warnings
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, is_dataclass
@@ -14,10 +14,13 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from functools import lru_cache
+from itertools import islice
 from typing import (
     Annotated,
     Any,
     Literal,
+    NotRequired,
+    Required,
     Union,
     cast,
     get_args,
@@ -49,15 +52,21 @@ from pydantic._internal._schema_generation_shared import (  # type: ignore[attr-
 )
 from pydantic.fields import ComputedFieldInfo
 from pydantic.fields import FieldInfo as FieldInfo
+from pydantic.json_schema import DefsRef as DefsRef
 from pydantic.json_schema import GenerateJsonSchema as _GenerateJsonSchema
+from pydantic.json_schema import JsonSchemaKeyT as JsonSchemaKeyT
+from pydantic.json_schema import JsonSchemaMode as JsonSchemaMode
 from pydantic.json_schema import JsonSchemaValue as JsonSchemaValue
 from pydantic_core import CoreSchema as CoreSchema
 from pydantic_core import PydanticUndefined
 from pydantic_core import Url as Url
 from pydantic_core.core_schema import (
+    DefinitionsSchema,
+)
+from pydantic_core.core_schema import (
     with_info_plain_validator_function as with_info_plain_validator_function,
 )
-from typing_extensions import is_typeddict
+from typing_extensions import ReadOnly, is_typeddict
 from typing_inspection.typing_objects import is_typealiastype
 
 RequiredParam = PydanticUndefined
@@ -78,7 +87,14 @@ def evaluate_forwardref(
     )
 
 
+_SYNTHETIC_VAL_DEF_MARKER = object()
+
+
 class GenerateJsonSchema(_GenerateJsonSchema):
+    _definitions_reachability: (
+        dict[int, tuple[dict[str, Any], set[str], set[str]]] | None
+    ) = None
+
     # TODO: remove when this is merged (or equivalent): https://github.com/pydantic/pydantic/pull/12841
     # and dropping support for any version of Pydantic before that one (so, in a very long time)
     def bytes_schema(self, schema: CoreSchema) -> JsonSchemaValue:
@@ -92,6 +108,103 @@ class GenerateJsonSchema(_GenerateJsonSchema):
             json_schema["contentEncoding"] = "base64"
         self.update_with_validations(json_schema, schema, self.ValidationsMapping.bytes)
         return json_schema
+
+    def generate_definitions(
+        self,
+        inputs: Sequence[tuple[JsonSchemaKeyT, JsonSchemaMode, CoreSchema]],
+    ) -> tuple[
+        dict[tuple[JsonSchemaKeyT, JsonSchemaMode], JsonSchemaValue],
+        dict[DefsRef, JsonSchemaValue],
+    ]:
+        reachability_cache: dict[int, tuple[dict[str, Any], set[str], set[str]]] = {}
+        val_only_defs: list[CoreSchema] = []
+        seen_val_refs: set[str] = set()
+        walk_seen: set[
+            tuple[
+                int,
+                Literal["validation", "serialization"],
+                Literal["validation", "serialization"],
+            ]
+        ] = set()
+        for _, mode, core_schema in inputs:
+            if mode != "serialization":
+                continue
+            for defs_schema in _iter_definitions_schemas(core_schema, walk_seen):
+                defs_id = id(defs_schema)
+                cached = reachability_cache.get(defs_id)
+                if cached is None:
+                    cached = _get_definitions_reachability(defs_schema, "serialization")
+                    reachability_cache[defs_id] = cached
+                _, _, reachable_val = cached
+                if reachable_val:
+                    for definition in defs_schema["definitions"]:
+                        if (
+                            isinstance(definition, dict)
+                            and isinstance((ref := definition.get("ref")), str)
+                            and ref in reachable_val
+                            and ref not in seen_val_refs
+                        ):
+                            seen_val_refs.add(ref)
+                            val_only_defs.append(definition)
+
+        prev_cache = self._definitions_reachability
+        self._definitions_reachability = reachability_cache
+        try:
+            if not val_only_defs:
+                return super().generate_definitions(inputs=inputs)
+            synthetic_defs_schema: DefinitionsSchema = {
+                "type": "definitions",
+                "schema": {"type": "none"},
+                "definitions": val_only_defs,
+            }
+            augmented_inputs: list[tuple[Any, JsonSchemaMode, CoreSchema]] = [
+                *inputs,
+                (_SYNTHETIC_VAL_DEF_MARKER, "validation", synthetic_defs_schema),
+            ]
+            raw_map, definitions = super().generate_definitions(inputs=augmented_inputs)
+        finally:
+            self._definitions_reachability = prev_cache
+
+        raw_map.pop((_SYNTHETIC_VAL_DEF_MARKER, "validation"), None)
+        return (
+            cast(
+                dict[tuple[JsonSchemaKeyT, JsonSchemaMode], JsonSchemaValue],
+                raw_map,
+            ),
+            definitions,
+        )
+
+    def definitions_schema(self, schema: DefinitionsSchema) -> JsonSchemaValue:
+        if self.mode == "serialization":
+            cached = (
+                self._definitions_reachability.get(id(schema))
+                if self._definitions_reachability is not None
+                else None
+            )
+            was_prescanned = cached is not None
+            if cached is None:
+                cached = _get_definitions_reachability(schema, self.mode)
+            defs_by_ref, reachable_ser, reachable_val = cached
+            if defs_by_ref:
+                keep_refs = (
+                    reachable_ser if was_prescanned else (reachable_ser | reachable_val)
+                )
+                if any(ref not in keep_refs for ref in defs_by_ref):
+                    filtered_definitions = [
+                        definition
+                        for definition in schema["definitions"]
+                        if not (
+                            isinstance(definition, dict)
+                            and isinstance((ref := definition.get("ref")), str)
+                            and ref not in keep_refs
+                        )
+                    ]
+                    filtered_schema: DefinitionsSchema = {
+                        **schema,
+                        "definitions": filtered_definitions,
+                    }
+                    return super().definitions_schema(filtered_schema)
+        return super().definitions_schema(schema)
 
 
 # TODO: remove when dropping support for Pydantic < v2.12.3
@@ -660,6 +773,21 @@ class ModelField:
         return id(self)
 
 
+def _annotation_field_exclude_state(annotation: Any) -> bool | None:
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        exclude = _annotation_field_exclude_state(args[0]) if args else None
+        for meta in args[1:]:
+            if isinstance(meta, FieldInfo) and meta.exclude is not None:
+                exclude = meta.exclude
+        return exclude
+    if origin in (Required, NotRequired, ReadOnly):
+        args = get_args(annotation)
+        return _annotation_field_exclude_state(args[0]) if args else None
+    return None
+
+
 def _annotation_has_computed_fields(annotation: Any, *, known_types: set[Any]) -> bool:
     if is_typealiastype(annotation):
         if annotation in known_types:
@@ -674,11 +802,13 @@ def _annotation_has_computed_fields(annotation: Any, *, known_types: set[Any]) -
         known_types.add(annotation)
         if annotation.model_computed_fields:
             return True
+        is_root_model = bool(getattr(annotation, "__pydantic_root_model__", False))
         return any(
             _annotation_has_computed_fields(
                 field_info.annotation, known_types=known_types
             )
             for field_info in annotation.model_fields.values()
+            if is_root_model or not field_info.exclude
         )
     if isinstance(annotation, type) and is_dataclass(annotation):
         if annotation in known_types:
@@ -694,6 +824,7 @@ def _annotation_has_computed_fields(annotation: Any, *, known_types: set[Any]) -
                     field_info.annotation, known_types=known_types
                 )
                 for field_info in pydantic_fields.values()
+                if not field_info.exclude
             )
         for base in annotation.__mro__:
             base_decorators = base.__dict__.get("__pydantic_decorators__")
@@ -704,10 +835,18 @@ def _annotation_has_computed_fields(annotation: Any, *, known_types: set[Any]) -
                     getattr(attr_value, "decorator_info", None), ComputedFieldInfo
                 ):
                     return True
-        return any(
-            _annotation_has_computed_fields(dc_field.type, known_types=known_types)
-            for dc_field in dataclass_fields(annotation)
-        )
+        for dc_field in dataclass_fields(annotation):
+            field_exclude = _annotation_field_exclude_state(dc_field.type)
+            if (
+                isinstance(dc_field.default, FieldInfo)
+                and dc_field.default.exclude is not None
+            ):
+                field_exclude = dc_field.default.exclude
+            if field_exclude:
+                continue
+            if _annotation_has_computed_fields(dc_field.type, known_types=known_types):
+                return True
+        return False
     if is_typeddict(annotation):
         if annotation in known_types:
             return False
@@ -715,6 +854,7 @@ def _annotation_has_computed_fields(annotation: Any, *, known_types: set[Any]) -
         return any(
             _annotation_has_computed_fields(field_type, known_types=known_types)
             for field_type in getattr(annotation, "__annotations__", {}).values()
+            if not _annotation_field_exclude_state(field_type)
         )
     origin = get_origin(annotation)
     if origin is not None and (
@@ -742,53 +882,796 @@ _NON_SCHEMA_CORE_KEYS = frozenset(
         "discriminator",
         "include",
         "exclude",
+        "json_schema_input_schema",
+        "python_schema",
+        "serialization",
     }
 )
+_NO_SERIALIZATION_OVERRIDE = object()
 
 
-def _core_schema_has_computed_fields(schema: Any, seen: set[int]) -> bool:
+def _get_serialization_override_schema(schema: dict[str, Any]) -> Any:
+    ser_schema = schema.get("serialization")
+    if not isinstance(ser_schema, dict):
+        return _NO_SERIALIZATION_OVERRIDE
+    ser_type = ser_schema.get("type")
+    if ser_type in ("function-plain", "function-wrap"):
+        return_schema = ser_schema.get("return_schema")
+        if return_schema is not None:
+            return return_schema
+    elif ser_type in ("format", "to-string"):
+        return None
+    elif ser_type == "model" and "schema" in ser_schema:
+        return ser_schema["schema"]
+    return _NO_SERIALIZATION_OVERRIDE
+
+
+def _typed_dict_mro_for_bases(bases: tuple[type[Any], ...]) -> tuple[type[Any], ...]:
+    seqs = [deque(_typed_dict_mro(base)) for base in bases] + [deque(bases)]
+    result: list[type[Any]] = []
+    while True:
+        non_empty = [seq for seq in seqs if seq]
+        if not non_empty:
+            return tuple(result)
+        candidate: type[Any] | None = None
+        for seq in non_empty:
+            candidate = seq[0]
+            if any(candidate in islice(other, 1, None) for other in non_empty):
+                candidate = None
+            else:
+                break
+        if candidate is None:
+            return tuple(result)
+        result.append(candidate)
+        for seq in non_empty:
+            if seq[0] == candidate:
+                seq.popleft()
+
+
+def _typed_dict_mro(tp: type[Any]) -> tuple[type[Any], ...]:
+    if not is_typeddict(tp):
+        try:
+            return tp.__mro__
+        except AttributeError:
+            pass
+    raw_bases = (
+        getattr(tp, "__orig_bases__", ())
+        if is_typeddict(tp)
+        else getattr(tp, "__bases__", ())
+    )
+    bases = tuple(base for base in raw_bases if isinstance(base, type))
+    return (tp,) + _typed_dict_mro_for_bases(bases)
+
+
+def _get_typed_dict_config(cls: Any) -> dict[str, Any] | None:
+    if not isinstance(cls, type):
+        return None
+    for base in _typed_dict_mro(cls):
+        if "__pydantic_config__" in base.__dict__:
+            config = base.__dict__["__pydantic_config__"]
+            return config if isinstance(config, dict) else None
+    return None
+
+
+def _get_schema_mode_override(
+    schema_type: Any,
+    schema: dict[str, Any],
+    *,
+    base_mode: Literal["validation", "serialization"],
+    current_mode: Literal["validation", "serialization"],
+) -> Literal["validation", "serialization"]:
+    cls = schema.get("cls")
+    config: Any = None
+    if schema_type == "model":
+        config = getattr(cls, "model_config", None)
+    elif schema_type == "dataclass":
+        config = getattr(cls, "__pydantic_config__", None)
+    elif schema_type == "typed-dict":
+        config = _get_typed_dict_config(cls)
+    else:
+        return current_mode
+    if not isinstance(config, dict):
+        return current_mode
+    mode_override = config.get("json_schema_mode_override")
+    if mode_override == "validation":
+        return "validation"
+    if mode_override == "serialization":
+        return "serialization"
+    return base_mode
+
+
+def _iter_definitions_schemas(
+    schema: Any,
+    seen: set[
+        tuple[
+            int,
+            Literal["validation", "serialization"],
+            Literal["validation", "serialization"],
+        ]
+    ],
+) -> list[DefinitionsSchema]:
+    result: list[DefinitionsSchema] = []
+    stack: list[
+        tuple[
+            Any,
+            Literal["validation", "serialization"],
+            Literal["validation", "serialization"],
+        ]
+    ] = [(schema, "serialization", "serialization")]
+    while stack:
+        current, base_mode, current_mode = stack.pop()
+        if isinstance(current, dict):
+            state_key = (id(current), base_mode, current_mode)
+            if state_key in seen:
+                continue
+            seen.add(state_key)
+            if current_mode == "serialization":
+                if current.get("serialization_exclude"):
+                    continue
+                ser_override = _get_serialization_override_schema(current)
+                if ser_override is not _NO_SERIALIZATION_OVERRIDE:
+                    if isinstance(ser_override, (dict, list, tuple)):
+                        stack.append((ser_override, base_mode, current_mode))
+                    continue
+            schema_type = current.get("type")
+            if schema_type == "definitions":
+                if current_mode == "serialization":
+                    result.append(cast(DefinitionsSchema, current))
+                inner_schema = current.get("schema")
+                if isinstance(inner_schema, (dict, list, tuple)):
+                    stack.append((inner_schema, base_mode, current_mode))
+                continue
+            if schema_type in ("model", "dataclass", "typed-dict"):
+                child_mode = _get_schema_mode_override(
+                    schema_type,
+                    current,
+                    base_mode=base_mode,
+                    current_mode=current_mode,
+                )
+                if schema_type == "typed-dict":
+                    fields = current.get("fields")
+                    if isinstance(fields, dict):
+                        for field_schema in fields.values():
+                            if isinstance(field_schema, dict):
+                                if current_mode == "serialization" and field_schema.get(
+                                    "serialization_exclude"
+                                ):
+                                    continue
+                                inner = field_schema.get("schema")
+                                if isinstance(inner, (dict, list, tuple)):
+                                    stack.append((inner, base_mode, child_mode))
+                    if current_mode == "serialization":
+                        cfs = current.get("computed_fields")
+                        if isinstance(cfs, list):
+                            for cf in cfs:
+                                if isinstance(cf, dict):
+                                    ret = cf.get("return_schema")
+                                    if isinstance(ret, (dict, list, tuple)):
+                                        stack.append((ret, base_mode, child_mode))
+                    extras = current.get("extras_schema")
+                    if isinstance(extras, (dict, list, tuple)):
+                        stack.append((extras, base_mode, current_mode))
+                else:
+                    inner = current.get("schema")
+                    if isinstance(inner, (dict, list, tuple)):
+                        stack.append((inner, base_mode, child_mode))
+                continue
+            for key, value in current.items():
+                if key in _NON_SCHEMA_CORE_KEYS:
+                    continue
+                if isinstance(value, (dict, list, tuple)):
+                    stack.append((value, base_mode, current_mode))
+        elif isinstance(current, (list, tuple)):
+            seq_key = (id(current), base_mode, current_mode)
+            if seq_key in seen:
+                continue
+            seen.add(seq_key)
+            for item in current:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, base_mode, current_mode))
+    return result
+
+
+def _get_definitions_reachability(
+    schema: DefinitionsSchema,
+    base_mode: Literal["validation", "serialization"],
+) -> tuple[dict[str, Any], set[str], set[str]]:
+    definitions = schema["definitions"]
+    defs_by_ref = {
+        ref: definition
+        for definition in definitions
+        if isinstance(definition, dict)
+        and isinstance((ref := definition.get("ref")), str)
+    }
+    reachable_ser: set[str] = set()
+    reachable_val: set[str] = set()
+    if defs_by_ref:
+        _collect_reachable_core_refs(
+            schema["schema"],
+            defs_by_ref,
+            reachable_ser=reachable_ser,
+            reachable_val=reachable_val,
+            seen=set(),
+            base_mode=base_mode,
+            current_mode=base_mode,
+        )
+    return defs_by_ref, reachable_ser, reachable_val
+
+
+def _collect_reachable_core_refs(
+    schema: Any,
+    defs_by_ref: dict[str, Any],
+    *,
+    reachable_ser: set[str],
+    reachable_val: set[str],
+    seen: set[
+        tuple[
+            int,
+            Literal["validation", "serialization"],
+            Literal["validation", "serialization"],
+        ]
+    ],
+    base_mode: Literal["validation", "serialization"],
+    current_mode: Literal["validation", "serialization"],
+) -> None:
     if isinstance(schema, dict):
-        schema_id = id(schema)
-        if schema_id in seen:
-            return False
-        seen.add(schema_id)
-        computed_fields = schema.get("computed_fields")
-        if isinstance(computed_fields, list) and any(
-            isinstance(cf, dict) and cf.get("type") == "computed-field"
-            for cf in computed_fields
-        ):
-            return True
+        state_key = (id(schema), base_mode, current_mode)
+        if state_key in seen:
+            return
+        seen.add(state_key)
+        if current_mode == "serialization":
+            if schema.get("serialization_exclude"):
+                return
+            ser_override = _get_serialization_override_schema(schema)
+            if ser_override is not _NO_SERIALIZATION_OVERRIDE:
+                if ser_override is not None:
+                    _collect_reachable_core_refs(
+                        ser_override,
+                        defs_by_ref,
+                        reachable_ser=reachable_ser,
+                        reachable_val=reachable_val,
+                        seen=seen,
+                        base_mode=base_mode,
+                        current_mode=current_mode,
+                    )
+                return
+        schema_type = schema.get("type")
+        if schema_type == "definition-ref":
+            schema_ref = schema.get("schema_ref")
+            if isinstance(schema_ref, str):
+                if current_mode == "serialization":
+                    reachable_ser.add(schema_ref)
+                else:
+                    reachable_val.add(schema_ref)
+                target = defs_by_ref.get(schema_ref)
+                if target is not None:
+                    _collect_reachable_core_refs(
+                        target,
+                        defs_by_ref,
+                        reachable_ser=reachable_ser,
+                        reachable_val=reachable_val,
+                        seen=seen,
+                        base_mode=current_mode,
+                        current_mode=current_mode,
+                    )
+            return
+        if schema_type == "definitions":
+            nested_defs = schema.get("definitions")
+            merged_defs = defs_by_ref
+            if isinstance(nested_defs, list):
+                nested_map = {
+                    ref: definition
+                    for definition in nested_defs
+                    if isinstance(definition, dict)
+                    and isinstance((ref := definition.get("ref")), str)
+                }
+                if nested_map:
+                    merged_defs = {**defs_by_ref, **nested_map}
+            _collect_reachable_core_refs(
+                schema.get("schema"),
+                merged_defs,
+                reachable_ser=reachable_ser,
+                reachable_val=reachable_val,
+                seen=seen,
+                base_mode=base_mode,
+                current_mode=current_mode,
+            )
+            return
+        if schema_type == "chain":
+            steps = schema.get("steps")
+            if isinstance(steps, list) and steps:
+                step = steps[0] if current_mode == "validation" else steps[-1]
+                _collect_reachable_core_refs(
+                    step,
+                    defs_by_ref,
+                    reachable_ser=reachable_ser,
+                    reachable_val=reachable_val,
+                    seen=seen,
+                    base_mode=base_mode,
+                    current_mode=current_mode,
+                )
+            return
+        if schema_type == "lax-or-strict":
+            branch = (
+                schema.get("strict_schema")
+                if schema.get("strict", False)
+                else schema.get("lax_schema")
+            )
+            _collect_reachable_core_refs(
+                branch,
+                defs_by_ref,
+                reachable_ser=reachable_ser,
+                reachable_val=reachable_val,
+                seen=seen,
+                base_mode=base_mode,
+                current_mode=current_mode,
+            )
+            return
+        if schema_type == "json-or-python":
+            _collect_reachable_core_refs(
+                schema.get("json_schema"),
+                defs_by_ref,
+                reachable_ser=reachable_ser,
+                reachable_val=reachable_val,
+                seen=seen,
+                base_mode=base_mode,
+                current_mode=current_mode,
+            )
+            return
+        if schema_type in ("function-before", "function-wrap", "function-plain"):
+            if current_mode == "validation" and (
+                input_schema := schema.get("json_schema_input_schema")
+            ):
+                _collect_reachable_core_refs(
+                    input_schema,
+                    defs_by_ref,
+                    reachable_ser=reachable_ser,
+                    reachable_val=reachable_val,
+                    seen=seen,
+                    base_mode=base_mode,
+                    current_mode=current_mode,
+                )
+            elif schema_type != "function-plain":
+                _collect_reachable_core_refs(
+                    schema.get("schema"),
+                    defs_by_ref,
+                    reachable_ser=reachable_ser,
+                    reachable_val=reachable_val,
+                    seen=seen,
+                    base_mode=base_mode,
+                    current_mode=current_mode,
+                )
+            return
+        if schema_type in ("model", "dataclass"):
+            child_mode = _get_schema_mode_override(
+                schema_type,
+                schema,
+                base_mode=base_mode,
+                current_mode=current_mode,
+            )
+            _collect_reachable_core_refs(
+                schema.get("schema"),
+                defs_by_ref,
+                reachable_ser=reachable_ser,
+                reachable_val=reachable_val,
+                seen=seen,
+                base_mode=base_mode,
+                current_mode=child_mode,
+            )
+            return
+        if schema_type == "typed-dict":
+            child_mode = _get_schema_mode_override(
+                schema_type,
+                schema,
+                base_mode=base_mode,
+                current_mode=current_mode,
+            )
+            fields = schema.get("fields")
+            if isinstance(fields, dict):
+                for field_schema in fields.values():
+                    if isinstance(field_schema, dict):
+                        if current_mode == "serialization" and field_schema.get(
+                            "serialization_exclude"
+                        ):
+                            continue
+                        _collect_reachable_core_refs(
+                            field_schema.get("schema"),
+                            defs_by_ref,
+                            reachable_ser=reachable_ser,
+                            reachable_val=reachable_val,
+                            seen=seen,
+                            base_mode=base_mode,
+                            current_mode=child_mode,
+                        )
+            if current_mode == "serialization":
+                computed_fields = schema.get("computed_fields")
+                if isinstance(computed_fields, list):
+                    for cf in computed_fields:
+                        if isinstance(cf, dict):
+                            _collect_reachable_core_refs(
+                                cf.get("return_schema"),
+                                defs_by_ref,
+                                reachable_ser=reachable_ser,
+                                reachable_val=reachable_val,
+                                seen=seen,
+                                base_mode=base_mode,
+                                current_mode=child_mode,
+                            )
+            extras_schema = schema.get("extras_schema")
+            if extras_schema is not None:
+                _collect_reachable_core_refs(
+                    extras_schema,
+                    defs_by_ref,
+                    reachable_ser=reachable_ser,
+                    reachable_val=reachable_val,
+                    seen=seen,
+                    base_mode=base_mode,
+                    current_mode=current_mode,
+                )
+            return
+        if schema_type == "model-fields":
+            fields = schema.get("fields")
+            if isinstance(fields, dict):
+                for field_schema in fields.values():
+                    if isinstance(field_schema, dict):
+                        if current_mode == "serialization" and field_schema.get(
+                            "serialization_exclude"
+                        ):
+                            continue
+                        _collect_reachable_core_refs(
+                            field_schema.get("schema"),
+                            defs_by_ref,
+                            reachable_ser=reachable_ser,
+                            reachable_val=reachable_val,
+                            seen=seen,
+                            base_mode=base_mode,
+                            current_mode=current_mode,
+                        )
+            if current_mode == "serialization":
+                computed_fields = schema.get("computed_fields")
+                if isinstance(computed_fields, list):
+                    for cf in computed_fields:
+                        if isinstance(cf, dict):
+                            _collect_reachable_core_refs(
+                                cf.get("return_schema"),
+                                defs_by_ref,
+                                reachable_ser=reachable_ser,
+                                reachable_val=reachable_val,
+                                seen=seen,
+                                base_mode=base_mode,
+                                current_mode=current_mode,
+                            )
+            extras_schema = schema.get("extras_schema")
+            if extras_schema is not None:
+                _collect_reachable_core_refs(
+                    extras_schema,
+                    defs_by_ref,
+                    reachable_ser=reachable_ser,
+                    reachable_val=reachable_val,
+                    seen=seen,
+                    base_mode=base_mode,
+                    current_mode=current_mode,
+                )
+            return
+        if schema_type == "dataclass-args":
+            dc_fields = schema.get("fields")
+            if isinstance(dc_fields, list):
+                for field_schema in dc_fields:
+                    if isinstance(field_schema, dict):
+                        if current_mode == "serialization" and field_schema.get(
+                            "serialization_exclude"
+                        ):
+                            continue
+                        _collect_reachable_core_refs(
+                            field_schema.get("schema"),
+                            defs_by_ref,
+                            reachable_ser=reachable_ser,
+                            reachable_val=reachable_val,
+                            seen=seen,
+                            base_mode=base_mode,
+                            current_mode=current_mode,
+                        )
+            if current_mode == "serialization":
+                computed_fields = schema.get("computed_fields")
+                if isinstance(computed_fields, list):
+                    for cf in computed_fields:
+                        if isinstance(cf, dict):
+                            _collect_reachable_core_refs(
+                                cf.get("return_schema"),
+                                defs_by_ref,
+                                reachable_ser=reachable_ser,
+                                reachable_val=reachable_val,
+                                seen=seen,
+                                base_mode=base_mode,
+                                current_mode=current_mode,
+                            )
+            return
         for key, value in schema.items():
             if key in _NON_SCHEMA_CORE_KEYS:
                 continue
             if key in ("fields", "choices") and isinstance(value, dict):
-                value_id = id(value)
-                if value_id in seen:
+                value_key = (id(value), base_mode, current_mode)
+                if value_key in seen:
                     continue
-                seen.add(value_id)
+                seen.add(value_key)
+                for child in value.values():
+                    _collect_reachable_core_refs(
+                        child,
+                        defs_by_ref,
+                        reachable_ser=reachable_ser,
+                        reachable_val=reachable_val,
+                        seen=seen,
+                        base_mode=base_mode,
+                        current_mode=current_mode,
+                    )
+            else:
+                _collect_reachable_core_refs(
+                    value,
+                    defs_by_ref,
+                    reachable_ser=reachable_ser,
+                    reachable_val=reachable_val,
+                    seen=seen,
+                    base_mode=base_mode,
+                    current_mode=current_mode,
+                )
+        return
+    if isinstance(schema, (list, tuple)):
+        seq_key = (id(schema), base_mode, current_mode)
+        if seq_key in seen:
+            return
+        seen.add(seq_key)
+        for item in schema:
+            _collect_reachable_core_refs(
+                item,
+                defs_by_ref,
+                reachable_ser=reachable_ser,
+                reachable_val=reachable_val,
+                seen=seen,
+                base_mode=base_mode,
+                current_mode=current_mode,
+            )
+
+
+def _core_schema_has_computed_fields(
+    schema: Any,
+    seen: set[int],
+    defs_by_ref: dict[str, Any] | None = None,
+    *,
+    current_mode: Literal["validation", "serialization"] = "serialization",
+    mode_seen: set[tuple[int, Literal["validation", "serialization"]]] | None = None,
+) -> bool:
+    active_mode_seen: set[tuple[int, Literal["validation", "serialization"]]] = (
+        mode_seen
+        if mode_seen is not None
+        else {(schema_id, "serialization") for schema_id in seen}
+    )
+    if isinstance(schema, dict):
+        state_key = (id(schema), current_mode)
+        if state_key in active_mode_seen:
+            return False
+        active_mode_seen.add(state_key)
+        if current_mode == "serialization":
+            seen.add(id(schema))
+            if schema.get("serialization_exclude"):
+                return False
+            ser_override = _get_serialization_override_schema(schema)
+            if ser_override is not _NO_SERIALIZATION_OVERRIDE:
+                if ser_override is None:
+                    return False
+                return _core_schema_has_computed_fields(
+                    ser_override,
+                    seen,
+                    defs_by_ref=defs_by_ref,
+                    current_mode=current_mode,
+                    mode_seen=active_mode_seen,
+                )
+        schema_type = schema.get("type")
+        if schema_type == "definitions":
+            nested_defs = schema.get("definitions")
+            merged_defs = defs_by_ref
+            if isinstance(nested_defs, list):
+                nested_map = {
+                    ref: definition
+                    for definition in nested_defs
+                    if isinstance(definition, dict)
+                    and isinstance((ref := definition.get("ref")), str)
+                }
+                if nested_map:
+                    merged_defs = (
+                        {**defs_by_ref, **nested_map}
+                        if defs_by_ref is not None
+                        else nested_map
+                    )
+            return _core_schema_has_computed_fields(
+                schema.get("schema"),
+                seen,
+                defs_by_ref=merged_defs,
+                current_mode=current_mode,
+                mode_seen=active_mode_seen,
+            )
+        if schema_type == "definition-ref":
+            if defs_by_ref is not None:
+                schema_ref = schema.get("schema_ref")
+                if isinstance(schema_ref, str) and schema_ref in defs_by_ref:
+                    return _core_schema_has_computed_fields(
+                        defs_by_ref[schema_ref],
+                        seen,
+                        defs_by_ref=defs_by_ref,
+                        current_mode=current_mode,
+                        mode_seen=active_mode_seen,
+                    )
+            return False
+        if schema_type == "chain":
+            steps = schema.get("steps")
+            if isinstance(steps, list) and steps:
+                step = steps[0] if current_mode == "validation" else steps[-1]
+                return _core_schema_has_computed_fields(
+                    step,
+                    seen,
+                    defs_by_ref=defs_by_ref,
+                    current_mode=current_mode,
+                    mode_seen=active_mode_seen,
+                )
+            return False
+        if schema_type == "lax-or-strict":
+            branch = (
+                schema.get("strict_schema")
+                if schema.get("strict", False)
+                else schema.get("lax_schema")
+            )
+            return _core_schema_has_computed_fields(
+                branch,
+                seen,
+                defs_by_ref=defs_by_ref,
+                current_mode=current_mode,
+                mode_seen=active_mode_seen,
+            )
+        if schema_type == "json-or-python":
+            return _core_schema_has_computed_fields(
+                schema.get("json_schema"),
+                seen,
+                defs_by_ref=defs_by_ref,
+                current_mode=current_mode,
+                mode_seen=active_mode_seen,
+            )
+        if schema_type in ("function-before", "function-wrap", "function-plain"):
+            if current_mode == "validation" and (
+                input_schema := schema.get("json_schema_input_schema")
+            ):
+                return _core_schema_has_computed_fields(
+                    input_schema,
+                    seen,
+                    defs_by_ref=defs_by_ref,
+                    current_mode=current_mode,
+                    mode_seen=active_mode_seen,
+                )
+            if schema_type != "function-plain":
+                return _core_schema_has_computed_fields(
+                    schema.get("schema"),
+                    seen,
+                    defs_by_ref=defs_by_ref,
+                    current_mode=current_mode,
+                    mode_seen=active_mode_seen,
+                )
+            return False
+        if schema_type in ("model", "dataclass"):
+            child_mode = _get_schema_mode_override(
+                schema_type,
+                schema,
+                base_mode="serialization",
+                current_mode=current_mode,
+            )
+            return _core_schema_has_computed_fields(
+                schema.get("schema"),
+                seen,
+                defs_by_ref=defs_by_ref,
+                current_mode=child_mode,
+                mode_seen=active_mode_seen,
+            )
+        if schema_type == "typed-dict":
+            child_mode = _get_schema_mode_override(
+                schema_type,
+                schema,
+                base_mode="serialization",
+                current_mode=current_mode,
+            )
+            if current_mode == "serialization":
+                computed_fields = schema.get("computed_fields")
+                if isinstance(computed_fields, list) and any(
+                    isinstance(cf, dict) and cf.get("type") == "computed-field"
+                    for cf in computed_fields
+                ):
+                    return True
+            fields = schema.get("fields")
+            if isinstance(fields, dict):
+                for field_schema in fields.values():
+                    if isinstance(field_schema, dict):
+                        if current_mode == "serialization" and field_schema.get(
+                            "serialization_exclude"
+                        ):
+                            continue
+                        if _core_schema_has_computed_fields(
+                            field_schema.get("schema"),
+                            seen,
+                            defs_by_ref=defs_by_ref,
+                            current_mode=child_mode,
+                            mode_seen=active_mode_seen,
+                        ):
+                            return True
+            extras_schema = schema.get("extras_schema")
+            if extras_schema is not None and _core_schema_has_computed_fields(
+                extras_schema,
+                seen,
+                defs_by_ref=defs_by_ref,
+                current_mode=current_mode,
+                mode_seen=active_mode_seen,
+            ):
+                return True
+            return False
+        if current_mode == "serialization":
+            computed_fields = schema.get("computed_fields")
+            if isinstance(computed_fields, list) and any(
+                isinstance(cf, dict) and cf.get("type") == "computed-field"
+                for cf in computed_fields
+            ):
+                return True
+        for key, value in schema.items():
+            if key in _NON_SCHEMA_CORE_KEYS:
+                continue
+            if key in ("fields", "choices") and isinstance(value, dict):
+                value_key = (id(value), current_mode)
+                if value_key in active_mode_seen:
+                    continue
+                active_mode_seen.add(value_key)
                 if any(
-                    _core_schema_has_computed_fields(child, seen)
+                    _core_schema_has_computed_fields(
+                        child,
+                        seen,
+                        defs_by_ref=defs_by_ref,
+                        current_mode=current_mode,
+                        mode_seen=active_mode_seen,
+                    )
                     for child in value.values()
                 ):
                     return True
-            elif _core_schema_has_computed_fields(value, seen):
+            elif _core_schema_has_computed_fields(
+                value,
+                seen,
+                defs_by_ref=defs_by_ref,
+                current_mode=current_mode,
+                mode_seen=active_mode_seen,
+            ):
                 return True
         return False
     if isinstance(schema, (list, tuple)):
-        schema_id = id(schema)
-        if schema_id in seen:
+        seq_key = (id(schema), current_mode)
+        if seq_key in active_mode_seen:
             return False
-        seen.add(schema_id)
-        return any(_core_schema_has_computed_fields(item, seen) for item in schema)
+        active_mode_seen.add(seq_key)
+        return any(
+            _core_schema_has_computed_fields(
+                item,
+                seen,
+                defs_by_ref=defs_by_ref,
+                current_mode=current_mode,
+                mode_seen=active_mode_seen,
+            )
+            for item in schema
+        )
     return False
 
 
 def _has_computed_fields(field: ModelField) -> bool:
     type_adapter_core_schema = field._type_adapter.core_schema
-    # Dataclasses, TypedDicts, and forward refs can have computed fields
-    # without being BaseModel subclasses.
-    if _core_schema_has_computed_fields(type_adapter_core_schema, seen=set()):
-        return True
+    if not isinstance(type_adapter_core_schema, dict) and not getattr(
+        field._type_adapter, "pydantic_complete", True
+    ):
+        field._type_adapter.rebuild(raise_errors=False)
+        type_adapter_core_schema = field._type_adapter.core_schema
+    if isinstance(type_adapter_core_schema, dict):
+        # Dataclasses, TypedDicts, and resolved forward refs are represented
+        # directly in core_schema; avoid falling through to annotation inspection.
+        return _core_schema_has_computed_fields(type_adapter_core_schema, seen=set())
     return _annotation_has_computed_fields(
         field.field_info.annotation, known_types=set()
     )
@@ -805,7 +1688,7 @@ def get_schema_from_model_field(
     field_alias: str | None = None,
 ) -> dict[str, Any]:
     override_mode: Literal["validation"] | None = None
-    if not separate_input_output_schemas:
+    if not separate_input_output_schemas and field.mode != "validation":
         override_mode = None if _has_computed_fields(field) else "validation"
     if field_alias is None:
         field_alias = (
@@ -851,47 +1734,6 @@ def get_definitions(
     dict[str, dict[str, Any]],
 ]:
     schema_generator = GenerateJsonSchema(ref_template=REF_TEMPLATE)
-    validation_fields = [field for field in fields if field.mode == "validation"]
-    serialization_fields = [field for field in fields if field.mode == "serialization"]
-    flat_validation_models = get_flat_models_from_fields(
-        validation_fields, known_models=set()
-    )
-    flat_serialization_models = get_flat_models_from_fields(
-        serialization_fields, known_models=set()
-    )
-    validation_input_types = {
-        f.field_info.annotation
-        for f in validation_fields
-        if not f.field_info.metadata
-        and lenient_issubclass(f.field_info.annotation, (BaseModel, Enum))
-    }
-    serialization_input_types = {
-        f.field_info.annotation
-        for f in serialization_fields
-        if not f.field_info.metadata
-        and lenient_issubclass(f.field_info.annotation, (BaseModel, Enum))
-    }
-    flat_validation_model_fields = [
-        ModelField(
-            field_info=FieldInfo(annotation=model),
-            name=model.__name__,
-            mode="validation",
-        )
-        for model in flat_validation_models
-        if model not in validation_input_types
-    ]
-    flat_serialization_model_fields = [
-        ModelField(
-            field_info=FieldInfo(annotation=model),
-            name=model.__name__,
-            mode="serialization",
-        )
-        for model in flat_serialization_models
-        if model not in serialization_input_types
-    ]
-    unique_flat_model_fields = (
-        flat_validation_model_fields + flat_serialization_model_fields
-    )
     dedup_inputs: list[
         tuple[ModelField, Literal["validation", "serialization"], CoreSchema]
     ] = []
@@ -909,6 +1751,13 @@ def get_definitions(
                 "serialization" if _has_computed_fields(field) else "validation"
             )
         core_schema = field._type_adapter.core_schema
+        if (
+            effective_mode == "serialization"
+            and not isinstance(core_schema, dict)
+            and not getattr(field._type_adapter, "pydantic_complete", True)
+        ):
+            field._type_adapter.rebuild(raise_errors=False)
+            core_schema = field._type_adapter.core_schema
         dedup_key = (effective_mode, id(core_schema))
         rep = seen_inputs.get(dedup_key)
         if rep is None:
@@ -916,18 +1765,6 @@ def get_definitions(
             dedup_inputs.append((field, effective_mode, core_schema))
         elif field is not rep:
             aliased_fields.append((field, effective_mode, rep))
-    for field in unique_flat_model_fields:
-        if separate_input_output_schemas or field.mode == "validation":
-            effective_mode = field.mode
-        else:
-            effective_mode = (
-                "serialization" if _has_computed_fields(field) else "validation"
-            )
-        core_schema = field._type_adapter.core_schema
-        dedup_key = (effective_mode, id(core_schema))
-        if dedup_key not in seen_inputs:
-            seen_inputs[dedup_key] = field
-            dedup_inputs.append((field, effective_mode, core_schema))
     field_mapping, definitions = schema_generator.generate_definitions(
         inputs=dedup_inputs
     )
