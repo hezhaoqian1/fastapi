@@ -666,17 +666,28 @@ def test_pr40_sync_bridge_raw_cancel_in_send_infinite_cancel_and_refcount() -> N
             await b.aclose()
             return b_ref, g_ref
 
+        async def _wait_for_worker_del(ref: weakref.ref[Any]) -> None:
+            # AnyIO's WorkerThread.run() executes `del item, context, func, ...`
+            # right after calling `loop.call_soon_threadsafe(_report_result, ...)`.
+            # Yield to the worker thread without enabling cyclic GC so the thread
+            # finishes its `del func` statement cleanly.
+            for _ in range(50):
+                if ref() is None:
+                    return
+                await to_thread.run_sync(lambda: None)
+                await asyncio.sleep(0)
+
         gc.collect()
         was_enabled = gc.isenabled()
         gc.disable()
         try:
             b_ref, g_ref = await _exhaust()
-            await asyncio.sleep(0)
+            await _wait_for_worker_del(b_ref)
             assert b_ref() is None, "Bridge leaked ref cycle on exhaustion"
             assert g_ref() is None, "Generator leaked ref cycle on exhaustion"
 
             b_ref2, g_ref2 = await _early_close()
-            await asyncio.sleep(0)
+            await _wait_for_worker_del(b_ref2)
             assert b_ref2() is None, "Bridge leaked ref cycle on early aclose()"
             assert g_ref2() is None, "Generator leaked ref cycle on early aclose()"
         finally:
