@@ -69,11 +69,11 @@ from fastapi.dependencies.models import (
     Dependant,
     _DependantRuntimeCache,
     _get_cache_key,
-    _get_computed_scope,
     _get_dependant_runtime_cache,
     _impartial,
     _is_async_gen_callable,
     _is_gen_callable,
+    _ScopeTrackedList,
     _unwrapped_call,
     _UsesScopesCache,
 )
@@ -214,7 +214,9 @@ def _clone_dependant_from_template(
         background_tasks_param_name=template.background_tasks_param_name,
         security_scopes_param_name=template.security_scopes_param_name,
         own_oauth_scopes=(
-            list(own_oauth_scopes) if own_oauth_scopes is not None else None
+            _ScopeTrackedList(own_oauth_scopes)
+            if own_oauth_scopes is not None
+            else None
         ),
         parent_oauth_scopes=(
             list(parent_oauth_scopes) if parent_oauth_scopes is not None else None
@@ -235,7 +237,7 @@ def _clone_dependant_for_edge(
 ) -> Dependant:
     return _clone_dependant_from_template(
         template,
-        dependencies=list(template.dependencies),
+        dependencies=_ScopeTrackedList(template.dependencies),
         name=name,
         own_oauth_scopes=template.own_oauth_scopes,
         parent_oauth_scopes=template.parent_oauth_scopes,
@@ -255,7 +257,7 @@ def get_parameterless_sub_dependant(
     assert callable(depends.dependency), (
         "A parameter-less dependency must have a callable dependency"
     )
-    own_oauth_scopes: list[str] = []
+    own_oauth_scopes: list[str] = _ScopeTrackedList()
     if isinstance(depends, params.Security) and depends.scopes:
         own_oauth_scopes.extend(depends.scopes)
     return get_dependant(
@@ -494,7 +496,7 @@ def get_dependant(
         analyzed = _build_cache.call_analysis.get(call_id)
         if analyzed is not None and analyzed[0].call is call:
             template, cached_is_gen, cached_specs = analyzed
-            dependencies: list[Dependant] = []
+            dependencies: list[Dependant] = _ScopeTrackedList()
             if cached_specs:
                 next_call_stack = (*_call_stack, call)
                 current_scopes = (parent_oauth_scopes or []) + (own_oauth_scopes or [])
@@ -521,7 +523,7 @@ def get_dependant(
                             path=path,
                             call=spec_call,
                             name=spec_name,
-                            own_oauth_scopes=list(spec_own_scopes),
+                            own_oauth_scopes=_ScopeTrackedList(spec_own_scopes),
                             parent_oauth_scopes=list(current_scopes),
                             use_cache=spec_use_cache,
                             scope=spec_scope,
@@ -590,10 +592,12 @@ def get_dependant(
                         f'The dependency "{call_name}" has a scope of '
                         '"request", it cannot depend on dependencies with scope "function".'
                     )
-            sub_own_oauth_scopes: list[str] = []
+            sub_own_oauth_scopes: list[str] = _ScopeTrackedList()
             if isinstance(param_details.depends, params.Security):
                 if param_details.depends.scopes:
-                    sub_own_oauth_scopes = list(param_details.depends.scopes)
+                    sub_own_oauth_scopes = _ScopeTrackedList(
+                        param_details.depends.scopes
+                    )
             if build_cache is None:
                 build_cache = _DependantBuildCache(path_param_names)
             sub_dependant = get_dependant(
@@ -1112,6 +1116,7 @@ async def _solve_dependant(
     background_tasks: StarletteBackgroundTasks | None,
     response: Response | None,
     overrides: Any | None,
+    dependency_overrides_provider: Any | None = None,
     dependency_cache: dict[DependencyCacheKey, Any],
     request_astack: AsyncExitStack,
     function_astack: AsyncExitStack,
@@ -1133,6 +1138,27 @@ async def _solve_dependant(
         assert call is not None
         if not sub_dependant.use_cache:
             subtree_cacheable = False
+
+        if dependency_overrides_provider:
+            overrides = dependency_overrides_provider.dependency_overrides
+            if overrides is not solve_state[9]:
+                solve_state[9] = overrides
+                solve_state[8] = None
+                if solve_state[1] is not None:
+                    solve_state[1] = None
+                    solve_state[2] = None
+                    solve_state[3] = None
+                    solve_state[4] = False
+                    solve_state[7] = None
+                subtree_cacheable = False
+                if dependency_cache:
+                    skip_keys_reassigned: set[DependencyCacheKey] | None = solve_state[
+                        0
+                    ]
+                    if skip_keys_reassigned is None:
+                        solve_state[0] = set(dependency_cache)
+                    else:
+                        skip_keys_reassigned.update(dependency_cache)
 
         if not overrides:
             if solve_state[1] is not None:
@@ -1192,7 +1218,12 @@ async def _solve_dependant(
                 )
                 subtree_cacheable = False
             else:
-                overrides_get = solve_state[8]
+                cached_overrides_get: Callable[[Any, Any], Any] | None = solve_state[8]
+                if cached_overrides_get is None:
+                    overrides_get = _get_overrides_getter(overrides)
+                    solve_state[8] = overrides_get
+                else:
+                    overrides_get = cached_overrides_get
                 exec_or_missing = overrides_get(call, _MISSING)
                 if observed.setdefault(call, exec_or_missing) is not exec_or_missing:
                     observed = _reset_override_state(
@@ -1214,6 +1245,13 @@ async def _solve_dependant(
                 else:
                     observed_matched[call] = exec_or_missing
                 assert sub_dependant.path is not None
+                if uses_scopes_cache is None:
+                    uses_scopes_cache = {}
+                orig_rt = _get_dependant_runtime_cache(
+                    dependant=sub_dependant,
+                    uses_scopes_cache=uses_scopes_cache,
+                )
+                deduped_scopes = orig_rt.oauth_scopes
                 resolved_overrides: dict[tuple[Any, ...], Dependant] | None = (
                     solve_state[3]
                 )
@@ -1222,12 +1260,7 @@ async def _solve_dependant(
                     exec_call_id,
                     sub_dependant.path,
                     sub_dependant.scope,
-                    tuple(sub_dependant.own_oauth_scopes)
-                    if sub_dependant.own_oauth_scopes
-                    else (),
-                    tuple(sub_dependant.parent_oauth_scopes)
-                    if sub_dependant.parent_oauth_scopes
-                    else (),
+                    deduped_scopes,
                     sub_dependant.concurrency,
                 )
                 cached_ovr_dep = (
@@ -1240,8 +1273,8 @@ async def _solve_dependant(
                         path=sub_dependant.path,
                         call=exec_call,
                         name=sub_dependant.name,
-                        own_oauth_scopes=sub_dependant.own_oauth_scopes,
-                        parent_oauth_scopes=sub_dependant.parent_oauth_scopes,
+                        own_oauth_scopes=None,
+                        parent_oauth_scopes=list(deduped_scopes),
                         scope=sub_dependant.scope,
                         concurrency=sub_dependant.concurrency,
                     )
@@ -1250,19 +1283,16 @@ async def _solve_dependant(
                     else:
                         resolved_overrides[ovr_memo_key] = cached_ovr_dep
                 use_sub_dependant = cached_ovr_dep
-                if uses_scopes_cache is None:
-                    uses_scopes_cache = {}
                 use_sub_rt = _get_dependant_runtime_cache(
                     dependant=use_sub_dependant,
                     uses_scopes_cache=uses_scopes_cache,
                 )
                 raw_cache_key = use_sub_rt.cache_key
-                computed_scope = (
-                    _get_computed_scope(dependant=sub_dependant) or raw_cache_key[2]
-                )
+                scopes_for_cache = raw_cache_key[1] or orig_rt.cache_key[1]
+                computed_scope = orig_rt.cache_key[2] or raw_cache_key[2]
                 sub_dependant_cache_key = (
                     sub_dependant.call,
-                    raw_cache_key[1],
+                    scopes_for_cache,
                     computed_scope,
                 )
                 sub_oauth_scopes = use_sub_rt.oauth_scopes
@@ -1360,6 +1390,7 @@ async def _solve_dependant(
                     background_tasks=background_tasks,
                     response=response,
                     overrides=overrides,
+                    dependency_overrides_provider=dependency_overrides_provider,
                     dependency_cache=dependency_cache,
                     request_astack=request_astack,
                     function_astack=function_astack,
@@ -1390,6 +1421,7 @@ async def _solve_dependant(
                 background_tasks=background_tasks,
                 response=response,
                 overrides=overrides,
+                dependency_overrides_provider=dependency_overrides_provider,
                 dependency_cache=dependency_cache,
                 request_astack=request_astack,
                 function_astack=function_astack,
@@ -1625,6 +1657,7 @@ async def solve_dependencies(
         {id(c) for c in _call_stack} if _call_stack else None,
         None,
         None,
+        overrides,
     ]
     values, errors, background_tasks, response, _ = await _solve_dependant(
         request=request,
@@ -1633,6 +1666,7 @@ async def solve_dependencies(
         background_tasks=background_tasks,
         response=response,
         overrides=overrides,
+        dependency_overrides_provider=dependency_overrides_provider,
         dependency_cache=dependency_cache,
         request_astack=request_astack,
         function_astack=function_astack,

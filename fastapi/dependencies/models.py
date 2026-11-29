@@ -1,11 +1,14 @@
 import inspect
 import sys
-from collections.abc import Callable
+import threading
+import weakref
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import lru_cache, partial
-from typing import Any, Literal
+from functools import partial
+from typing import Any, Literal, NamedTuple, Self, SupportsIndex, TypeVar
 
 from fastapi._compat import ModelField
 from fastapi.concurrency import _DependencyConcurrency
@@ -44,6 +47,85 @@ _SCOPE_MUTATION_ATTRS: frozenset[str] = frozenset(
     {"call", "dependencies", "own_oauth_scopes", "security_scopes_param_name"}
 )
 
+_T = TypeVar("_T")
+
+
+class _ScopeTrackedList(list[_T]):
+    __slots__ = ("_armed",)
+
+    def __init__(self, iterable: Iterable[_T] = ()) -> None:
+        super().__init__(iterable)
+        self._armed: bool = False
+
+    def _mark_mutated(self) -> None:
+        global _DEPENDANT_SCOPE_VERSION
+        if self._armed:
+            _DEPENDANT_SCOPE_VERSION += 1
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        super().__setitem__(index, value)
+        self._mark_mutated()
+
+    def __delitem__(self, index: Any) -> None:
+        super().__delitem__(index)
+        self._mark_mutated()
+
+    def append(self, value: _T, /) -> None:
+        super().append(value)
+        self._mark_mutated()
+
+    def extend(self, values: Iterable[_T], /) -> None:
+        super().extend(values)
+        self._mark_mutated()
+
+    def insert(self, index: SupportsIndex, value: _T, /) -> None:
+        super().insert(index, value)
+        self._mark_mutated()
+
+    def pop(self, index: SupportsIndex = -1, /) -> _T:
+        item = super().pop(index)
+        self._mark_mutated()
+        return item
+
+    def remove(self, value: _T, /) -> None:
+        super().remove(value)
+        self._mark_mutated()
+
+    def clear(self) -> None:
+        if self:
+            super().clear()
+            self._mark_mutated()
+
+    def __add__(self, value: Any, /) -> Any:
+        return super().__add__(value)
+
+    def __iadd__(self, value: Any, /) -> Any:
+        super().__iadd__(value)
+        self._mark_mutated()
+        return self
+
+    def __imul__(self, value: SupportsIndex, /) -> Self:
+        super().__imul__(value)
+        self._mark_mutated()
+        return self
+
+    def __copy__(self) -> list[_T]:
+        return list(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_ScopeTrackedList[_T]":
+        copied: _ScopeTrackedList[_T] = _ScopeTrackedList()
+        memo[id(self)] = copied
+        list.extend(copied, (deepcopy(item, memo) for item in self))
+        return copied
+
+    def __reduce__(self) -> tuple[type[list[Any]], tuple[list[Any]]]:
+        return (list, (list(self),))
+
+
+_DescendantSnapshot = tuple[
+    tuple["Dependant", tuple["Dependant", ...] | None, bool | None], ...
+]
+
 
 @dataclass(frozen=True, slots=True)
 class _DependantRuntimeCache:
@@ -58,7 +140,7 @@ class _DependantRuntimeCache:
     own_oauth_scopes_copy: list[str] | None
     parent_oauth_scopes_copy: list[str] | None
     security_scopes_param_name: str | None
-    dependencies_snapshot: tuple["Dependant", ...] | None
+    descendants_snapshot: _DescendantSnapshot | None
     scope_version: int
 
 
@@ -117,7 +199,11 @@ class Dependant:
         _set(self, "header_params", [] if header_params is None else header_params)
         _set(self, "cookie_params", [] if cookie_params is None else cookie_params)
         _set(self, "body_params", [] if body_params is None else body_params)
-        _set(self, "dependencies", [] if dependencies is None else dependencies)
+        _set(
+            self,
+            "dependencies",
+            _ScopeTrackedList() if dependencies is None else dependencies,
+        )
         _set(self, "name", name)
         _set(self, "call", call)
         _set(self, "request_param_name", request_param_name)
@@ -294,17 +380,85 @@ _UsesScopesCache = dict[int, tuple[Dependant, bool]]
 _CALLABLE_CLASSIFICATION_CACHE_SIZE = 4096
 
 
-class _CallIdentity:
-    __slots__ = ("call",)
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
 
-    def __init__(self, call: Callable[..., Any]) -> None:
-        self.call = call
 
-    def __hash__(self) -> int:
-        return id(self.call)
+class _WeakCallableClassificationCache:
+    __slots__ = ("_func", "_maxsize", "_cache", "_lock", "_hits", "_misses")
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _CallIdentity) and self.call is other.call
+    def __init__(
+        self,
+        func: Callable[[Callable[..., Any]], bool],
+        *,
+        maxsize: int = _CALLABLE_CLASSIFICATION_CACHE_SIZE,
+    ) -> None:
+        self._func = func
+        self._maxsize = maxsize
+        self._cache: OrderedDict[int, tuple[weakref.ref[Any], bool]] = OrderedDict()
+        self._lock = threading.RLock()
+        self._hits = 0
+        self._misses = 0
+
+    def _make_evict(self, key: int) -> Callable[[weakref.ref[Any]], None]:
+        cache = self._cache
+        lock = self._lock
+
+        def _evict(dead_ref: weakref.ref[Any]) -> None:
+            with lock:
+                entry = cache.get(key)
+                if entry is not None and entry[0] is dead_ref:
+                    cache.pop(key, None)
+
+        return _evict
+
+    def __call__(self, call: Callable[..., Any]) -> bool:
+        call_id = id(call)
+        with self._lock:
+            entry = self._cache.get(call_id)
+            if entry is not None and entry[0]() is call:
+                self._hits += 1
+                self._cache.move_to_end(call_id)
+                return entry[1]
+        result = self._func(call)
+        new_entry: tuple[weakref.ref[Any], bool] | None = None
+        if self._maxsize > 0:
+            try:
+                ref = weakref.ref(call, self._make_evict(call_id))
+            except TypeError:
+                ref = None
+            if ref is not None:
+                new_entry = (ref, result)
+        with self._lock:
+            self._misses += 1
+            if new_entry is not None:
+                existing = self._cache.get(call_id)
+                if existing is not None and existing[0]() is call:
+                    self._cache.move_to_end(call_id)
+                else:
+                    self._cache[call_id] = new_entry
+                    self._cache.move_to_end(call_id)
+                    if len(self._cache) > self._maxsize:
+                        self._cache.popitem(last=False)
+        return result
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def cache_info(self) -> _CacheInfo:
+        with self._lock:
+            return _CacheInfo(
+                hits=self._hits,
+                misses=self._misses,
+                maxsize=self._maxsize,
+                currsize=len(self._cache),
+            )
 
 
 def _get_oauth_scopes(*, dependant: Dependant) -> list[str]:
@@ -373,9 +527,7 @@ def _get_security_scheme(*, dependant: Dependant) -> SecurityBase:
     return unwrapped
 
 
-@lru_cache(maxsize=_CALLABLE_CLASSIFICATION_CACHE_SIZE)
-def _is_gen_callable_cached(call_identity: _CallIdentity) -> bool:
-    call = call_identity.call
+def _is_gen_callable_uncached(call: Callable[..., Any]) -> bool:
     if inspect.isgeneratorfunction(_impartial(call)) or inspect.isgeneratorfunction(
         _unwrapped_call(call)
     ):
@@ -397,15 +549,16 @@ def _is_gen_callable_cached(call_identity: _CallIdentity) -> bool:
     ) or inspect.isgeneratorfunction(_unwrapped_call(dunder_unwrapped_call))
 
 
+_is_gen_callable_cached = _WeakCallableClassificationCache(_is_gen_callable_uncached)
+
+
 def _is_gen_callable(call: Callable[..., Any] | None) -> bool:
     if call is None:
         return False  # pragma: no cover
-    return _is_gen_callable_cached(_CallIdentity(call))
+    return _is_gen_callable_cached(call)
 
 
-@lru_cache(maxsize=_CALLABLE_CLASSIFICATION_CACHE_SIZE)
-def _is_async_gen_callable_cached(call_identity: _CallIdentity) -> bool:
-    call = call_identity.call
+def _is_async_gen_callable_uncached(call: Callable[..., Any]) -> bool:
     if inspect.isasyncgenfunction(_impartial(call)) or inspect.isasyncgenfunction(
         _unwrapped_call(call)
     ):
@@ -427,15 +580,18 @@ def _is_async_gen_callable_cached(call_identity: _CallIdentity) -> bool:
     ) or inspect.isasyncgenfunction(_unwrapped_call(dunder_unwrapped_call))
 
 
+_is_async_gen_callable_cached = _WeakCallableClassificationCache(
+    _is_async_gen_callable_uncached
+)
+
+
 def _is_async_gen_callable(call: Callable[..., Any] | None) -> bool:
     if call is None:
         return False  # pragma: no cover
-    return _is_async_gen_callable_cached(_CallIdentity(call))
+    return _is_async_gen_callable_cached(call)
 
 
-@lru_cache(maxsize=_CALLABLE_CLASSIFICATION_CACHE_SIZE)
-def _is_coroutine_callable_cached(call_identity: _CallIdentity) -> bool:
-    call = call_identity.call
+def _is_coroutine_callable_uncached(call: Callable[..., Any]) -> bool:
     if (
         inspect.isroutine(_impartial(call)) and iscoroutinefunction(_impartial(call))  # ty: ignore[deprecated]
     ):
@@ -465,10 +621,60 @@ def _is_coroutine_callable_cached(call_identity: _CallIdentity) -> bool:
     )
 
 
+_is_coroutine_callable_cached = _WeakCallableClassificationCache(
+    _is_coroutine_callable_uncached
+)
+
+
 def _is_coroutine_callable(call: Callable[..., Any] | None) -> bool:
     if call is None:
         return False  # pragma: no cover
-    return _is_coroutine_callable_cached(_CallIdentity(call))
+    return _is_coroutine_callable_cached(call)
+
+
+def _snapshot_descendants(dependant: Dependant) -> _DescendantSnapshot:
+    untracked: list[tuple[Dependant, tuple[Dependant, ...] | None, bool | None]] = []
+    seen: set[int] = {id(dependant)}
+    stack: list[Dependant] = [dependant]
+    while stack:
+        node = stack.pop()
+        deps = node.dependencies
+        if type(deps) is _ScopeTrackedList:
+            deps._armed = True
+            deps_snap: tuple[Dependant, ...] | None = None
+        else:
+            deps_snap = tuple(deps)
+        own_scopes = node.own_oauth_scopes
+        if own_scopes is None or node is dependant:
+            had_own_scopes: bool | None = None
+        elif type(own_scopes) is _ScopeTrackedList:
+            own_scopes._armed = True
+            had_own_scopes = None
+        else:
+            had_own_scopes = bool(own_scopes)
+        if deps_snap is not None or had_own_scopes is not None:
+            untracked.append((node, deps_snap, had_own_scopes))
+        for child in deps:
+            child_id = id(child)
+            if child_id not in seen:
+                seen.add(child_id)
+                stack.append(child)
+    return tuple(untracked)
+
+
+def _descendants_snapshot_matches(snapshot: _DescendantSnapshot) -> bool:
+    for node, deps_snap, had_own_scopes in snapshot:
+        if had_own_scopes is not None and bool(node.own_oauth_scopes) != had_own_scopes:
+            return False
+        if deps_snap is not None:
+            deps = node.dependencies
+            if len(deps) != len(deps_snap):
+                return False
+            if deps_snap and any(
+                a is not b for a, b in zip(deps, deps_snap, strict=True)
+            ):
+                return False
+    return True
 
 
 def _get_computed_scope(*, dependant: Dependant) -> str | None:
@@ -501,17 +707,15 @@ def _get_dependant_runtime_cache(
             if cached.parent_oauth_scopes_copy is None
             else (
                 dependant.parent_oauth_scopes == cached.parent_oauth_scopes_copy
-                and cached.scope_version == _DEPENDANT_SCOPE_VERSION
-                and cached.dependencies_snapshot is not None
-                and len(dependant.dependencies) == len(cached.dependencies_snapshot)
                 and (
-                    not cached.dependencies_snapshot
-                    or all(
-                        a is b
-                        for a, b in zip(
-                            dependant.dependencies,
-                            cached.dependencies_snapshot,
-                            strict=True,
+                    cached.descendants_snapshot is None
+                    or (
+                        cached.scope_version == _DEPENDANT_SCOPE_VERSION
+                        and (
+                            not cached.descendants_snapshot
+                            or _descendants_snapshot_matches(
+                                cached.descendants_snapshot
+                            )
                         )
                     )
                 )
@@ -536,9 +740,17 @@ def _get_dependant_runtime_cache(
     else:
         call_kind = _CALL_SYNC
     oauth_scopes = tuple(_get_oauth_scopes(dependant=dependant))
+    self_uses_scopes = bool(
+        dependant.own_oauth_scopes
+        or dependant.security_scopes_param_name is not None
+        or _is_security_scheme(dependant=dependant)
+    )
     scopes_for_cache = (
         tuple(sorted(set(oauth_scopes)))
-        if _uses_scopes(dependant=dependant, cache=uses_scopes_cache)
+        if (
+            self_uses_scopes
+            or _uses_scopes(dependant=dependant, cache=uses_scopes_cache)
+        )
         else ()
     )
     computed_scope = dependant.scope or ("request" if call_kind >= _CALL_GEN else "")
@@ -562,8 +774,10 @@ def _get_dependant_runtime_cache(
     parent_oauth_scopes_copy = (
         list(dependant.parent_oauth_scopes) if dependant.parent_oauth_scopes else None
     )
-    dependencies_snapshot = (
-        tuple(dependant.dependencies) if parent_oauth_scopes_copy is not None else None
+    descendants_snapshot = (
+        _snapshot_descendants(dependant)
+        if parent_oauth_scopes_copy is not None and not self_uses_scopes
+        else None
     )
     runtime_cache = _DependantRuntimeCache(
         call=call,
@@ -577,7 +791,7 @@ def _get_dependant_runtime_cache(
         own_oauth_scopes_copy=own_oauth_scopes_copy,
         parent_oauth_scopes_copy=parent_oauth_scopes_copy,
         security_scopes_param_name=dependant.security_scopes_param_name,
-        dependencies_snapshot=dependencies_snapshot,
+        descendants_snapshot=descendants_snapshot,
         scope_version=_DEPENDANT_SCOPE_VERSION,
     )
     object.__setattr__(dependant, "_runtime_cache", runtime_cache)

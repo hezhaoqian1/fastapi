@@ -247,10 +247,7 @@ def asdict(field_info: FieldInfo) -> dict[str, Any]:
     }
 
 
-_BARE_TYPE_ADAPTER_CACHE_MAXSIZE = 2048
-_bare_model_type_adapter_cache: OrderedDict[
-    type[BaseModel], tuple[dict[str, Any], TypeAdapter[Any]]
-] = OrderedDict()
+_BARE_TYPE_ADAPTER_ATTR = "_fastapi_bare_type_adapter"
 _bare_model_type_adapter_lock = threading.Lock()
 
 _SCALAR_TYPE_ADAPTER_CACHE_MAXSIZE = 2048
@@ -608,12 +605,14 @@ class ModelField:
         )
         if cacheable is not None:
             model_cls, current_schema = cacheable
-            with _bare_model_type_adapter_lock:
-                cached = _bare_model_type_adapter_cache.get(model_cls)
-                if cached is not None and cached[0] is current_schema:
-                    _bare_model_type_adapter_cache.move_to_end(model_cls)
-                    self._type_adapter: TypeAdapter[Any] = cached[1]
-                    return
+            cached = model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 2
+                and cached[0] is current_schema
+            ):
+                self._type_adapter: TypeAdapter[Any] = cached[1]
+                return
         scalar_cache_key = (
             None
             if cacheable is not None
@@ -667,16 +666,22 @@ class ModelField:
         if cacheable is not None:
             model_cls, current_schema = cacheable
             with _bare_model_type_adapter_lock:
-                _bare_model_type_adapter_cache[model_cls] = (
-                    current_schema,
-                    self._type_adapter,
-                )
-                _bare_model_type_adapter_cache.move_to_end(model_cls)
+                existing = model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
                 if (
-                    len(_bare_model_type_adapter_cache)
-                    > _BARE_TYPE_ADAPTER_CACHE_MAXSIZE
+                    isinstance(existing, tuple)
+                    and len(existing) == 2
+                    and existing[0] is current_schema
                 ):
-                    _bare_model_type_adapter_cache.popitem(last=False)
+                    self._type_adapter = existing[1]
+                else:
+                    try:
+                        type.__setattr__(
+                            model_cls,
+                            _BARE_TYPE_ADAPTER_ATTR,
+                            (current_schema, self._type_adapter),
+                        )
+                    except (TypeError, AttributeError):
+                        pass
         elif (
             scalar_cache_key is not None
             and getattr(self._type_adapter, "pydantic_complete", False) is True
