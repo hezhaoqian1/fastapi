@@ -1239,7 +1239,33 @@ def test_mode_override_chains_typeddict_diamond_and_suppressed_computed_field() 
 
     schema_chain = app_chain.openapi()
     assert_valid_openapi_31(schema_chain)
-    assert "_MoneyM-Output" in schema_chain["components"]["schemas"]
+    schemas_chain = schema_chain["components"]["schemas"]
+    # F-OAI-2 eliminated the unreferenced orphan `_MoneyM-Input` on POST /inner-ser,
+    # so `_MoneyM` is emitted once with its exact serialization schema (`amount: string`).
+    assert "_MoneyM" in schemas_chain
+    assert "_MoneyM-Input" not in schemas_chain
+    assert "_MoneyM-Output" not in schemas_chain
+    assert schemas_chain["_MoneyM"]["properties"]["amount"]["type"] == "string"
+    assert (
+        schemas_chain["InnerSer"]["properties"]["m1"]["$ref"]
+        == "#/components/schemas/_MoneyM"
+    )
+
+    # When `_MoneyM` is ALSO legitimately accepted as validation input, both -Input and -Output exist.
+    app_chain_split = FastAPI()
+
+    @app_chain_split.post("/money-in")
+    def post_money_in(m: _MoneyM) -> dict[str, str]:
+        return {"ok": str(m.amount)}
+
+    @app_chain_split.get("/outer-chain")
+    def get_outer_chain_split() -> OuterChain:
+        raise AssertionError("not called")
+
+    schema_chain_split = app_chain_split.openapi()
+    assert_valid_openapi_31(schema_chain_split)
+    assert "_MoneyM-Input" in schema_chain_split["components"]["schemas"]
+    assert "_MoneyM-Output" in schema_chain_split["components"]["schemas"]
 
     # 2. TypedDict diamond C3 MRO for __pydantic_config__
     @with_config(ConfigDict(json_schema_mode_override="validation"))

@@ -1671,7 +1671,18 @@ _effective_route_context_var: ContextVar[Any | None] = ContextVar(
     "fastapi_effective_route_context", default=None
 )
 _global_routes_version: int = 0
+_route_mutation_version: int = 0
 _routes_version_lock = threading.Lock()
+_ROUTE_DISPATCH_MUTATION_ATTRS = frozenset(
+    {"path_regex", "matches", "path", "param_convertors"}
+)
+
+
+def _mark_route_mutated() -> None:
+    global _global_routes_version, _route_mutation_version
+    with _routes_version_lock:
+        _route_mutation_version += 1
+        _global_routes_version += 1
 
 
 def _frontend_dependency_endpoint() -> None:
@@ -2108,6 +2119,19 @@ class APIRoute(routing.Route):
         self.app = wrap_app_with_body_limit(
             request_response(self.get_route_handler()), max_body_size
         )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        should_mark = name in _ROUTE_DISPATCH_MUTATION_ATTRS and (
+            name == "matches" or name in self.__dict__ or "app" in self.__dict__
+        )
+        super().__setattr__(name, value)
+        if should_mark:
+            _mark_route_mutated()
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name in _ROUTE_DISPATCH_MUTATION_ATTRS:
+            _mark_route_mutated()
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         route = cast(_APIRouteLike, self)
@@ -2852,6 +2876,7 @@ class _CandidatesState:
     dynamic_candidates: list[_DynamicCandidateEntry]
     version: int
     global_version: int
+    mutation_version: int = 0
 
 
 def _common_prefix(a: str, b: str) -> str:
@@ -2888,6 +2913,16 @@ def _collect_router_static_prefix(
         if isinstance(route, APIRoute):
             if type(route) is not APIRoute or "matches" in route.__dict__:
                 return False, None
+            if not prefix:
+                try:
+                    expected_regex, _, expected_convertors = compile_path(route.path)
+                except (AssertionError, ValueError):
+                    return False, None
+                if (
+                    route.path_regex != expected_regex
+                    or route.param_convertors != expected_convertors
+                ):
+                    return False, None
             effective_path = prefix + route.path
         elif type(route) in (
             routing.Route,
@@ -3030,11 +3065,13 @@ class _IncludedRouter(BaseRoute):
                 return state
         with self._effective_routes_lock:
             global_version = _global_routes_version
+            mutation_version = _route_mutation_version
             routes_version = orig_router._get_routes_version()
             state = self._candidates_state
             if (
                 state is not None
                 and routes_version == self._effective_candidates_version
+                and state.mutation_version == mutation_version
             ):
                 if state.global_version != global_version:
                     state = _CandidatesState(
@@ -3043,6 +3080,7 @@ class _IncludedRouter(BaseRoute):
                         dynamic_candidates=state.dynamic_candidates,
                         version=state.version,
                         global_version=global_version,
+                        mutation_version=mutation_version,
                     )
                     self._candidates_state = state
                 return state
@@ -3077,20 +3115,40 @@ class _IncludedRouter(BaseRoute):
                         type(orig_route) is APIRoute
                         and "matches" not in orig_route.__dict__
                     ):
+                        route_path = route_context.path
+                        path_regex = route_context.path_regex
                         if (
                             not route_context.param_convertors
-                            and route_context.path.startswith("/")
+                            and route_path.startswith("/")
+                            and path_regex.pattern == f"^{re.escape(route_path)}$"
+                            and path_regex.flags == re.UNICODE
                         ):
-                            static_http_routes.setdefault(
-                                route_context.path, []
-                            ).append((idx, route_context))
-                        else:
-                            brace_idx = route_context.path.find("{")
-                            dyn_prefix = (
-                                route_context.path
-                                if brace_idx == -1
-                                else route_context.path[:brace_idx]
+                            static_http_routes.setdefault(route_path, []).append(
+                                (idx, route_context)
                             )
+                        else:
+                            dyn_prefix = ""
+                            if route_path.startswith("/"):
+                                expected_regex: re.Pattern[str] | None = None
+                                expected_convertors: dict[str, Any] | None = None
+                                try:
+                                    expected_regex, _, expected_convertors = (
+                                        compile_path(route_path)
+                                    )
+                                except (AssertionError, ValueError):
+                                    pass
+                                if (
+                                    expected_regex is not None
+                                    and path_regex == expected_regex
+                                    and route_context.param_convertors
+                                    == expected_convertors
+                                ):
+                                    brace_idx = route_path.find("{")
+                                    dyn_prefix = (
+                                        route_path
+                                        if brace_idx == -1
+                                        else route_path[:brace_idx]
+                                    )
                             dynamic_candidates.append(
                                 (idx, route_context, dyn_prefix, True)
                             )
@@ -3102,6 +3160,7 @@ class _IncludedRouter(BaseRoute):
                 dynamic_candidates=dynamic_candidates,
                 version=routes_version,
                 global_version=global_version,
+                mutation_version=mutation_version,
             )
             self._effective_candidates = effective_candidates
             self._effective_candidates_version = routes_version
@@ -4132,9 +4191,11 @@ _TopLevelDynamicEntry = tuple[
 class _AppDispatchState:
     routes_obj: _TrackedRouteList
     version: int
+    mutation_version: int
     static_http_routes: dict[str, tuple[_TopLevelStaticEntry, ...]]
     dynamic_candidates: tuple[_TopLevelDynamicEntry, ...]
     non_http_candidates: tuple[BaseRoute, ...]
+    starlette_route_guards: tuple[tuple[routing.Route, re.Pattern[str]], ...]
 
 
 def _build_top_level_static_http_child_scope(
@@ -4199,10 +4260,12 @@ def _build_app_dispatch_state(
     routes_obj: _TrackedRouteList,
     routes_snapshot: tuple[BaseRoute, ...],
     version: int,
+    mutation_version: int,
 ) -> _AppDispatchState:
     static_buckets: dict[str, list[_TopLevelStaticEntry]] = {}
     dynamic_candidates: list[_TopLevelDynamicEntry] = []
     non_http_candidates: list[BaseRoute] = []
+    starlette_route_guards: list[tuple[routing.Route, re.Pattern[str]]] = []
 
     for idx, route in enumerate(routes_snapshot):
         route_type = type(route)
@@ -4226,6 +4289,8 @@ def _build_app_dispatch_state(
                 static_buckets.setdefault(route_path, []).append(
                     (idx, http_route, is_api_route, path_regex)
                 )
+                if not is_api_route:
+                    starlette_route_guards.append((http_route, path_regex))
             else:
                 dyn_prefix = ""
                 if route_path.startswith("/"):
@@ -4246,6 +4311,8 @@ def _build_app_dispatch_state(
                         dyn_prefix = (
                             route_path if brace_idx == -1 else route_path[:brace_idx]
                         )
+                if not is_api_route:
+                    starlette_route_guards.append((http_route, path_regex))
                 dynamic_candidates.append(
                     (
                         idx,
@@ -4272,9 +4339,11 @@ def _build_app_dispatch_state(
     return _AppDispatchState(
         routes_obj=routes_obj,
         version=version,
+        mutation_version=mutation_version,
         static_http_routes=static_http_routes,
         dynamic_candidates=tuple(dynamic_candidates),
         non_http_candidates=tuple(non_http_candidates),
+        starlette_route_guards=tuple(starlette_route_guards),
     )
 
 
@@ -4655,21 +4724,38 @@ class APIRouter(routing.Router):
         if type(routes) is not _TrackedRouteList or routes._router_ref() is not self:
             return None
         version = self._routes_version
+        mutation_version = _route_mutation_version
         state = self._app_dispatch_state
         if (
             state is not None
             and state.routes_obj is routes
             and state.version == version
+            and state.mutation_version == mutation_version
         ):
-            return state
+            guards = state.starlette_route_guards
+            if not guards:
+                return state
+            for starlette_route, built_regex in guards:
+                if (
+                    starlette_route.path_regex is not built_regex
+                    or "matches" in starlette_route.__dict__
+                ):
+                    break
+            else:
+                return state
         snapshot = tuple(routes)
         new_state = _build_app_dispatch_state(
             routes_obj=routes,
             routes_snapshot=snapshot,
             version=version,
+            mutation_version=mutation_version,
         )
         with _routes_version_lock:
-            if self.routes is routes and self._routes_version == version:
+            if (
+                self.routes is routes
+                and self._routes_version == version
+                and _route_mutation_version == mutation_version
+            ):
                 self._app_dispatch_state = new_state
         return new_state
 
