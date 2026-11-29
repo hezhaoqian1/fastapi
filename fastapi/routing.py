@@ -189,7 +189,453 @@ _CAN_FAST_READ_REQUEST_BODY: bool = (
 )
 _RESPONSE_LOC: tuple[str, ...] = ("response",)
 _DEFAULT_FORMAT_SSE_EVENT = format_sse_event
+_DEFAULT_BASE_MODEL_DUMP: Any = BaseModel.model_dump
 _DEFAULT_BASE_MODEL_DUMP_JSON: Any = BaseModel.model_dump_json
+_DEFAULT_JSONABLE_ENCODER = jsonable_encoder
+_DEFAULT_JSON_DUMPS = json.dumps
+_DEFAULT_JSON_ENCODER = json.JSONEncoder
+_DEFAULT_JSON_RESPONSE = JSONResponse
+_DEFAULT_RESPONSE_INIT: Any = Response.__init__
+_DEFAULT_JSON_RESPONSE_INIT: Any = JSONResponse.__init__
+_DEFAULT_JSON_RESPONSE_RENDER: Any = JSONResponse.render
+_DEFAULT_JSON_RESPONSE_INIT_HEADERS: Any = JSONResponse.init_headers
+_STARLETTE_RESPONSES_NS: dict[str, Any] = (
+    _DEFAULT_JSON_RESPONSE_RENDER.__globals__
+    if isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
+    else {}
+)
+_FAST_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False,
+    allow_nan=False,
+    indent=None,
+    separators=(",", ":"),
+).encode
+_CAN_FAST_UNANNOTATED_JSON_RESPONSE: bool = (
+    isinstance(_DEFAULT_RESPONSE_INIT, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_RESPONSE_INIT, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_RESPONSE_INIT_HEADERS, types.FunctionType)
+    and isinstance(_DEFAULT_JSONABLE_ENCODER, types.FunctionType)
+    and isinstance(_DEFAULT_JSON_DUMPS, types.FunctionType)
+    and _STARLETTE_RESPONSES_NS.get("__name__") == "starlette.responses"
+    and "json" in _STARLETTE_RESPONSES_NS
+    and _DEFAULT_JSON_DUMPS.__module__ == "json"
+    and _DEFAULT_JSON_DUMPS.__qualname__ == "dumps"
+    and not hasattr(_DEFAULT_JSON_DUMPS, "__wrapped__")
+    and json.JSONEncoder.__module__ == "json.encoder"
+    and json.JSONEncoder.__qualname__ == "JSONEncoder"
+    and _DEFAULT_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_INIT.__qualname__ == "Response.__init__"
+    and not hasattr(_DEFAULT_RESPONSE_INIT, "__wrapped__")
+    and _DEFAULT_JSON_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_JSON_RESPONSE_INIT.__qualname__ == "JSONResponse.__init__"
+    and not hasattr(_DEFAULT_JSON_RESPONSE_INIT, "__wrapped__")
+    and _DEFAULT_JSON_RESPONSE_RENDER.__module__ == "starlette.responses"
+    and _DEFAULT_JSON_RESPONSE_RENDER.__qualname__ == "JSONResponse.render"
+    and not hasattr(_DEFAULT_JSON_RESPONSE_RENDER, "__wrapped__")
+    and _DEFAULT_JSON_RESPONSE_INIT_HEADERS.__module__ == "starlette.responses"
+    and _DEFAULT_JSON_RESPONSE_INIT_HEADERS.__qualname__ == "Response.init_headers"
+    and not hasattr(_DEFAULT_JSON_RESPONSE_INIT_HEADERS, "__wrapped__")
+    and _DEFAULT_JSONABLE_ENCODER.__module__ == "fastapi.encoders"
+    and _DEFAULT_JSONABLE_ENCODER.__qualname__ == "jsonable_encoder"
+    and not hasattr(_DEFAULT_JSONABLE_ENCODER, "__wrapped__")
+    and JSONResponse.media_type == "application/json"
+    and JSONResponse.charset == "utf-8"
+    and JSONResponse.__new__ is object.__new__
+)
+_CAN_FAST_BASE_MODEL_TO_JSON: bool = (
+    isinstance(_DEFAULT_BASE_MODEL_DUMP, types.FunctionType)
+    and _DEFAULT_BASE_MODEL_DUMP.__module__ == "pydantic.main"
+    and _DEFAULT_BASE_MODEL_DUMP.__qualname__ == "BaseModel.model_dump"
+    and not hasattr(_DEFAULT_BASE_MODEL_DUMP, "__wrapped__")
+)
+_PURE_JSON_PRIMITIVES = frozenset((str, int, float, bool, type(None)))
+_PURE_JSON_NON_FLOAT_SCALARS = frozenset((str, int, bool, type(None)))
+_SAFE_JSON_LEAF_SCHEMA_TYPES = frozenset(
+    (
+        "str",
+        "int",
+        "bool",
+        "none",
+        "date",
+        "time",
+        "datetime",
+        "timedelta",
+        "uuid",
+        "url",
+        "multi-host-url",
+        "decimal",
+        "bytes",
+    )
+)
+# Weakref-keyed cache mapping a BaseModel subclass to:
+#   (id(core_schema), id(serializer), can_direct_to_json, float_field_names)
+# Values hold only primitive ints/bools/str tuples (never referencing cls,
+# core_schema, or serializer) so dynamically created and self-referential
+# BaseModel classes are always garbage-collected cleanly.
+_base_model_to_json_cache: weakref.WeakKeyDictionary[
+    type[Any], tuple[int, int, bool, tuple[str, ...]]
+] = weakref.WeakKeyDictionary()
+_base_model_to_json_lock = threading.Lock()
+
+
+def _is_pure_json_response_value(obj: Any, depth: int = 0) -> bool:
+    obj_type = type(obj)
+    if obj_type in _PURE_JSON_PRIMITIVES:
+        return True
+    if depth >= 32:
+        return False
+    next_depth = depth + 1
+    if obj_type is dict:
+        for key, value in obj.items():
+            if type(key) is not str or (
+                key and key[0] == "_" and key.startswith("_sa")
+            ):
+                return False
+            val_type = type(value)
+            if val_type in _PURE_JSON_PRIMITIVES:
+                continue
+            if (
+                val_type is dict or val_type is list or val_type is tuple
+            ) and _is_pure_json_response_value(value, next_depth):
+                continue
+            return False
+        return True
+    if obj_type is list or obj_type is tuple:
+        for item in obj:
+            item_type = type(item)
+            if item_type in _PURE_JSON_PRIMITIVES:
+                continue
+            if (
+                item_type is dict or item_type is list or item_type is tuple
+            ) and _is_pure_json_response_value(item, next_depth):
+                continue
+            return False
+        return True
+    return False
+
+
+def _schema_is_direct_to_json_safe(
+    schema: Any,
+    defs: dict[str, dict[str, Any]],
+    visited: set[tuple[str, bool]],
+    *,
+    allow_float: bool,
+    top_level_model: bool,
+    float_fields: list[str],
+    field_name: str | None = None,
+    depth: int = 0,
+) -> bool:
+    if depth >= 48 or not isinstance(schema, dict) or "serialization" in schema:
+        return False
+    stype = schema.get("type")
+    if stype in _SAFE_JSON_LEAF_SCHEMA_TYPES:
+        return True
+    if stype == "float":
+        if not allow_float or field_name is None:
+            return False
+        if field_name not in float_fields:
+            float_fields.append(field_name)
+        return True
+    if stype == "literal":
+        expected = schema.get("expected")
+        return isinstance(expected, (list, tuple)) and all(
+            type(v) in _PURE_JSON_NON_FLOAT_SCALARS for v in expected
+        )
+    if stype == "enum":
+        members = schema.get("members")
+        return isinstance(members, (list, tuple)) and all(
+            type(getattr(m, "value", None)) in _PURE_JSON_NON_FLOAT_SCALARS
+            for m in members
+        )
+    if stype == "definitions":
+        raw_defs = schema.get("definitions")
+        if isinstance(raw_defs, list):
+            for entry in raw_defs:
+                if isinstance(entry, dict):
+                    ref = entry.get("ref")
+                    if isinstance(ref, str):
+                        defs[ref] = entry
+        return _schema_is_direct_to_json_safe(
+            schema.get("schema"),
+            defs,
+            visited,
+            allow_float=allow_float,
+            top_level_model=top_level_model,
+            float_fields=float_fields,
+            field_name=field_name,
+            depth=depth + 1,
+        )
+    if stype == "definition-ref":
+        ref = schema.get("schema_ref")
+        if not isinstance(ref, str):
+            return False
+        visit_key = (ref, top_level_model)
+        if visit_key in visited:
+            return True
+        target = defs.get(ref)
+        if target is None:
+            return False
+        visited.add(visit_key)
+        return _schema_is_direct_to_json_safe(
+            target,
+            defs,
+            visited,
+            allow_float=allow_float,
+            top_level_model=top_level_model,
+            float_fields=float_fields,
+            field_name=field_name,
+            depth=depth + 1,
+        )
+    if stype in ("nullable", "default"):
+        return _schema_is_direct_to_json_safe(
+            schema.get("schema"),
+            defs,
+            visited,
+            allow_float=allow_float,
+            top_level_model=False,
+            float_fields=float_fields,
+            field_name=field_name,
+            depth=depth + 1,
+        )
+    if stype in ("list", "set", "frozenset"):
+        items_schema = schema.get("items_schema")
+        if not isinstance(items_schema, dict):
+            return False
+        return _schema_is_direct_to_json_safe(
+            items_schema,
+            defs,
+            visited,
+            allow_float=False,
+            top_level_model=False,
+            float_fields=float_fields,
+            depth=depth + 1,
+        )
+    if stype == "tuple":
+        items_schema = schema.get("items_schema")
+        if not isinstance(items_schema, list):
+            return False
+        return all(
+            _schema_is_direct_to_json_safe(
+                sub,
+                defs,
+                visited,
+                allow_float=False,
+                top_level_model=False,
+                float_fields=float_fields,
+                depth=depth + 1,
+            )
+            for sub in items_schema
+        )
+    if stype == "union":
+        choices = schema.get("choices")
+        if not isinstance(choices, list):
+            return False
+        for choice in choices:
+            sub = choice[0] if isinstance(choice, tuple) and choice else choice
+            if not _schema_is_direct_to_json_safe(
+                sub,
+                defs,
+                visited,
+                allow_float=allow_float,
+                top_level_model=False,
+                float_fields=float_fields,
+                field_name=field_name,
+                depth=depth + 1,
+            ):
+                return False
+        return True
+    if stype == "tagged-union":
+        choices_map = schema.get("choices")
+        if not isinstance(choices_map, dict):
+            return False
+        return all(
+            _schema_is_direct_to_json_safe(
+                sub,
+                defs,
+                visited,
+                allow_float=False,
+                top_level_model=False,
+                float_fields=float_fields,
+                depth=depth + 1,
+            )
+            for sub in choices_map.values()
+        )
+    if stype == "model":
+        if schema.get("root_model"):
+            return False
+        sub_cls = schema.get("cls")
+        if not isinstance(sub_cls, type) or not issubclass(sub_cls, BaseModel):
+            return False
+        if (
+            sub_cls.model_dump is not _DEFAULT_BASE_MODEL_DUMP
+            or sub_cls.model_config.get("extra", "ignore") == "allow"
+        ):
+            return False
+        decorators = getattr(sub_cls, "__pydantic_decorators__", None)
+        if decorators is None or (
+            decorators.field_serializers or decorators.model_serializers
+        ):
+            return False
+        inner = schema.get("schema")
+        if (
+            not isinstance(inner, dict)
+            or inner.get("type") != "model-fields"
+            or "serialization" in inner
+            or inner.get("extras_schema")
+            or inner.get("computed_fields")
+        ):
+            return False
+        fields = inner.get("fields")
+        if not isinstance(fields, dict):
+            return False
+        ref = schema.get("ref")
+        if isinstance(ref, str):
+            visited.add((ref, top_level_model))
+        for fname, fschema in fields.items():
+            if not isinstance(fname, str) or fname.startswith("_sa"):
+                return False
+            if not isinstance(fschema, dict) or "serialization" in fschema:
+                return False
+            ser_alias = fschema.get("serialization_alias")
+            if isinstance(ser_alias, str) and ser_alias.startswith("_sa"):
+                return False
+            val_alias = fschema.get("validation_alias")
+            if isinstance(val_alias, str) and val_alias.startswith("_sa"):
+                return False
+            if not _schema_is_direct_to_json_safe(
+                fschema.get("schema"),
+                defs,
+                visited,
+                allow_float=top_level_model,
+                top_level_model=False,
+                float_fields=float_fields,
+                field_name=fname if top_level_model else None,
+                depth=depth + 1,
+            ):
+                return False
+        return True
+    return False
+
+
+def _get_base_model_to_json_info(cls: type[BaseModel]) -> tuple[bool, tuple[str, ...]]:
+    if (
+        not _CAN_FAST_BASE_MODEL_TO_JSON
+        or BaseModel.model_dump is not _DEFAULT_BASE_MODEL_DUMP
+        or cls.model_dump is not _DEFAULT_BASE_MODEL_DUMP
+    ):
+        return False, ()
+    core_schema = getattr(cls, "__pydantic_core_schema__", None)
+    serializer = getattr(cls, "__pydantic_serializer__", None)
+    if not isinstance(core_schema, dict) or serializer is None:
+        return False, ()
+    cs_id = id(core_schema)
+    ser_id = id(serializer)
+    with _base_model_to_json_lock:
+        try:
+            cached = _base_model_to_json_cache.get(cls)
+        except TypeError:
+            cached = None
+    if cached is not None and cached[0] == cs_id and cached[1] == ser_id:
+        return cached[2], cached[3]
+    float_fields: list[str] = []
+    can_to_json = _schema_is_direct_to_json_safe(
+        core_schema,
+        {},
+        set(),
+        allow_float=True,
+        top_level_model=True,
+        float_fields=float_fields,
+    )
+    float_tuple = tuple(float_fields)
+    entry = (cs_id, ser_id, can_to_json, float_tuple)
+    with _base_model_to_json_lock:
+        try:
+            _base_model_to_json_cache[cls] = entry
+        except TypeError:
+            pass
+    return can_to_json, float_tuple
+
+
+def _try_serialize_unannotated_json_bytes(raw_response: Any) -> bytes | None:
+    resp_type = type(raw_response)
+    if resp_type is dict or resp_type in _PURE_JSON_PRIMITIVES or resp_type is tuple:
+        if _is_pure_json_response_value(raw_response):
+            return _FAST_JSON_ENCODE(raw_response).encode("utf-8")
+        return None
+    if resp_type is list:
+        if not raw_response:
+            return b"[]"
+        first = raw_response[0]
+        if isinstance(first, BaseModel):
+            first_cls = type(first)
+            can_to_json, float_fields = _get_base_model_to_json_info(first_cls)
+            if not can_to_json:
+                return None
+            to_json = first_cls.__pydantic_serializer__.to_json
+            parts: list[bytes] = []
+            try:
+                if float_fields:
+                    for item in raw_response:
+                        if (
+                            type(item) is not first_cls
+                            or "model_dump" in item.__dict__
+                            or item.__pydantic_extra__
+                        ):
+                            return None
+                        item_dict = item.__dict__
+                        for fn in float_fields:
+                            fv = item_dict.get(fn)
+                            if isinstance(fv, float) and not math.isfinite(fv):
+                                return None
+                        chunk = to_json(item, by_alias=True, warnings="error")
+                        if b'"_sa' in chunk:
+                            return None
+                        parts.append(chunk)
+                else:
+                    for item in raw_response:
+                        if (
+                            type(item) is not first_cls
+                            or "model_dump" in item.__dict__
+                            or item.__pydantic_extra__
+                        ):
+                            return None
+                        chunk = to_json(item, by_alias=True, warnings="error")
+                        if b'"_sa' in chunk:
+                            return None
+                        parts.append(chunk)
+            except ValueError:
+                return None
+            return b"[" + b",".join(parts) + b"]"
+        if _is_pure_json_response_value(raw_response):
+            return _FAST_JSON_ENCODE(raw_response).encode("utf-8")
+        return None
+    if isinstance(raw_response, BaseModel):
+        can_to_json, float_fields = _get_base_model_to_json_info(resp_type)
+        if (
+            not can_to_json
+            or "model_dump" in raw_response.__dict__
+            or raw_response.__pydantic_extra__
+        ):
+            return None
+        if float_fields:
+            obj_dict = raw_response.__dict__
+            for fn in float_fields:
+                fv = obj_dict.get(fn)
+                if isinstance(fv, float) and not math.isfinite(fv):
+                    return None
+        try:
+            raw_bytes: bytes = resp_type.__pydantic_serializer__.to_json(
+                raw_response, by_alias=True, warnings="error"
+            )
+        except ValueError:
+            return None
+        if b'"_sa' in raw_bytes:
+            return None
+        return raw_bytes
+    return None
+
+
 _DEFAULT_MODEL_FIELD_VALIDATE: Any = ModelField.validate
 _DEFAULT_MODEL_FIELD_SERIALIZE_JSON: Any = ModelField.serialize_json
 _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON: Any = TypeAdapter.validate_python
@@ -2389,8 +2835,87 @@ def get_request_handler(
                         raw_response.background = solved_result.background_tasks
                     response = raw_response
                 else:
+                    dep_response = solved_result._response
+                    fast_json_bytes: bytes | None = None
+                    can_fast_unannotated = (
+                        response_field is None
+                        and is_coroutine
+                        and dep_response is None
+                        and skip_static_body_allowed_check
+                        and _CAN_FAST_UNANNOTATED_JSON_RESPONSE
+                        and serialize_response is _DEFAULT_SERIALIZE_RESPONSE
+                        and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
+                        and actual_response_class is _DEFAULT_JSON_RESPONSE
+                        and JSONResponse is _DEFAULT_JSON_RESPONSE
+                        and JSONResponse.__new__ is object.__new__
+                        and Response.__init__ is _DEFAULT_RESPONSE_INIT
+                        and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+                        and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+                        and JSONResponse.init_headers
+                        is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                        and JSONResponse.media_type == "application/json"
+                        and JSONResponse.charset == "utf-8"
+                        and _STARLETTE_RESPONSES_NS.get("json") is json
+                        and json.dumps is _DEFAULT_JSON_DUMPS
+                        and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+                    )
                     if _telemetry_api._active_telemetry_count:
                         with _operation(name="serialization", function=dependant.call):
+                            if can_fast_unannotated:
+                                fast_json_bytes = _try_serialize_unannotated_json_bytes(
+                                    raw_response
+                                )
+                            if fast_json_bytes is None:
+                                try:
+                                    if (
+                                        is_coroutine
+                                        and serialize_response
+                                        is _DEFAULT_SERIALIZE_RESPONSE
+                                    ):
+                                        if response_field is not None:
+                                            content = _validate_and_serialize_response(
+                                                field=response_field,
+                                                response_content=raw_response,
+                                                include=response_model_include,
+                                                exclude=response_model_exclude,
+                                                by_alias=response_model_by_alias,
+                                                exclude_unset=response_model_exclude_unset,
+                                                exclude_defaults=response_model_exclude_defaults,
+                                                exclude_none=response_model_exclude_none,
+                                                endpoint_ctx=None,
+                                                dump_json=use_dump_json,
+                                            )
+                                        else:
+                                            content = jsonable_encoder(raw_response)
+                                    else:
+                                        content = await serialize_response(
+                                            field=response_field,
+                                            response_content=raw_response,
+                                            include=response_model_include,
+                                            exclude=response_model_exclude,
+                                            by_alias=response_model_by_alias,
+                                            exclude_unset=response_model_exclude_unset,
+                                            exclude_defaults=response_model_exclude_defaults,
+                                            exclude_none=response_model_exclude_none,
+                                            is_coroutine=is_coroutine,
+                                            dump_json=use_dump_json,
+                                        )
+                                except ResponseValidationError as exc:
+                                    if not exc.endpoint_ctx:
+                                        raise ResponseValidationError(
+                                            errors=exc.errors(),
+                                            body=exc.body,
+                                            endpoint_ctx=_get_request_endpoint_context(
+                                                dependant, request
+                                            ),
+                                        ) from None
+                                    raise
+                    else:
+                        if can_fast_unannotated:
+                            fast_json_bytes = _try_serialize_unannotated_json_bytes(
+                                raw_response
+                            )
+                        if fast_json_bytes is None:
                             try:
                                 if (
                                     is_coroutine
@@ -2435,52 +2960,26 @@ def get_request_handler(
                                         ),
                                     ) from None
                                 raise
-                    else:
-                        try:
-                            if (
-                                is_coroutine
-                                and serialize_response is _DEFAULT_SERIALIZE_RESPONSE
-                            ):
-                                if response_field is not None:
-                                    content = _validate_and_serialize_response(
-                                        field=response_field,
-                                        response_content=raw_response,
-                                        include=response_model_include,
-                                        exclude=response_model_exclude,
-                                        by_alias=response_model_by_alias,
-                                        exclude_unset=response_model_exclude_unset,
-                                        exclude_defaults=response_model_exclude_defaults,
-                                        exclude_none=response_model_exclude_none,
-                                        endpoint_ctx=None,
-                                        dump_json=use_dump_json,
-                                    )
-                                else:
-                                    content = jsonable_encoder(raw_response)
-                            else:
-                                content = await serialize_response(
-                                    field=response_field,
-                                    response_content=raw_response,
-                                    include=response_model_include,
-                                    exclude=response_model_exclude,
-                                    by_alias=response_model_by_alias,
-                                    exclude_unset=response_model_exclude_unset,
-                                    exclude_defaults=response_model_exclude_defaults,
-                                    exclude_none=response_model_exclude_none,
-                                    is_coroutine=is_coroutine,
-                                    dump_json=use_dump_json,
-                                )
-                        except ResponseValidationError as exc:
-                            if not exc.endpoint_ctx:
-                                raise ResponseValidationError(
-                                    errors=exc.errors(),
-                                    body=exc.body,
-                                    endpoint_ctx=_get_request_endpoint_context(
-                                        dependant, request
-                                    ),
-                                ) from None
-                            raise
-                    dep_response = solved_result._response
-                    if dep_response is None:
+                    if fast_json_bytes is not None:
+                        fast_resp = _DEFAULT_JSON_RESPONSE.__new__(
+                            _DEFAULT_JSON_RESPONSE
+                        )
+                        fast_resp.status_code = (
+                            default_status_code
+                            if default_status_code is not None
+                            else 200
+                        )
+                        fast_resp.background = solved_result.background_tasks
+                        fast_resp.body = fast_json_bytes
+                        fast_resp.raw_headers = [
+                            (
+                                b"content-length",
+                                str(len(fast_json_bytes)).encode("latin-1"),
+                            ),
+                            (b"content-type", b"application/json"),
+                        ]
+                        response = fast_resp
+                    elif dep_response is None:
                         if use_dump_json:
                             if default_status_code is not None:
                                 response = Response(

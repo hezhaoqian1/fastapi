@@ -443,6 +443,52 @@ def _encode_dict(
     return encoded_dict
 
 
+def _is_clean_json_list(obj: list[Any], sqlalchemy_safe: bool, depth: int = 0) -> bool:
+    if depth >= 32:
+        return False
+    next_depth = depth + 1
+    for item in obj:
+        item_type = type(item)
+        if item_type in _PRIMITIVE_TYPES:
+            continue
+        if item_type is dict:
+            if not _is_clean_json_dict(item, sqlalchemy_safe, next_depth):
+                return False
+            continue
+        if item_type is list:
+            if not _is_clean_json_list(item, sqlalchemy_safe, next_depth):
+                return False
+            continue
+        return False
+    return True
+
+
+def _is_clean_json_dict(
+    obj: dict[Any, Any], sqlalchemy_safe: bool, depth: int = 0
+) -> bool:
+    if depth >= 32:
+        return False
+    next_depth = depth + 1
+    for key, value in obj.items():
+        if type(key) is not str or (
+            sqlalchemy_safe and key and key[0] == "_" and key.startswith("_sa")
+        ):
+            return False
+        val_type = type(value)
+        if val_type in _PRIMITIVE_TYPES:
+            continue
+        if val_type is dict:
+            if not _is_clean_json_dict(value, sqlalchemy_safe, next_depth):
+                return False
+            continue
+        if val_type is list:
+            if not _is_clean_json_list(value, sqlalchemy_safe, next_depth):
+                return False
+            continue
+        return False
+    return True
+
+
 def _encode_sequence(
     obj: Any,
     include: Any,
@@ -496,6 +542,57 @@ def _encode_sequence(
                     )
                     for item in obj
                 ]
+        elif (
+            include is None
+            and exclude is None
+            and not exclude_none
+            and (type(obj) is list or type(obj) is tuple)
+            and obj
+            and isinstance(obj[0], BaseModel)
+        ):
+            out_models: list[Any] = []
+            for item in obj:
+                if isinstance(item, BaseModel):
+                    dumped = item.model_dump(
+                        mode="json",
+                        by_alias=by_alias,
+                        exclude_unset=exclude_unset,
+                        exclude_none=False,
+                        exclude_defaults=exclude_defaults,
+                    )
+                    if type(dumped) is dict and _is_clean_json_dict(
+                        dumped, sqlalchemy_safe
+                    ):
+                        out_models.append(dumped)
+                    else:
+                        out_models.append(
+                            _jsonable_encoder(
+                                dumped,
+                                None,
+                                None,
+                                True,
+                                False,
+                                exclude_defaults,
+                                False,
+                                None,
+                                sqlalchemy_safe,
+                            )
+                        )
+                else:
+                    out_models.append(
+                        _jsonable_encoder(
+                            item,
+                            None,
+                            None,
+                            by_alias,
+                            exclude_unset,
+                            exclude_defaults,
+                            False,
+                            None,
+                            sqlalchemy_safe,
+                        )
+                    )
+            return out_models
         return [
             item
             if (item_type := type(item)) in _PRIMITIVE_TYPES
@@ -608,6 +705,12 @@ def _jsonable_encoder(
             exclude_none=exclude_none,
             exclude_defaults=exclude_defaults,
         )
+        if (
+            not exclude_none
+            and type(obj_dict) is dict
+            and _is_clean_json_dict(obj_dict, sqlalchemy_safe)
+        ):
+            return obj_dict
         return _jsonable_encoder(
             obj_dict,
             None,
