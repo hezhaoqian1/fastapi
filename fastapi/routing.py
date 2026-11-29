@@ -65,6 +65,7 @@ from fastapi._compat import (
 )
 from fastapi._compat.v2 import _regenerate_error_with_loc
 from fastapi._form_limits import _FormLimits, _validate_form_limits
+from fastapi.concurrency import _asyncio_checkpoint_is_noop
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.dependencies.models import (
     Dependant,
@@ -1625,129 +1626,6 @@ class _SyncGeneratorStreamGuard:
             )
 
 
-_DEFAULT_CHECKPOINT_IF_CANCELLED = checkpoint_if_cancelled
-_DEFAULT_ASYNCIO_CURRENT_TASK = asyncio.current_task
-_CAN_FAST_ASYNCIO_CHECKPOINT = False
-_ANYIO_LOWLEVEL_DICT: dict[str, Any] = {}
-_ANYIO_EVENTLOOP_DICT: dict[str, Any] = {}
-_ANYIO_ASYNCIO_MODULE_DICT: dict[str, Any] = {}
-_SNIFFIO_MODULE_DICT: dict[str, Any] = {}
-_ANYIO_LOADED_BACKENDS: dict[str, Any] = {}
-_ANYIO_ASYNCIO_BACKEND: Any = None
-_ANYIO_ASYNCIO_BACKEND_DICT: Mapping[str, Any] = {}
-_ANYIO_ASYNCIO_TASK_STATES: Any = None
-_ANYIO_ASYNCIO_TASK_STATES_DATA: dict[Any, Any] = {}
-_ANYIO_ASYNCIO_CANCEL_SCOPE: type[Any] = object
-_DEFAULT_ANYIO_GET_ASYNC_BACKEND: Any = None
-_DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY: Any = None
-_DEFAULT_EVENTLOOP_SNIFFIO: Any = None
-_DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY: Any = None
-_DEFAULT_ASYNCIO_CHECKPOINT_IF_CANCELLED_ATTR: Any = None
-_SNIFFIO_THREAD_LOCAL: Any = None
-_SNIFFIO_CVAR: Any = None
-
-try:
-    import anyio._backends._asyncio as _anyio_asyncio_mod
-    import anyio._core._eventloop as _anyio_eventloop_mod
-    import anyio.lowlevel as _anyio_lowlevel_mod
-    import sniffio as _sniffio_mod
-
-    _probe_task_states = _anyio_asyncio_mod._task_states
-    _probe_task_states_data: Any = getattr(_probe_task_states, "data", None)
-    _probe_backend = _anyio_asyncio_mod.AsyncIOBackend
-    _probe_backend_cp_attr: Any = _probe_backend.__dict__.get("checkpoint_if_cancelled")
-    _probe_backend_cp_func: Any = (
-        _probe_backend_cp_attr.__func__
-        if isinstance(_probe_backend_cp_attr, classmethod)
-        else None
-    )
-    _probe_get_backend: Any = _anyio_lowlevel_mod.__dict__.get("get_async_backend")
-    _probe_ev_current_lib: Any = _anyio_eventloop_mod.__dict__.get(
-        "current_async_library"
-    )
-    _probe_ev_sniffio: Any = _anyio_eventloop_mod.__dict__.get("sniffio")
-    _probe_sniffio_current_lib: Any = _sniffio_mod.__dict__.get("current_async_library")
-    _probe_cancel_scope = _anyio_asyncio_mod.CancelScope
-    _probe_task_state = _anyio_asyncio_mod.TaskState
-    _probe_cs_instance = _probe_cancel_scope()
-    if (
-        isinstance(_probe_task_states, weakref.WeakKeyDictionary)
-        and type(_probe_task_states_data) is dict
-        and type(_DEFAULT_CHECKPOINT_IF_CANCELLED) is types.FunctionType
-        and _DEFAULT_CHECKPOINT_IF_CANCELLED.__module__ == "anyio.lowlevel"
-        and _DEFAULT_CHECKPOINT_IF_CANCELLED.__qualname__ == "checkpoint_if_cancelled"
-        and not hasattr(_DEFAULT_CHECKPOINT_IF_CANCELLED, "__wrapped__")
-        and type(_probe_get_backend) is types.FunctionType
-        and _probe_get_backend.__module__ == "anyio._core._eventloop"
-        and _probe_get_backend.__qualname__ == "get_async_backend"
-        and not hasattr(_probe_get_backend, "__wrapped__")
-        and type(_probe_ev_current_lib) is types.FunctionType
-        and _probe_ev_current_lib.__module__
-        in ("anyio._core._eventloop", "sniffio", "sniffio._impl")
-        and _probe_ev_current_lib.__qualname__ == "current_async_library"
-        and not hasattr(_probe_ev_current_lib, "__wrapped__")
-        and _probe_ev_sniffio in (None, _sniffio_mod)
-        and type(_probe_sniffio_current_lib) is types.FunctionType
-        and _probe_sniffio_current_lib.__module__.startswith("sniffio")
-        and _probe_sniffio_current_lib.__qualname__ == "current_async_library"
-        and not hasattr(_probe_sniffio_current_lib, "__wrapped__")
-        and type(_probe_backend_cp_func) is types.FunctionType
-        and _probe_backend_cp_func.__module__ == "anyio._backends._asyncio"
-        and _probe_backend_cp_func.__qualname__
-        == "AsyncIOBackend.checkpoint_if_cancelled"
-        and not hasattr(_probe_backend_cp_func, "__wrapped__")
-        and _anyio_asyncio_mod.__dict__.get("backend_class") is _probe_backend
-        and "cancel_scope" in getattr(_probe_task_state, "__slots__", ())
-        and isinstance(_probe_cancel_scope.__dict__.get("cancel_called"), property)
-        and isinstance(_probe_cancel_scope.__dict__.get("shield"), property)
-        and hasattr(_probe_cs_instance, "_cancel_called")
-        and hasattr(_probe_cs_instance, "_shield")
-        and hasattr(_probe_cs_instance, "_parent_scope")
-        and hasattr(_sniffio_mod, "thread_local")
-        and hasattr(type(_sniffio_mod.thread_local), "name")
-        and hasattr(_sniffio_mod, "current_async_library_cvar")
-        and isinstance(_anyio_eventloop_mod.loaded_backends, dict)
-    ):
-        _ANYIO_LOWLEVEL_DICT = _anyio_lowlevel_mod.__dict__
-        _ANYIO_EVENTLOOP_DICT = _anyio_eventloop_mod.__dict__
-        _ANYIO_ASYNCIO_MODULE_DICT = _anyio_asyncio_mod.__dict__
-        _SNIFFIO_MODULE_DICT = _sniffio_mod.__dict__
-        _ANYIO_LOADED_BACKENDS = _anyio_eventloop_mod.loaded_backends
-        _ANYIO_ASYNCIO_BACKEND = _probe_backend
-        _ANYIO_ASYNCIO_BACKEND_DICT = _probe_backend.__dict__
-        _ANYIO_ASYNCIO_TASK_STATES = _probe_task_states
-        _ANYIO_ASYNCIO_TASK_STATES_DATA = _probe_task_states_data
-        _ANYIO_ASYNCIO_CANCEL_SCOPE = _probe_cancel_scope
-        _DEFAULT_ANYIO_GET_ASYNC_BACKEND = _probe_get_backend
-        _DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY = _probe_ev_current_lib
-        _DEFAULT_EVENTLOOP_SNIFFIO = _probe_ev_sniffio
-        _DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY = _probe_sniffio_current_lib
-        _DEFAULT_ASYNCIO_CHECKPOINT_IF_CANCELLED_ATTR = _probe_backend_cp_attr
-        _SNIFFIO_THREAD_LOCAL = _sniffio_mod.thread_local
-        _SNIFFIO_CVAR = _sniffio_mod.current_async_library_cvar
-        _CAN_FAST_ASYNCIO_CHECKPOINT = True
-    del (
-        _anyio_asyncio_mod,
-        _anyio_eventloop_mod,
-        _anyio_lowlevel_mod,
-        _sniffio_mod,
-        _probe_task_states,
-        _probe_task_states_data,
-        _probe_backend,
-        _probe_backend_cp_attr,
-        _probe_backend_cp_func,
-        _probe_get_backend,
-        _probe_ev_current_lib,
-        _probe_ev_sniffio,
-        _probe_sniffio_current_lib,
-        _probe_cancel_scope,
-        _probe_task_state,
-        _probe_cs_instance,
-    )
-except Exception:  # pragma: no cover
-    _CAN_FAST_ASYNCIO_CHECKPOINT = False
-
-
 _SSE_KEEPALIVE = object()
 
 
@@ -1877,53 +1755,12 @@ class _AsyncGeneratorStreamRunner:
         # Check for cancellation BEFORE pulling the next chunk so fast
         # producers stop promptly on disconnect (Issue #14680) without an
         # extra post-yield sleep(0) loop turn per chunk.
-        need_checkpoint = True
-        if (
-            _CAN_FAST_ASYNCIO_CHECKPOINT
-            and checkpoint_if_cancelled is _DEFAULT_CHECKPOINT_IF_CANCELLED
-            and _ANYIO_LOWLEVEL_DICT.get("get_async_backend")
-            is _DEFAULT_ANYIO_GET_ASYNC_BACKEND
-            and _ANYIO_EVENTLOOP_DICT.get("current_async_library")
-            is _DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY
-            and _ANYIO_EVENTLOOP_DICT.get("loaded_backends") is _ANYIO_LOADED_BACKENDS
-            and _ANYIO_EVENTLOOP_DICT.get("sniffio") is _DEFAULT_EVENTLOOP_SNIFFIO
-            and _SNIFFIO_MODULE_DICT.get("current_async_library")
-            is _DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY
-            and _ANYIO_LOADED_BACKENDS.get("asyncio") in (None, _ANYIO_ASYNCIO_BACKEND)
-            and _ANYIO_ASYNCIO_MODULE_DICT.get("backend_class")
-            is _ANYIO_ASYNCIO_BACKEND
-            and _ANYIO_ASYNCIO_BACKEND_DICT.get("checkpoint_if_cancelled")
-            is _DEFAULT_ASYNCIO_CHECKPOINT_IF_CANCELLED_ATTR
-            and _ANYIO_ASYNCIO_MODULE_DICT.get("_task_states")
-            is _ANYIO_ASYNCIO_TASK_STATES
-            and _ANYIO_ASYNCIO_MODULE_DICT.get("current_task")
-            is _DEFAULT_ASYNCIO_CURRENT_TASK
-            and _SNIFFIO_THREAD_LOCAL.name in (None, "asyncio")
-            and _SNIFFIO_CVAR.get() in (None, "asyncio")
-        ):
-            task = _DEFAULT_ASYNCIO_CURRENT_TASK()
-            if task is not None:
-                task_ref = self._consumer_task_ref
-                if task_ref is None or task_ref() is not task:
-                    task_ref = weakref.ref(task)
-                    self._consumer_task_ref = task_ref
-                state = _ANYIO_ASYNCIO_TASK_STATES_DATA.get(task_ref)
-                if state is None:
-                    need_checkpoint = False
-                else:
-                    cancel_scope = state.cancel_scope
-                    need_checkpoint = False
-                    while cancel_scope is not None:
-                        if type(cancel_scope) is not _ANYIO_ASYNCIO_CANCEL_SCOPE:
-                            need_checkpoint = True
-                            break
-                        if cancel_scope._cancel_called:
-                            need_checkpoint = True
-                            break
-                        if cancel_scope._shield:
-                            break
-                        cancel_scope = cancel_scope._parent_scope
-        if need_checkpoint:
+        is_noop, task_ref = _asyncio_checkpoint_is_noop(
+            checkpoint_if_cancelled, self._consumer_task_ref
+        )
+        if task_ref is not self._consumer_task_ref:
+            self._consumer_task_ref = task_ref
+        if not is_noop:
             try:
                 await checkpoint_if_cancelled()
             except BaseException:

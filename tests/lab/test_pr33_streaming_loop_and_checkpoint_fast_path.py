@@ -3,15 +3,16 @@ import cProfile
 import gc
 import pstats
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
 import anyio
 import anyio.lowlevel as anyio_lowlevel
+import fastapi.concurrency as concurrency_mod
 import fastapi.routing as routing_mod
 import fastapi.sse as sse_mod
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.routing import _AsyncGeneratorStreamRunner, _AsyncSSEChannel
 from fastapi.sse import KEEPALIVE_COMMENT, EventSourceResponse, ServerSentEvent
 from fastapi.testclient import TestClient
@@ -176,6 +177,8 @@ def test_async_runner_skips_sniffio_preserves_cancel_scope_shield_and_zero_cycle
 
         ps: Any = pstats.Stats(pr)
         sniffio_calls = 0
+        get_backend_calls = 0
+        cp_calls = 0
         for (filename, _lineno, funcname), (
             _cc,
             nc,
@@ -185,7 +188,17 @@ def test_async_runner_skips_sniffio_preserves_cancel_scope_shield_and_zero_cycle
         ) in ps.stats.items():
             if "sniffio" in filename and funcname == "current_async_library":
                 sniffio_calls += nc
+            if "anyio" in filename and funcname == "get_async_backend":
+                get_backend_calls += nc
+            if "anyio" in filename and funcname == "checkpoint_if_cancelled":
+                cp_calls += nc
         assert sniffio_calls == 0, f"Expected 0 sniffio calls, got {sniffio_calls}"
+        assert get_backend_calls == 0, (
+            f"Expected 0 get_async_backend calls, got {get_backend_calls}"
+        )
+        assert cp_calls == 0, (
+            f"Expected 0 anyio checkpoint_if_cancelled calls, got {cp_calls}"
+        )
 
         # 2. Enclosing cancelled AnyIO CancelScope stops BEFORE pulling next chunk (Issue #14680)
         pulled: list[int] = []
@@ -304,3 +317,145 @@ def test_sse_endpoint_end_to_end_with_pr33_channel() -> None:
         assert len(blocks) == 25
         assert blocks[0] == 'event: tick\ndata: {"i": 0}\nid: 0'
         assert blocks[-1] == 'event: tick\ndata: {"i": 24}\nid: 24'
+
+
+def test_direct_async_gen_cm_aexit_skips_checkpoint_and_preserves_cancel_and_trio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+
+    async def get_db() -> AsyncIterator[str]:
+        yield "db-ok"
+
+    @app.get("/db")
+    async def read_db(db: str = Depends(get_db)) -> dict[str, str]:
+        return {"db": db}
+
+    async def _run_asyncio() -> None:
+        scope_template: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/db",
+            "raw_path": b"/db",
+            "query_string": b"",
+            "headers": [(b"host", b"example.com")],
+            "server": ("testserver", 80),
+            "client": ("127.0.0.1", 1234),
+        }
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg: Any) -> None:
+            return None
+
+        # Warmup compiled plan
+        for _ in range(2):
+            await app(dict(scope_template), receive, send)
+
+        pr = cProfile.Profile()
+        pr.enable()
+        try:
+            for _ in range(30):
+                await app(dict(scope_template), receive, send)
+        finally:
+            pr.disable()
+
+        ps: Any = pstats.Stats(pr)
+        get_backend_calls = 0
+        cp_calls = 0
+        for (filename, _lineno, funcname), (
+            _cc,
+            nc,
+            _tt,
+            _ct,
+            _callers,
+        ) in ps.stats.items():
+            if "anyio" in filename and funcname == "get_async_backend":
+                get_backend_calls += nc
+            if "anyio" in filename and funcname == "checkpoint_if_cancelled":
+                cp_calls += nc
+        assert get_backend_calls == 0, (
+            f"Expected 0 get_async_backend calls in async yield DI, got {get_backend_calls}"
+        )
+        assert cp_calls == 0, (
+            f"Expected 0 checkpoint_if_cancelled calls in async yield DI, got {cp_calls}"
+        )
+
+        # Enclosing cancelled CancelScope MUST still cancel on _DirectAsyncGenCM.__aexit__
+        cleaned = False
+
+        async def _dep_gen() -> AsyncGenerator[str, None]:
+            nonlocal cleaned
+            try:
+                yield "val"
+            finally:
+                cleaned = True
+
+        cleanup_scope = anyio.CancelScope()
+        with anyio.CancelScope() as outer:
+            with cleanup_scope:
+                cm = concurrency_mod._DirectAsyncGenCM(_dep_gen(), cleanup_scope)
+                assert await cm.__aenter__() == "val"
+                outer.cancel()
+                await cm.__aexit__(None, None, None)
+        assert cleaned is True
+        assert outer.cancelled_caught is True
+
+        # Monkeypatching concurrency.checkpoint_if_cancelled falls back cleanly
+        hits: list[bool] = []
+        orig_cp = concurrency_mod.checkpoint_if_cancelled
+
+        async def spy_cp() -> None:
+            hits.append(True)
+            await orig_cp()
+
+        monkeypatch.setattr(concurrency_mod, "checkpoint_if_cancelled", spy_cp)
+        await app(dict(scope_template), receive, send)
+        assert len(hits) == 1
+        monkeypatch.undo()
+
+        # Monkeypatching anyio.CancelScope.__new__ falls back cleanly
+        cs_hits: list[bool] = []
+        orig_cs_new = anyio.CancelScope.__new__
+
+        def spy_cs_new(cls: Any, *args: Any, **kwargs: Any) -> Any:
+            cs_hits.append(True)
+            return orig_cs_new(cls, *args, **kwargs)
+
+        monkeypatch.setattr(anyio.CancelScope, "__new__", spy_cs_new)
+        await app(dict(scope_template), receive, send)
+        assert len(cs_hits) >= 1
+        monkeypatch.undo()
+
+    anyio.run(_run_asyncio, backend="asyncio")
+
+    # Outside any event loop, _create_cancel_scope_fast() preserves NoEventLoopError
+    with pytest.raises(anyio.NoEventLoopError):
+        concurrency_mod._create_cancel_scope_fast()
+
+    # Trio parity: _DirectAsyncGenCM.__aexit__ works seamlessly on Trio too
+    async def _run_trio() -> None:
+        cleaned = False
+
+        async def _trio_gen() -> AsyncGenerator[str, None]:
+            nonlocal cleaned
+            try:
+                yield "trio-val"
+            finally:
+                cleaned = True
+
+        cleanup_scope = anyio.CancelScope()
+        with anyio.CancelScope() as outer:
+            with cleanup_scope:
+                cm = concurrency_mod._DirectAsyncGenCM(_trio_gen(), cleanup_scope)
+                assert await cm.__aenter__() == "trio-val"
+                outer.cancel()
+                await cm.__aexit__(None, None, None)
+        assert cleaned is True
+        assert outer.cancelled_caught is True
+
+    anyio.run(_run_trio, backend="trio")
