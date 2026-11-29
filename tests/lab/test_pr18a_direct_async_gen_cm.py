@@ -224,3 +224,89 @@ def test_fastapi_route_uses_single_layer_direct_async_gen_cm(
     assert seen_cm_types.count(_DirectAsyncGenCM) == 2
     # First _DirectAsyncGenCM enters when request_stack has ONLY 1 entry (_AsyncCleanupScopeEntry)
     assert seen_stack_entries[0] == 1
+
+
+def test_pr18a_pre_and_post_warmup_monkeypatch_all_three_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fastapi.dependencies.models as dep_models
+    import fastapi.dependencies.utils as dep_utils
+    from fastapi.dependencies.models import Dependant
+    from starlette.requests import Request
+
+    async def y_dep() -> AsyncGenerator[str, None]:
+        yield "ok"
+
+    app = FastAPI()
+
+    @app.get("/mp")
+    async def ep(val: str = Depends(y_dep)) -> dict[str, str]:
+        return {"val": val}
+
+    client = TestClient(app)
+
+    # 1) Warm default fast path (stdlib hooks -> _DirectAsyncGenCM)
+    assert client.get("/mp").json() == {"val": "ok"}
+
+    # 2) Post-warmup monkeypatch of dep_models.asynccontextmanager alone invalidates
+    #    cached cm_factory and takes effect immediately on subsequent requests
+    models_post: list[Any] = []
+    orig_models_acm = dep_models.asynccontextmanager
+
+    def spy_models_post(fn: Any) -> Any:
+        models_post.append(fn)
+        return orig_models_acm(fn)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dep_models, "asynccontextmanager", spy_models_post)
+        assert client.get("/mp").json() == {"val": "ok"}
+        assert client.get("/mp").json() == {"val": "ok"}
+    assert models_post == [y_dep]
+
+    # 3) Post-warmup monkeypatch of dep_utils._asynccontextmanager_with_shielded_exit alone
+    shield_post: list[Any] = []
+    orig_shield = dep_utils._asynccontextmanager_with_shielded_exit
+
+    def spy_shield_post(cm: Any, scope: CancelScope) -> Any:
+        shield_post.append(scope)
+        return orig_shield(cm, scope)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dep_utils, "_asynccontextmanager_with_shielded_exit", spy_shield_post
+        )
+        assert client.get("/mp").json() == {"val": "ok"}
+    assert len(shield_post) == 1
+
+    # 4) Direct _solve_generator(..., _runtime_cache=None) invokes dep_utils.asynccontextmanager
+    utils_direct: list[Any] = []
+    orig_utils_acm = dep_utils.asynccontextmanager
+
+    def spy_utils_direct(fn: Any) -> Any:
+        utils_direct.append(fn)
+        return orig_utils_acm(fn)
+
+    async def _run_direct() -> None:
+        async with AsyncExitStack() as req_stack:
+            req = Request(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/mp",
+                    "headers": [],
+                    "fastapi_inner_astack": req_stack,
+                }
+            )
+            val = await dep_utils._solve_generator(
+                dependant=Dependant(call=y_dep, path="/mp"),
+                stack=req_stack,
+                sub_values={},
+                request=req,
+                _runtime_cache=None,
+            )
+            assert val == "ok"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dep_utils, "asynccontextmanager", spy_utils_direct)
+        anyio.run(_run_direct, backend="asyncio")
+    assert utils_direct == [y_dep]

@@ -143,6 +143,7 @@ class _DependantRuntimeCache:
     security_scopes_param_name: str | None
     descendants_snapshot: _DescendantSnapshot | None
     scope_version: int
+    async_cm_decorator: Any = None
 
 
 @dataclass(slots=True, init=False)
@@ -733,15 +734,21 @@ def _get_dependant_runtime_cache(
             )
         )
         and not (cached.has_no_inputs and dependant.dependencies)
+        and (
+            cached.call_kind != _CALL_ASYNC_GEN
+            or cached.async_cm_decorator is asynccontextmanager
+        )
     ):
         return cached
     cm_factory: Callable[..., Any] | None = None
+    async_cm_decorator: Any = None
     sync_gen_needs_deferred_call = False
     if call is None:
         call_kind = _CALL_SYNC
     elif _is_async_gen_callable(call):
         call_kind = _CALL_ASYNC_GEN
-        cm_factory = asynccontextmanager(call)
+        async_cm_decorator = asynccontextmanager
+        cm_factory = async_cm_decorator(call)
     elif _is_gen_callable(call):
         call_kind = _CALL_GEN
         cm_factory = contextmanager(call)
@@ -804,6 +811,7 @@ def _get_dependant_runtime_cache(
         security_scopes_param_name=dependant.security_scopes_param_name,
         descendants_snapshot=descendants_snapshot,
         scope_version=_DEPENDANT_SCOPE_VERSION,
+        async_cm_decorator=async_cm_decorator,
     )
     object.__setattr__(dependant, "_runtime_cache", runtime_cache)
     return runtime_cache
