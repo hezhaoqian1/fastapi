@@ -939,6 +939,146 @@ class _AsyncGeneratorStreamRunner:
                 self._transform = None
 
 
+class _AsyncSSEChannel:
+    """Pure-asyncio 1-slot bounded SSE channel with non-cancelling keepalive timer.
+
+    Replaces anyio.create_memory_object_stream(1) + anyio.fail_after(_PING_INTERVAL)
+    + anyio.checkpoint() on the asyncio async-SSE hot path while preserving exact
+    max_buffer_size=1 backpressure, structured cancellation, and keepalive semantics.
+    """
+
+    __slots__ = (
+        "_loop",
+        "_buf_item",
+        "_buf_has_item",
+        "_item_waiter",
+        "_space_waiter",
+        "_send_closed",
+        "_recv_closed",
+    )
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._buf_item: bytes | None = None
+        self._buf_has_item = False
+        self._item_waiter: asyncio.Future[Any] | None = None
+        self._space_waiter: asyncio.Future[None] | None = None
+        self._send_closed = False
+        self._recv_closed = False
+
+    async def send(self, item: bytes) -> bool:
+        if self._recv_closed or self._send_closed:
+            return False
+        waiter = self._item_waiter
+        if waiter is not None:
+            self._item_waiter = None
+            if not waiter.done():
+                waiter.set_result(item)
+                return True
+        while self._buf_has_item:
+            if self._recv_closed or self._send_closed:
+                return False
+            space: asyncio.Future[None] = self._loop.create_future()
+            self._space_waiter = space
+            try:
+                await space
+            finally:
+                if self._space_waiter is space:
+                    self._space_waiter = None
+        if self._recv_closed or self._send_closed:
+            return False
+        waiter = self._item_waiter
+        if waiter is not None:
+            self._item_waiter = None
+            if not waiter.done():
+                waiter.set_result(item)
+                return True
+        self._buf_item = item
+        self._buf_has_item = True
+        return True
+
+    def close_send(self) -> None:
+        if self._send_closed:
+            return
+        self._send_closed = True
+        waiter = self._item_waiter
+        if waiter is not None:
+            self._item_waiter = None
+            if not waiter.done():
+                waiter.set_result(_STREAM_END)
+
+    def close_receive(self) -> None:
+        if self._recv_closed:
+            return
+        self._recv_closed = True
+        self._buf_item = None
+        self._buf_has_item = False
+        space = self._space_waiter
+        if space is not None:
+            self._space_waiter = None
+            if not space.done():
+                space.set_result(None)
+        waiter = self._item_waiter
+        if waiter is not None:
+            self._item_waiter = None
+            if not waiter.done():
+                waiter.set_result(_STREAM_END)
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._buf_has_item:
+            item = self._buf_item
+            assert item is not None
+            self._buf_item = None
+            self._buf_has_item = False
+            space = self._space_waiter
+            if space is not None:
+                self._space_waiter = None
+                if not space.done():
+                    space.set_result(None)
+            # Yield once to the asyncio event loop so disconnect listeners and
+            # pending Task.cancel() scopes fire before returning buffered items.
+            await asyncio.sleep(0)
+            if self._recv_closed:
+                await checkpoint_if_cancelled()
+                raise StopAsyncIteration
+            return item
+        if self._recv_closed:
+            await checkpoint_if_cancelled()
+            raise StopAsyncIteration
+        if self._send_closed:
+            await checkpoint_if_cancelled()
+            raise StopAsyncIteration
+        waiter: asyncio.Future[Any] = self._loop.create_future()
+        self._item_waiter = waiter
+        timed_out = False
+
+        def _on_timeout() -> None:
+            nonlocal timed_out
+            if not waiter.done():
+                timed_out = True
+                if self._item_waiter is waiter:
+                    self._item_waiter = None
+                waiter.set_result(KEEPALIVE_COMMENT)
+
+        timer = self._loop.call_later(_PING_INTERVAL, _on_timeout)
+        try:
+            res = await waiter
+        finally:
+            timer.cancel()
+            if self._item_waiter is waiter:
+                self._item_waiter = None
+        if timed_out:
+            return KEEPALIVE_COMMENT
+        if res is _STREAM_END:
+            if self._recv_closed:
+                await checkpoint_if_cancelled()
+            raise StopAsyncIteration
+        return cast(bytes, res)
+
+
 def _create_async_stream_content(
     gen: Any,
     async_exit_stack: AsyncExitStack,
@@ -1224,61 +1364,154 @@ def get_request_handler(
 
                 sync_sse_guard: _SyncGeneratorStreamGuard | None = None
                 sse_aiter: AsyncIterator[Any] | None = None
-                if not is_async_gen:
+                sse_asyncio_loop: asyncio.AbstractEventLoop | None = None
+                if is_async_gen:
+                    try:
+                        sse_asyncio_loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        sse_asyncio_loop = None
+                else:
                     sync_sse_guard = _SyncGeneratorStreamGuard(
                         sse_gen, transform=_serialize_sse_item
                     )
 
-                @asynccontextmanager
-                async def _sse_producer_cm() -> AsyncIterator[
-                    MemoryObjectReceiveStream[bytes]
-                ]:
-                    # Use a memory stream to decouple generator iteration
-                    # from the keepalive timer. A producer task pulls items
-                    # from the generator independently, so
-                    # `anyio.fail_after` never wraps the generator's
-                    # `__anext__` directly - avoiding CancelledError that
-                    # would finalize the generator and also working for sync
-                    # generators running in a thread pool.
-                    #
-                    # This context manager is entered on the request-scoped
-                    # AsyncExitStack so its __aexit__ (which cancels the
-                    # task group) is called by the exit stack after the
-                    # streaming response completes — not by async generator
-                    # finalization via GeneratorExit.
-                    # Ref: https://peps.python.org/pep-0789/
-                    send_stream, receive_stream = anyio.create_memory_object_stream[
-                        bytes
-                    ](max_buffer_size=1)
-                    closing = False
-                    cleanup_done = False
-                    sync_producer_task: asyncio.Task[Any] | None = None
-                    sync_producer_finishing = False
+                if sse_asyncio_loop is not None:
 
-                    async def _cleanup_sse() -> None:
-                        nonlocal cleanup_done
-                        if cleanup_done:
-                            return
-                        cleanup_done = True
-                        with anyio.CancelScope(shield=True):
-                            if is_async_gen:
+                    @asynccontextmanager
+                    async def _asyncio_sse_producer_cm() -> AsyncIterator[
+                        _AsyncSSEChannel
+                    ]:
+                        channel = _AsyncSSEChannel(sse_asyncio_loop)
+                        closing = False
+                        cleanup_done = False
+
+                        async def _cleanup_sse() -> None:
+                            nonlocal cleanup_done
+                            if cleanup_done:
+                                return
+                            cleanup_done = True
+                            with anyio.CancelScope(shield=True):
                                 await _close_async_iterable(sse_aiter, sse_gen)
-                            elif sync_sse_guard is not None:
-                                await sync_sse_guard.aclose()
 
-                    async def _producer() -> None:
-                        nonlocal closing, sse_aiter
-                        nonlocal sync_producer_task, sync_producer_finishing
-                        await checkpoint_if_cancelled()
-                        if closing:
-                            return
-                        if is_async_gen:
+                        async def _producer() -> None:
+                            nonlocal closing, sse_aiter
+                            await checkpoint_if_cancelled()
+                            if closing:
+                                return
                             aiter: AsyncIterator[Any] = sse_gen.__aiter__()
                             sse_aiter = aiter
                             runner_finishing = False
 
                             async def _run_async_sse() -> None:
                                 nonlocal runner_finishing
+                                try:
+                                    async for raw_item in aiter:
+                                        if closing:
+                                            break
+                                        if not await channel.send(
+                                            _serialize_sse_item(raw_item)
+                                        ):
+                                            break
+                                finally:
+                                    runner_finishing = True
+                                    channel.close_send()
+                                    await _cleanup_sse()
+
+                            runner_task = sse_asyncio_loop.create_task(_run_async_sse())
+                            try:
+                                await asyncio.shield(runner_task)
+                            finally:
+                                if not runner_task.done():
+                                    closing = True
+                                    channel.close_receive()
+                                    with anyio.CancelScope(shield=True):
+                                        if not runner_finishing:
+                                            runner_task.cancel()
+                                        try:
+                                            await asyncio.shield(runner_task)
+                                        except asyncio.CancelledError:
+                                            if (
+                                                not runner_task.done()
+                                                or not runner_task.cancelled()
+                                            ):
+                                                raise
+                                elif not runner_task.cancelled():
+                                    runner_task.exception()
+
+                        try:
+                            host_exc: BaseException | None = None
+                            async with anyio.create_task_group() as tg:
+                                tg.start_soon(_producer)
+                                try:
+                                    yield channel
+                                except BaseException as exc:
+                                    host_exc = exc
+                                finally:
+                                    closing = True
+                                    channel.close_receive()
+                                    tg.cancel_scope.cancel()
+                            if host_exc is not None:
+                                raise host_exc
+                        finally:
+                            closing = True
+                            channel.close_receive()
+                            channel.close_send()
+                            if not cleanup_done:
+                                await _cleanup_sse()
+
+                    sse_stream_content: (
+                        AsyncIterator[bytes] | Iterator[bytes]
+                    ) = await async_exit_stack.enter_async_context(
+                        _asyncio_sse_producer_cm()
+                    )
+                else:
+
+                    @asynccontextmanager
+                    async def _sse_producer_cm() -> AsyncIterator[
+                        MemoryObjectReceiveStream[bytes]
+                    ]:
+                        # Use a memory stream to decouple generator iteration
+                        # from the keepalive timer. A producer task pulls items
+                        # from the generator independently, so
+                        # `anyio.fail_after` never wraps the generator's
+                        # `__anext__` directly - avoiding CancelledError that
+                        # would finalize the generator and also working for sync
+                        # generators running in a thread pool.
+                        #
+                        # This context manager is entered on the request-scoped
+                        # AsyncExitStack so its __aexit__ (which cancels the
+                        # task group) is called by the exit stack after the
+                        # streaming response completes — not by async generator
+                        # finalization via GeneratorExit.
+                        # Ref: https://peps.python.org/pep-0789/
+                        send_stream, receive_stream = anyio.create_memory_object_stream[
+                            bytes
+                        ](max_buffer_size=1)
+                        closing = False
+                        cleanup_done = False
+                        sync_producer_task: asyncio.Task[Any] | None = None
+                        sync_producer_finishing = False
+
+                        async def _cleanup_sse() -> None:
+                            nonlocal cleanup_done
+                            if cleanup_done:
+                                return
+                            cleanup_done = True
+                            with anyio.CancelScope(shield=True):
+                                if is_async_gen:
+                                    await _close_async_iterable(sse_aiter, sse_gen)
+                                elif sync_sse_guard is not None:
+                                    await sync_sse_guard.aclose()
+
+                        async def _producer() -> None:
+                            nonlocal closing, sse_aiter
+                            nonlocal sync_producer_task, sync_producer_finishing
+                            await checkpoint_if_cancelled()
+                            if closing:
+                                return
+                            if is_async_gen:
+                                aiter: AsyncIterator[Any] = sse_gen.__aiter__()
+                                sse_aiter = aiter
                                 try:
                                     async with send_stream:
                                         async for raw_item in aiter:
@@ -1294,147 +1527,114 @@ def get_request_handler(
                                             ):
                                                 break
                                 finally:
-                                    runner_finishing = True
                                     await _cleanup_sse()
+                                return
 
+                            assert sync_sse_guard is not None
                             try:
-                                loop = asyncio.get_running_loop()
+                                sync_producer_task = asyncio.current_task()
                             except RuntimeError:
-                                await _run_async_sse()
-                            else:
-                                # Run in a standalone asyncio Task so cancellation
-                                # on disconnect is edge-triggered and the generator's
-                                # async finally block can still await cleanly before
-                                # request-scoped yield dependencies unwind.
-                                runner_task = loop.create_task(_run_async_sse())
-                                try:
-                                    await asyncio.shield(runner_task)
-                                finally:
-                                    if not runner_task.done():
-                                        closing = True
-                                        receive_stream.close()
-                                        with anyio.CancelScope(shield=True):
-                                            if not runner_finishing:
-                                                runner_task.cancel()
-                                            try:
-                                                await asyncio.shield(runner_task)
-                                            except asyncio.CancelledError:
-                                                if (
-                                                    not runner_task.done()
-                                                    or not runner_task.cancelled()
-                                                ):
-                                                    raise
-                                    elif not runner_task.cancelled():
-                                        runner_task.exception()
-                            return
-
-                        assert sync_sse_guard is not None
-                        try:
-                            sync_producer_task = asyncio.current_task()
-                        except RuntimeError:
-                            sync_producer_task = None
-                        sync_aiter = iterate_in_threadpool(sync_sse_guard)
-                        try:
-                            async with send_stream:
-                                async for serialized_item in sync_aiter:
-                                    if closing:
-                                        break
-                                    try:
-                                        await send_stream.send(serialized_item)
-                                    except (
-                                        anyio.BrokenResourceError,
-                                        anyio.ClosedResourceError,
-                                    ):
-                                        break
-                        finally:
-                            sync_producer_finishing = True
-                            with anyio.CancelScope(shield=True):
-                                try:
-                                    aclose = getattr(sync_aiter, "aclose", None)
-                                    if aclose is not None:
-                                        await aclose()
-                                finally:
-                                    await _cleanup_sse()
-
-                    try:
-                        host_exc: BaseException | None = None
-                        async with anyio.create_task_group() as tg:
-                            tg.start_soon(_producer)
+                                sync_producer_task = None
+                            sync_aiter = iterate_in_threadpool(sync_sse_guard)
                             try:
-                                yield receive_stream
-                            except BaseException as exc:
-                                host_exc = exc
+                                async with send_stream:
+                                    async for serialized_item in sync_aiter:
+                                        if closing:
+                                            break
+                                        try:
+                                            await send_stream.send(serialized_item)
+                                        except (
+                                            anyio.BrokenResourceError,
+                                            anyio.ClosedResourceError,
+                                        ):
+                                            break
                             finally:
-                                is_raw_asyncio_cancel = False
-                                if isinstance(host_exc, asyncio.CancelledError):
+                                sync_producer_finishing = True
+                                with anyio.CancelScope(shield=True):
                                     try:
-                                        await checkpoint_if_cancelled()
-                                    except asyncio.CancelledError:
-                                        pass
-                                    else:
-                                        is_raw_asyncio_cancel = True
-                                closing = True
-                                receive_stream.close()
-                                tg.cancel_scope.cancel()
-                                if (
-                                    is_raw_asyncio_cancel
-                                    and sync_producer_task is not None
-                                    and not sync_producer_finishing
-                                    and not sync_producer_task.done()
-                                    and sync_producer_task.cancelling() == 0
-                                ):
-                                    sync_producer_task.cancel()
-                        if host_exc is not None:
-                            raise host_exc
-                    finally:
-                        closing = True
-                        receive_stream.close()
-                        send_stream.close()
-                        if not cleanup_done:
-                            await _cleanup_sse()
+                                        aclose = getattr(sync_aiter, "aclose", None)
+                                        if aclose is not None:
+                                            await aclose()
+                                    finally:
+                                        await _cleanup_sse()
 
-                # Enter the SSE context manager on the request-scoped
-                # exit stack. The stack outlives the streaming response,
-                # so __aexit__ runs via proper structured teardown, not
-                # via GeneratorExit thrown into an async generator.
-                sse_receive_stream = await async_exit_stack.enter_async_context(
-                    _sse_producer_cm()
-                )
-
-                async def _sse_with_keepalive(
-                    stream: MemoryObjectReceiveStream[bytes],
-                ) -> AsyncIterator[bytes]:
-                    while True:
                         try:
-                            data = stream.receive_nowait()
-                        except anyio.WouldBlock:
+                            host_exc: BaseException | None = None
+                            async with anyio.create_task_group() as tg:
+                                tg.start_soon(_producer)
+                                try:
+                                    yield receive_stream
+                                except BaseException as exc:
+                                    host_exc = exc
+                                finally:
+                                    is_raw_asyncio_cancel = False
+                                    if isinstance(host_exc, asyncio.CancelledError):
+                                        try:
+                                            await checkpoint_if_cancelled()
+                                        except asyncio.CancelledError:
+                                            pass
+                                        else:
+                                            is_raw_asyncio_cancel = True
+                                    closing = True
+                                    receive_stream.close()
+                                    tg.cancel_scope.cancel()
+                                    if (
+                                        is_raw_asyncio_cancel
+                                        and sync_producer_task is not None
+                                        and not sync_producer_finishing
+                                        and not sync_producer_task.done()
+                                        and sync_producer_task.cancelling() == 0
+                                    ):
+                                        sync_producer_task.cancel()
+                            if host_exc is not None:
+                                raise host_exc
+                        finally:
+                            closing = True
+                            receive_stream.close()
+                            send_stream.close()
+                            if not cleanup_done:
+                                await _cleanup_sse()
+
+                    # Enter the SSE context manager on the request-scoped
+                    # exit stack. The stack outlives the streaming response,
+                    # so __aexit__ runs via proper structured teardown, not
+                    # via GeneratorExit thrown into an async generator.
+                    sse_receive_stream = await async_exit_stack.enter_async_context(
+                        _sse_producer_cm()
+                    )
+
+                    async def _sse_with_keepalive(
+                        stream: MemoryObjectReceiveStream[bytes],
+                    ) -> AsyncIterator[bytes]:
+                        while True:
                             try:
-                                with anyio.fail_after(_PING_INTERVAL):
-                                    data = await stream.receive()
-                            except TimeoutError:
-                                yield KEEPALIVE_COMMENT
-                                continue
+                                data = stream.receive_nowait()
+                            except anyio.WouldBlock:
+                                try:
+                                    with anyio.fail_after(_PING_INTERVAL):
+                                        data = await stream.receive()
+                                except TimeoutError:
+                                    yield KEEPALIVE_COMMENT
+                                    continue
+                                except anyio.EndOfStream:
+                                    return
+                                except anyio.ClosedResourceError:
+                                    await checkpoint_if_cancelled()
+                                    return
+                                yield data
                             except anyio.EndOfStream:
                                 return
                             except anyio.ClosedResourceError:
                                 await checkpoint_if_cancelled()
                                 return
-                            yield data
-                        except anyio.EndOfStream:
-                            return
-                        except anyio.ClosedResourceError:
-                            await checkpoint_if_cancelled()
-                            return
-                        else:
-                            # Guarantee a checkpoint so cancellation can be
-                            # delivered even when the producer is faster than
-                            # the consumer and receive_nowait() never suspends.
-                            await checkpoint()
-                            yield data
+                            else:
+                                # Guarantee a checkpoint so cancellation can be
+                                # delivered even when the producer is faster than
+                                # the consumer and receive_nowait() never suspends.
+                                await checkpoint()
+                                yield data
 
-                sse_stream_content: AsyncIterator[bytes] | Iterator[bytes] = (
-                    _sse_with_keepalive(sse_receive_stream)
-                )
+                    sse_stream_content = _sse_with_keepalive(sse_receive_stream)
 
                 response_args = _build_response_args(
                     status_code=status_code, solved_result=solved_result
