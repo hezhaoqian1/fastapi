@@ -3169,10 +3169,12 @@ class _RouterIncludeContext:
     max_body_size: int | None = None
     form_limits: _FormLimits = field(default_factory=_FormLimits)
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_initialized", True)
+
     def __setattr__(self, name: str, value: Any) -> None:
-        should_mark = name in self.__dict__
         super().__setattr__(name, value)
-        if should_mark:
+        if "_initialized" in self.__dict__:
             _mark_route_mutated()
 
     def __delattr__(self, name: str) -> None:

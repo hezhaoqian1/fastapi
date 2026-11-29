@@ -1016,14 +1016,12 @@ async def _solve_generator(
             cm_factory
             if (
                 cm_factory is not None
-                and contextmanager is _DEFAULT_CONTEXTMANAGER
-                and _dep_models.contextmanager is _DEFAULT_CONTEXTMANAGER
+                and (
+                    contextmanager is _DEFAULT_CONTEXTMANAGER
+                    or _dep_models.contextmanager is not _DEFAULT_CONTEXTMANAGER
+                )
             )
-            else (
-                contextmanager(dependant.call)
-                if contextmanager is not _DEFAULT_CONTEXTMANAGER
-                else _dep_models.contextmanager(dependant.call)
-            )
+            else contextmanager(dependant.call)
         )
         if defer_sync_gen_call:
             cm = _deferred_contextmanager_in_threadpool(resolved_cm_factory, sub_values)
@@ -3518,9 +3516,7 @@ def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
         else:
             form_models = ()
         is_bytes_file = is_file and is_bytes_or_nonable_bytes_annotation(annotation)
-        is_bytes_seq_file = (
-            is_file and not is_bytes_file and is_bytes_sequence_annotation(annotation)
-        )
+        is_bytes_seq_file = is_file and is_bytes_sequence_annotation(annotation)
         is_form_not_model = (
             is_form
             and not form_models

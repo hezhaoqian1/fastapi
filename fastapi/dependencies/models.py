@@ -157,6 +157,7 @@ class _DependantRuntimeCache:
     descendants_snapshot: _DescendantSnapshot | None
     scope_version: int
     async_cm_decorator: Any = None
+    sync_cm_decorator: Any = None
     solve_plan: Any = None
 
 
@@ -775,10 +776,14 @@ def _get_dependant_runtime_cache(
             cached.call_kind != _CALL_ASYNC_GEN
             or cached.async_cm_decorator is asynccontextmanager
         )
+        and (
+            cached.call_kind != _CALL_GEN or cached.sync_cm_decorator is contextmanager
+        )
     ):
         return cached
     cm_factory: Callable[..., Any] | None = None
     async_cm_decorator: Any = None
+    sync_cm_decorator: Any = None
     sync_gen_needs_deferred_call = False
     if call is None:
         call_kind = _CALL_SYNC
@@ -788,7 +793,8 @@ def _get_dependant_runtime_cache(
         cm_factory = async_cm_decorator(call)
     elif _is_gen_callable(call):
         call_kind = _CALL_GEN
-        cm_factory = contextmanager(call)
+        sync_cm_decorator = contextmanager
+        cm_factory = sync_cm_decorator(call)
         sync_gen_needs_deferred_call = not inspect.isgeneratorfunction(_impartial(call))
     elif _is_coroutine_callable(call):
         call_kind = _CALL_CORO
@@ -849,6 +855,7 @@ def _get_dependant_runtime_cache(
         descendants_snapshot=descendants_snapshot,
         scope_version=_DEPENDANT_SCOPE_VERSION,
         async_cm_decorator=async_cm_decorator,
+        sync_cm_decorator=sync_cm_decorator,
     )
     object.__setattr__(dependant, "_runtime_cache", runtime_cache)
     return runtime_cache
