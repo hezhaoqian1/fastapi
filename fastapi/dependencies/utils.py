@@ -53,6 +53,7 @@ from fastapi._compat import (
     serialize_sequence_value,
     value_is_sequence,
 )
+from fastapi._compat.v2 import _regenerate_error_with_loc
 from fastapi.background import BackgroundTasks
 from fastapi.concurrency import (
     _AsyncCleanupScopeEntry,
@@ -95,6 +96,7 @@ from pydantic import (
     GetPydanticSchema,
     Json,
     Tag,
+    ValidationError,
 )
 from pydantic.fields import FieldInfo
 from pydantic_core import CoreSchema
@@ -1673,6 +1675,474 @@ _AncestorFrame = tuple[Dependant, int, tuple[tuple[str, int], ...]]
 
 
 @dataclass(frozen=True, slots=True)
+class _FastHeaderSpec:
+    field: ModelField
+    field_info: FieldInfo
+    field_name: str
+    type_adapter: Any
+    key_bytes: bytes
+    expected_fi_alias: Any
+    expected_fi_validation_alias: Any
+    expected_annotation: Any
+    expected_default: Any
+    is_required: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _FastPathSpec:
+    field: ModelField
+    field_info: FieldInfo
+    config: ConfigDict | None
+    field_name: str
+    type_adapter: Any
+    alias: str
+    in_value: str
+    expected_fi_alias: Any
+    expected_fi_validation_alias: Any
+    expected_annotation: Any
+    expected_default: Any
+    is_plain_str: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _FastEmptyQueryModelSpec:
+    field: ModelField
+    field_info: FieldInfo
+    config: ConfigDict | None
+    field_name: str
+    type_adapter: Any
+    model: type[BaseModel]
+    core_schema: Any
+    in_value: str
+
+
+@dataclass(frozen=True, slots=True)
+class _FastEmptyQueryDefaultSpec:
+    field: ModelField
+    field_info: FieldInfo
+    config: ConfigDict | None
+    field_name: str
+    type_adapter: Any
+    expected_annotation: Any
+    default: Any
+
+
+_FastEmptyQuerySpec = _FastEmptyQueryModelSpec | tuple[_FastEmptyQueryDefaultSpec, ...]
+
+
+def _is_plain_str_annotation(ann: Any) -> bool:
+    if ann is str:
+        return True
+    if get_origin(ann) in (Union, UnionType):
+        args = get_args(ann)
+        return len(args) == 2 and str in args and type(None) in args
+    return False
+
+
+def _is_strict_plain_str_schema(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    if schema.get("type") == "default":
+        if any(k not in ("type", "schema", "default", "metadata") for k in schema):
+            return False
+        inner = schema.get("schema")
+        if not isinstance(inner, dict):
+            return False
+        schema = inner
+    if schema.get("type") == "nullable":
+        if any(k not in ("type", "schema", "metadata") for k in schema):
+            return False
+        inner = schema.get("schema")
+        if not isinstance(inner, dict):
+            return False
+        schema = inner
+    if schema.get("type") != "str":
+        return False
+    return all(k in ("type", "metadata") for k in schema)
+
+
+def _compile_fast_headers(
+    fields: list[ModelField] | None,
+) -> tuple[_FastHeaderSpec, ...] | None:
+    if not fields:
+        return None
+    specs: list[_FastHeaderSpec] = []
+    for field in fields:
+        meta = _get_param_field_meta(field)
+        if meta.param_model is not None or meta.is_json or meta.is_sequence:
+            return None
+        if len(meta.aliases_default) != 1:
+            return None
+        fi = field.field_info
+        if (
+            field.config is not None
+            or fi.metadata
+            or fi.default_factory is not None
+            or fi.validate_default
+            or not _is_plain_str_annotation(fi.annotation)
+        ):
+            return None
+        ta = field._type_adapter
+        if not _is_strict_plain_str_schema(getattr(ta, "core_schema", None)):
+            return None
+        is_required = fi.is_required()
+        if not is_required:
+            default = fi.default
+            if default is not None and type(default) not in _IMMUTABLE_DEFAULT_TYPES:
+                return None
+        alias = meta.aliases_default[0][1]
+        try:
+            key_bytes = alias.lower().encode("latin-1")
+        except UnicodeEncodeError:
+            return None
+        specs.append(
+            _FastHeaderSpec(
+                field=field,
+                field_info=fi,
+                field_name=field.name,
+                type_adapter=ta,
+                key_bytes=key_bytes,
+                expected_fi_alias=fi.alias,
+                expected_fi_validation_alias=fi.validation_alias,
+                expected_annotation=fi.annotation,
+                expected_default=fi.default,
+                is_required=is_required,
+            )
+        )
+    return tuple(specs)
+
+
+def _compile_fast_path(
+    fields: list[ModelField] | None,
+) -> tuple[_FastPathSpec, ...] | None:
+    if not fields:
+        return None
+    specs: list[_FastPathSpec] = []
+    for field in fields:
+        meta = _get_param_field_meta(field)
+        if (
+            meta.param_model is not None
+            or meta.is_json
+            or meta.is_sequence
+            or meta.in_value is None
+        ):
+            return None
+        if len(meta.aliases_default) != 1:
+            return None
+        fi = field.field_info
+        if not fi.is_required() or fi.default_factory is not None:
+            return None
+        ta = field._type_adapter
+        is_plain_str = (
+            field.config is None
+            and not fi.metadata
+            and not fi.validate_default
+            and _is_plain_str_annotation(fi.annotation)
+            and _is_strict_plain_str_schema(getattr(ta, "core_schema", None))
+        )
+        specs.append(
+            _FastPathSpec(
+                field=field,
+                field_info=fi,
+                config=field.config,
+                field_name=field.name,
+                type_adapter=ta,
+                alias=meta.aliases_default[0][1],
+                in_value=meta.in_value,
+                expected_fi_alias=fi.alias,
+                expected_fi_validation_alias=fi.validation_alias,
+                expected_annotation=fi.annotation,
+                expected_default=fi.default,
+                is_plain_str=is_plain_str,
+            )
+        )
+    return tuple(specs)
+
+
+def _compile_fast_empty_query(
+    fields: list[ModelField] | None,
+) -> _FastEmptyQuerySpec | None:
+    if not fields:
+        return None
+    if len(fields) == 1:
+        f0 = fields[0]
+        meta0 = _get_param_field_meta(f0)
+        model = meta0.param_model
+        if model is not None:
+            fi0 = f0.field_info
+            ann0: Any = fi0.annotation
+            if ann0 is not model or fi0.metadata or meta0.in_value is None:
+                return None
+            core_schema = getattr(model, "__pydantic_core_schema__", None)
+            if not isinstance(core_schema, dict):
+                return None
+            return _FastEmptyQueryModelSpec(
+                field=f0,
+                field_info=fi0,
+                config=f0.config,
+                field_name=f0.name,
+                type_adapter=f0._type_adapter,
+                model=model,
+                core_schema=core_schema,
+                in_value=meta0.in_value,
+            )
+    specs: list[_FastEmptyQueryDefaultSpec] = []
+    for field in fields:
+        meta = _get_param_field_meta(field)
+        if meta.param_model is not None:
+            return None
+        fi = field.field_info
+        if fi.is_required() or fi.default_factory is not None or fi.validate_default:
+            return None
+        default = fi.default
+        if default is not None and type(default) not in _IMMUTABLE_DEFAULT_TYPES:
+            return None
+        specs.append(
+            _FastEmptyQueryDefaultSpec(
+                field=field,
+                field_info=fi,
+                config=field.config,
+                field_name=field.name,
+                type_adapter=field._type_adapter,
+                expected_annotation=fi.annotation,
+                default=default,
+            )
+        )
+    return tuple(specs)
+
+
+def _get_raw_headers_fast(
+    request: Request | WebSocket,
+) -> Sequence[tuple[bytes, bytes]] | None:
+    if type(request) not in (Request, WebSocket):
+        return None
+    hdr_obj = request.__dict__.get("_headers", _MISSING)
+    if hdr_obj is not _MISSING:
+        if type(hdr_obj) is not Headers:
+            return None
+        return hdr_obj._list
+    raw_h = request.scope.get("headers")
+    if type(raw_h) not in (list, tuple):
+        return None
+    return raw_h
+
+
+def _extract_fast_headers(
+    specs: tuple[_FastHeaderSpec, ...],
+    request: Request | WebSocket,
+    out_vals: dict[str, Any],
+) -> bool:
+    raw_h = _get_raw_headers_fast(request)
+    if raw_h is None:
+        return False
+    if len(specs) == 1:
+        spec = specs[0]
+        f = spec.field
+        fi = spec.field_info
+        if (
+            f.field_info is not fi
+            or f.config is not None
+            or f.name != spec.field_name
+            or f._type_adapter is not spec.type_adapter
+            or fi.metadata
+            or fi.default_factory is not None
+            or fi.validate_default
+            or fi.alias != spec.expected_fi_alias
+            or fi.validation_alias != spec.expected_fi_validation_alias
+            or fi.annotation is not spec.expected_annotation
+            or fi.default is not spec.expected_default
+        ):
+            return False
+        target = spec.key_bytes
+        for k, v in raw_h:
+            if k == target:
+                out_vals[spec.field_name] = v.decode("latin-1")
+                return True
+        if spec.is_required:
+            return False
+        out_vals[spec.field_name] = spec.expected_default
+        return True
+    extracted: list[tuple[str, Any]] = []
+    for spec in specs:
+        f = spec.field
+        fi = spec.field_info
+        if (
+            f.field_info is not fi
+            or f.config is not None
+            or f.name != spec.field_name
+            or f._type_adapter is not spec.type_adapter
+            or fi.metadata
+            or fi.default_factory is not None
+            or fi.validate_default
+            or fi.alias != spec.expected_fi_alias
+            or fi.validation_alias != spec.expected_fi_validation_alias
+            or fi.annotation is not spec.expected_annotation
+            or fi.default is not spec.expected_default
+        ):
+            return False
+        target = spec.key_bytes
+        found: Any = _MISSING
+        for k, v in raw_h:
+            if k == target:
+                found = v.decode("latin-1")
+                break
+        if found is _MISSING:
+            if spec.is_required:
+                return False
+            found = spec.expected_default
+        extracted.append((spec.field_name, found))
+    for nm, val in extracted:
+        out_vals[nm] = val
+    return True
+
+
+def _extract_fast_path(
+    specs: tuple[_FastPathSpec, ...],
+    request: Request | WebSocket,
+    out_vals: dict[str, Any],
+) -> tuple[bool, list[Any] | None]:
+    if type(request) not in (Request, WebSocket):
+        return False, None
+    path_params = request.scope.get("path_params")
+    if type(path_params) is not dict:
+        return False, None
+    if len(specs) == 1:
+        spec = specs[0]
+        f = spec.field
+        fi = spec.field_info
+        if (
+            f.field_info is not fi
+            or f.config is not spec.config
+            or f.name != spec.field_name
+            or f._type_adapter is not spec.type_adapter
+            or fi.default_factory is not None
+            or fi.alias != spec.expected_fi_alias
+            or fi.validation_alias != spec.expected_fi_validation_alias
+            or fi.annotation is not spec.expected_annotation
+            or fi.default is not spec.expected_default
+        ):
+            return False, None
+        raw = path_params.get(spec.alias)
+        if raw is None:
+            return False, None
+        if spec.is_plain_str:
+            if fi.metadata or fi.validate_default or type(raw) is not str:
+                return False, None
+            out_vals[spec.field_name] = raw
+            return True, None
+        try:
+            out_vals[spec.field_name] = spec.type_adapter.validate_python(
+                raw, from_attributes=True
+            )
+            return True, None
+        except ValidationError as exc:
+            return True, _regenerate_error_with_loc(
+                errors=exc.errors(include_url=False),
+                loc_prefix=(spec.in_value, spec.alias),
+            )
+    # Pass 1: run ALL pre-checks before executing any validator so a bailout
+    # never triggers duplicate validator invocations in request_params_to_args.
+    raw_values: list[Any] = []
+    for spec in specs:
+        f = spec.field
+        fi = spec.field_info
+        if (
+            f.field_info is not fi
+            or f.config is not spec.config
+            or f.name != spec.field_name
+            or f._type_adapter is not spec.type_adapter
+            or fi.default_factory is not None
+            or fi.alias != spec.expected_fi_alias
+            or fi.validation_alias != spec.expected_fi_validation_alias
+            or fi.annotation is not spec.expected_annotation
+            or fi.default is not spec.expected_default
+        ):
+            return False, None
+        raw = path_params.get(spec.alias)
+        if raw is None:
+            return False, None
+        if spec.is_plain_str and (
+            fi.metadata or fi.validate_default or type(raw) is not str
+        ):
+            return False, None
+        raw_values.append(raw)
+    # Pass 2: committed — validate each spec once and collect all errors directly.
+    errs: list[Any] | None = None
+    for spec, raw in zip(specs, raw_values, strict=True):
+        if spec.is_plain_str:
+            out_vals[spec.field_name] = raw
+        else:
+            try:
+                out_vals[spec.field_name] = spec.type_adapter.validate_python(
+                    raw, from_attributes=True
+                )
+            except ValidationError as exc:
+                err_items = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=(spec.in_value, spec.alias),
+                )
+                if errs is None:
+                    errs = err_items
+                else:
+                    errs.extend(err_items)
+    return True, errs
+
+
+def _extract_fast_empty_query(
+    spec: _FastEmptyQuerySpec,
+    request: Request | WebSocket,
+    out_vals: dict[str, Any],
+) -> tuple[bool, list[Any] | None]:
+    if type(request) not in (Request, WebSocket) or "_query_params" in request.__dict__:
+        return False, None
+    qs = request.scope.get("query_string")
+    if type(qs) is not bytes or qs:
+        return False, None
+    if type(spec) is _FastEmptyQueryModelSpec:
+        f = spec.field
+        fi = spec.field_info
+        if (
+            f.field_info is not fi
+            or f.config is not spec.config
+            or f.name != spec.field_name
+            or f._type_adapter is not spec.type_adapter
+            or fi.annotation is not spec.model
+            or fi.metadata
+            or getattr(spec.model, "__pydantic_core_schema__", None)
+            is not spec.core_schema
+        ):
+            return False, None
+        try:
+            out_vals[spec.field_name] = spec.type_adapter.validate_python(
+                {}, from_attributes=True
+            )
+            return True, None
+        except ValidationError as exc:
+            return True, _regenerate_error_with_loc(
+                errors=exc.errors(include_url=False),
+                loc_prefix=(spec.in_value,),
+            )
+    assert isinstance(spec, tuple)
+    for item in spec:
+        f = item.field
+        fi = item.field_info
+        if (
+            f.field_info is not fi
+            or f.config is not item.config
+            or f.name != item.field_name
+            or f._type_adapter is not item.type_adapter
+            or fi.annotation is not item.expected_annotation
+            or fi.default is not item.default
+            or fi.default_factory is not None
+            or fi.validate_default
+        ):
+            return False, None
+    for item in spec:
+        out_vals[item.field_name] = item.default
+    return True, None
+
+
+@dataclass(frozen=True, slots=True)
 class _PlanNode:
     dep: Dependant
     call: Callable[..., Any]
@@ -1686,6 +2156,9 @@ class _PlanNode:
     header_params: list[ModelField] | None
     cookie_params: list[ModelField] | None
     body_params: list[ModelField] | None
+    fast_path: tuple[_FastPathSpec, ...] | None
+    fast_empty_query: _FastEmptyQuerySpec | None
+    fast_headers: tuple[_FastHeaderSpec, ...] | None
     http_connection_param_name: str | None
     request_param_name: str | None
     websocket_param_name: str | None
@@ -1705,6 +2178,9 @@ class _RootPlan:
     header_params: list[ModelField] | None
     cookie_params: list[ModelField] | None
     body_params: list[ModelField] | None
+    fast_path: tuple[_FastPathSpec, ...] | None
+    fast_empty_query: _FastEmptyQuerySpec | None
+    fast_headers: tuple[_FastHeaderSpec, ...] | None
     http_connection_param_name: str | None
     request_param_name: str | None
     websocket_param_name: str | None
@@ -1890,6 +2366,9 @@ def _compile_solve_plan(
                     header_params=header_p,
                     cookie_params=cookie_p,
                     body_params=body_p,
+                    fast_path=_compile_fast_path(path_p),
+                    fast_empty_query=_compile_fast_empty_query(query_p),
+                    fast_headers=_compile_fast_headers(header_p),
                     http_connection_param_name=http_nm,
                     request_param_name=req_nm,
                     websocket_param_name=ws_nm,
@@ -1926,6 +2405,16 @@ def _compile_solve_plan(
     r_ws = root_dependant.websocket_param_name or None
     r_bg = root_dependant.background_tasks_param_name or None
     r_resp = root_dependant.response_param_name or None
+    r_fast_path = _compile_fast_path(r_path)
+    r_fast_empty_query = _compile_fast_empty_query(r_query)
+    r_fast_headers = _compile_fast_headers(r_header)
+    if (
+        not steps
+        and r_fast_path is None
+        and r_fast_empty_query is None
+        and r_fast_headers is None
+    ):
+        return None
     if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
         return None
     root_plan = _RootPlan(
@@ -1948,6 +2437,9 @@ def _compile_solve_plan(
         header_params=r_header,
         cookie_params=r_cookie,
         body_params=r_body,
+        fast_path=r_fast_path,
+        fast_empty_query=r_fast_empty_query,
+        fast_headers=r_fast_headers,
         http_connection_param_name=r_http,
         request_param_name=r_req,
         websocket_param_name=r_ws,
@@ -2173,29 +2665,74 @@ async def _execute_compiled_plan(
             )
             errs: list[Any] | None = None
             if step.path_params is not None:
-                pv, pe = request_params_to_args(step.path_params, request.path_params)
-                if pv:
-                    step_vals.update(pv)
-                if pe:
-                    errs = pe
+                if step.fast_path is not None:
+                    handled, fpe = _extract_fast_path(
+                        step.fast_path, request, step_vals
+                    )
+                    if handled:
+                        if fpe:
+                            errs = fpe
+                    else:
+                        pv, pe = request_params_to_args(
+                            step.path_params, request.path_params
+                        )
+                        if pv:
+                            step_vals.update(pv)
+                        if pe:
+                            errs = pe
+                else:
+                    pv, pe = request_params_to_args(
+                        step.path_params, request.path_params
+                    )
+                    if pv:
+                        step_vals.update(pv)
+                    if pe:
+                        errs = pe
             if step.query_params is not None:
-                qv, qe = request_params_to_args(step.query_params, request.query_params)
-                if qv:
-                    step_vals.update(qv)
-                if qe:
-                    if errs is None:
-                        errs = qe
+                if step.fast_empty_query is not None:
+                    handled, fqe = _extract_fast_empty_query(
+                        step.fast_empty_query, request, step_vals
+                    )
+                    if handled:
+                        if fqe:
+                            if errs is None:
+                                errs = fqe
+                            else:
+                                errs.extend(fqe)
                     else:
-                        errs.extend(qe)
+                        qv, qe = request_params_to_args(
+                            step.query_params, request.query_params
+                        )
+                        if qv:
+                            step_vals.update(qv)
+                        if qe:
+                            if errs is None:
+                                errs = qe
+                            else:
+                                errs.extend(qe)
+                else:
+                    qv, qe = request_params_to_args(
+                        step.query_params, request.query_params
+                    )
+                    if qv:
+                        step_vals.update(qv)
+                    if qe:
+                        if errs is None:
+                            errs = qe
+                        else:
+                            errs.extend(qe)
             if step.header_params is not None:
-                hv, he = request_params_to_args(step.header_params, request.headers)
-                if hv:
-                    step_vals.update(hv)
-                if he:
-                    if errs is None:
-                        errs = he
-                    else:
-                        errs.extend(he)
+                if step.fast_headers is None or not _extract_fast_headers(
+                    step.fast_headers, request, step_vals
+                ):
+                    hv, he = request_params_to_args(step.header_params, request.headers)
+                    if hv:
+                        step_vals.update(hv)
+                    if he:
+                        if errs is None:
+                            errs = he
+                        else:
+                            errs.extend(he)
             if step.cookie_params is not None:
                 cv, ce = request_params_to_args(step.cookie_params, request.cookies)
                 if cv:
@@ -2362,23 +2899,52 @@ async def _execute_compiled_plan(
     root_vals: dict[str, Any] = {k: slots[s] for k, s in root_named}
     root_errs: list[Any] = []
     if root.path_params is not None:
-        pv, pe = request_params_to_args(root.path_params, request.path_params)
-        if pv:
-            root_vals.update(pv)
-        if pe:
-            root_errs.extend(pe)
+        if root.fast_path is not None:
+            handled, fpe = _extract_fast_path(root.fast_path, request, root_vals)
+            if handled:
+                if fpe:
+                    root_errs.extend(fpe)
+            else:
+                pv, pe = request_params_to_args(root.path_params, request.path_params)
+                if pv:
+                    root_vals.update(pv)
+                if pe:
+                    root_errs.extend(pe)
+        else:
+            pv, pe = request_params_to_args(root.path_params, request.path_params)
+            if pv:
+                root_vals.update(pv)
+            if pe:
+                root_errs.extend(pe)
     if root.query_params is not None:
-        qv, qe = request_params_to_args(root.query_params, request.query_params)
-        if qv:
-            root_vals.update(qv)
-        if qe:
-            root_errs.extend(qe)
+        if root.fast_empty_query is not None:
+            handled, fqe = _extract_fast_empty_query(
+                root.fast_empty_query, request, root_vals
+            )
+            if handled:
+                if fqe:
+                    root_errs.extend(fqe)
+            else:
+                qv, qe = request_params_to_args(root.query_params, request.query_params)
+                if qv:
+                    root_vals.update(qv)
+                if qe:
+                    root_errs.extend(qe)
+        else:
+            qv, qe = request_params_to_args(root.query_params, request.query_params)
+            if qv:
+                root_vals.update(qv)
+            if qe:
+                root_errs.extend(qe)
     if root.header_params is not None:
-        hv, he = request_params_to_args(root.header_params, request.headers)
-        if hv:
-            root_vals.update(hv)
-        if he:
-            root_errs.extend(he)
+        if root.fast_headers is None or not _extract_fast_headers(
+            root.fast_headers, request, root_vals
+        ):
+            hv, he = request_params_to_args(root.header_params, request.headers)
+            if hv:
+                root_vals.update(hv)
+            if he:
+                root_errs.extend(he)
     if root.cookie_params is not None:
         cv, ce = request_params_to_args(root.cookie_params, request.cookies)
         if cv:
@@ -2454,7 +3020,12 @@ async def solve_dependencies(
     if (
         dependency_cache is None
         and not _call_stack
-        and dependant.dependencies
+        and (
+            dependant.dependencies
+            or dependant.path_params
+            or dependant.query_params
+            or dependant.header_params
+        )
         and (overrides is None or (type(overrides) is dict and not overrides))
     ):
         root_rt = _get_dependant_runtime_cache(
