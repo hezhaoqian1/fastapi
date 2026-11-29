@@ -1,4 +1,5 @@
 import dataclasses
+import http.cookies
 import inspect
 import operator
 import sys
@@ -98,6 +99,7 @@ from pydantic import (
     GetPydanticSchema,
     Json,
     Tag,
+    TypeAdapter,
     ValidationError,
 )
 from pydantic.fields import FieldInfo
@@ -1620,7 +1622,7 @@ async def _solve_dependant(
         solve_state[4] = True
         cookie_values, cookie_errors = request_params_to_args(
             dependant.cookie_params,
-            request.cookies,
+            _get_cookies_fast(request),
         )
         if cookie_values:
             if values is None:
@@ -1707,6 +1709,27 @@ class _FastHeaderSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class _FastHeaderModelSpec:
+    field: ModelField
+    field_info: FieldInfo
+    config: ConfigDict | None
+    field_name: str
+    type_adapter: Any
+    model: type[BaseModel]
+    core_schema: Any
+    model_config: dict[str, Any]
+    convert_underscores: bool
+    in_value: str
+    header_bytes_map: dict[bytes, tuple[str, bool]]
+    single_processed_keys: frozenset[str]
+    header_aliases_static: dict[str, str] | None
+    loc_by_alias: bool
+
+
+_FastHeadersSpec = _FastHeaderModelSpec | tuple[_FastHeaderSpec, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _FastPathSpec:
     field: ModelField
     field_info: FieldInfo
@@ -1781,9 +1804,53 @@ def _is_strict_plain_str_schema(schema: Any) -> bool:
 
 def _compile_fast_headers(
     fields: list[ModelField] | None,
-) -> tuple[_FastHeaderSpec, ...] | None:
+) -> _FastHeadersSpec | None:
     if not fields:
         return None
+    if len(fields) == 1:
+        f0 = fields[0]
+        meta0 = _get_param_field_meta(f0)
+        model = meta0.param_model
+        if model is not None:
+            fi0 = f0.field_info
+            ann0: Any = fi0.annotation
+            if (
+                type(f0) is not ModelField
+                or ann0 is not model
+                or fi0.metadata
+                or meta0.in_value is None
+            ):
+                return None
+            default_convert = bool(getattr(fi0, "convert_underscores", True))
+            plan = _get_param_model_plan(
+                f0,
+                meta0,
+                model,
+                is_headers=True,
+                default_convert_underscores=default_convert,
+            )
+            if (
+                not plan.skip_extras
+                or plan.header_bytes_map is None
+                or plan.single_processed_keys is None
+            ):
+                return None
+            return _FastHeaderModelSpec(
+                field=f0,
+                field_info=fi0,
+                config=f0.config,
+                field_name=f0.name,
+                type_adapter=f0._type_adapter,
+                model=model,
+                core_schema=plan.core_schema,
+                model_config=plan.model_config,
+                convert_underscores=default_convert,
+                in_value=meta0.in_value,
+                header_bytes_map=plan.header_bytes_map,
+                single_processed_keys=plan.single_processed_keys,
+                header_aliases_static=plan.header_aliases_static,
+                loc_by_alias=plan.loc_by_alias,
+            )
     specs: list[_FastHeaderSpec] = []
     for field in fields:
         meta = _get_param_field_meta(field)
@@ -1932,27 +1999,150 @@ def _compile_fast_empty_query(
 def _get_raw_headers_fast(
     request: Request | WebSocket,
 ) -> Sequence[tuple[bytes, bytes]] | None:
-    if type(request) not in (Request, WebSocket):
+    req_type = type(request)
+    if req_type is not Request and req_type is not WebSocket:
+        return None
+    if not (
+        _CAN_FAST_HEADERS
+        and Headers is _DEFAULT_HEADERS
+        and req_type.headers is _DEFAULT_HTTP_CONN_HEADERS
+        and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+        and _DEFAULT_HEADERS.__getitem__ is _DEFAULT_HEADERS_GETITEM
+        and _DEFAULT_HEADERS.getlist is _DEFAULT_HEADERS_GETLIST
+        and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
+        and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+    ):
         return None
     hdr_obj = request.__dict__.get("_headers", _MISSING)
     if hdr_obj is not _MISSING:
-        if type(hdr_obj) is not Headers:
+        if (
+            type(hdr_obj) is not _DEFAULT_HEADERS
+            or "get" in hdr_obj.__dict__
+            or "getlist" in hdr_obj.__dict__
+            or "__getitem__" in hdr_obj.__dict__
+        ):
             return None
-        return hdr_obj._list
+        return cast(Sequence[tuple[bytes, bytes]], hdr_obj._list)
+    if type(request.scope) is not dict:
+        return None
     raw_h = request.scope.get("headers")
     if type(raw_h) not in (list, tuple):
         return None
     return raw_h
 
 
+def _extract_raw_header_model_params(
+    raw_h: Sequence[tuple[bytes, bytes]],
+    header_bytes_map: dict[bytes, tuple[str, bool]],
+) -> dict[str, Any]:
+    params_to_process: dict[str, Any] = {}
+    for raw_k, raw_v in raw_h:
+        entry = header_bytes_map.get(raw_k)
+        if entry is not None:
+            target_alias, is_seq = entry
+            if not is_seq:
+                if target_alias not in params_to_process:
+                    params_to_process[target_alias] = raw_v.decode("latin-1")
+            else:
+                existing = params_to_process.get(target_alias)
+                if existing is None:
+                    params_to_process[target_alias] = [raw_v.decode("latin-1")]
+                else:
+                    existing.append(raw_v.decode("latin-1"))
+    return params_to_process
+
+
 def _extract_fast_headers(
-    specs: tuple[_FastHeaderSpec, ...],
+    specs: _FastHeadersSpec,
     request: Request | WebSocket,
     out_vals: dict[str, Any],
-) -> bool:
+) -> tuple[bool, list[Any] | None]:
     raw_h = _get_raw_headers_fast(request)
     if raw_h is None:
-        return False
+        return False, None
+    if type(specs) is _FastHeaderModelSpec:
+        spec_m = specs
+        f = spec_m.field
+        fi = spec_m.field_info
+        ta = spec_m.type_adapter
+        if (
+            not _CAN_FAST_TYPE_ADAPTER_VALIDATE
+            or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+            or type(f) is not ModelField
+            or "validate" in f.__dict__
+            or f.field_info is not fi
+            or f.config is not spec_m.config
+            or f.name != spec_m.field_name
+            or f._type_adapter is not ta
+            or fi.annotation is not spec_m.model
+            or fi.metadata
+            or bool(getattr(fi, "convert_underscores", True))
+            != spec_m.convert_underscores
+            or getattr(spec_m.model, "__pydantic_core_schema__", None)
+            is not spec_m.core_schema
+            or spec_m.model.model_config != spec_m.model_config
+            or type(ta) is not TypeAdapter
+            or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+            or "validate_python" in ta.__dict__
+        ):
+            return False, None
+        params_to_process = _extract_raw_header_model_params(
+            raw_h, spec_m.header_bytes_map
+        )
+        try:
+            out_vals[spec_m.field_name] = ta.validate_python(
+                params_to_process, from_attributes=True
+            )
+            return True, None
+        except ValidationError as exc:
+            errs = _regenerate_error_with_loc(
+                errors=exc.errors(include_url=False),
+                loc_prefix=(spec_m.in_value,),
+            )
+            extras_loaded = False
+            extras_items: list[tuple[str, Any]] | None = None
+            received_headers: Headers | None = None
+            for error in errs:
+                err_input = error.get("input")
+                if err_input is params_to_process:
+                    if not extras_loaded:
+                        if received_headers is None:
+                            received_headers = request.headers
+                        params_to_process.update(
+                            _get_multidict_extras(
+                                received_headers, spec_m.single_processed_keys
+                            )
+                        )
+                        extras_loaded = True
+                elif (
+                    error.get("type") == "missing"
+                    and len(error["loc"]) == 2
+                    and isinstance(err_input, dict)
+                ):
+                    if extras_items is None:
+                        if received_headers is None:
+                            received_headers = request.headers
+                        extras_items = list(
+                            _get_multidict_extras(
+                                received_headers, spec_m.single_processed_keys
+                            )
+                        )
+                    if extras_items:
+                        err_input.update(extras_items)
+            if spec_m.header_aliases_static and spec_m.loc_by_alias:
+                for error in errs:
+                    error_loc = error["loc"]
+                    if (
+                        len(error_loc) > 1
+                        and error_loc[1] in spec_m.header_aliases_static
+                    ):
+                        error["loc"] = (
+                            error_loc[0],
+                            spec_m.header_aliases_static[error_loc[1]],
+                            *error_loc[2:],
+                        )
+            return True, errs
+    assert isinstance(specs, tuple)
     if len(specs) == 1:
         spec = specs[0]
         f = spec.field
@@ -1970,16 +2160,16 @@ def _extract_fast_headers(
             or fi.annotation is not spec.expected_annotation
             or fi.default is not spec.expected_default
         ):
-            return False
+            return False, None
         target = spec.key_bytes
         for k, v in raw_h:
             if k == target:
                 out_vals[spec.field_name] = v.decode("latin-1")
-                return True
+                return True, None
         if spec.is_required:
-            return False
+            return False, None
         out_vals[spec.field_name] = spec.expected_default
-        return True
+        return True, None
     extracted: list[tuple[str, Any]] = []
     for spec in specs:
         f = spec.field
@@ -1997,7 +2187,7 @@ def _extract_fast_headers(
             or fi.annotation is not spec.expected_annotation
             or fi.default is not spec.expected_default
         ):
-            return False
+            return False, None
         target = spec.key_bytes
         found: Any = _MISSING
         for k, v in raw_h:
@@ -2006,12 +2196,12 @@ def _extract_fast_headers(
                 break
         if found is _MISSING:
             if spec.is_required:
-                return False
+                return False, None
             found = spec.expected_default
         extracted.append((spec.field_name, found))
     for nm, val in extracted:
         out_vals[nm] = val
-    return True
+    return True, None
 
 
 def _extract_fast_path(
@@ -2157,6 +2347,110 @@ _CAN_FAST_QUERY_PARAMS: bool = (
     }
 )
 del _SAMPLE_QP
+
+_DEFAULT_HEADERS = Headers
+_DEFAULT_HEADERS_INIT: Any = Headers.__init__
+_DEFAULT_HEADERS_GETITEM: Any = Headers.__getitem__
+_DEFAULT_HEADERS_GETLIST: Any = Headers.getlist
+_DEFAULT_HEADERS_GET: Any = Headers.get
+_DEFAULT_HTTP_CONN_HEADERS: Any = HTTPConnection.headers
+_DEFAULT_HTTP_CONN_COOKIES: Any = HTTPConnection.cookies
+_DEFAULT_COOKIE_PARSER: Any = _STARLETTE_REQ_QP_NS.get("cookie_parser")
+_DEFAULT_HTTP_COOKIES_UNQUOTE: Any = http.cookies.__dict__.get("_unquote")
+_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON: Any = TypeAdapter.validate_python
+_CAN_FAST_TYPE_ADAPTER_VALIDATE: bool = (
+    isinstance(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, types.FunctionType)
+    and _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON.__module__ == "pydantic.type_adapter"
+    and _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON.__qualname__
+    == "TypeAdapter.validate_python"
+    and not hasattr(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, "__wrapped__")
+    and isinstance(getattr(TypeAdapter(int), "__dict__", None), dict)
+)
+_SAMPLE_HEADERS = Headers(raw=[(b"a", b"1")])
+_CAN_FAST_HEADERS: bool = (
+    Headers.__module__ == "starlette.datastructures"
+    and isinstance(_DEFAULT_HEADERS_INIT, types.FunctionType)
+    and _DEFAULT_HEADERS_INIT.__module__ == "starlette.datastructures"
+    and _DEFAULT_HEADERS_INIT.__qualname__ == "Headers.__init__"
+    and not hasattr(_DEFAULT_HEADERS_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_HEADERS_GETITEM, types.FunctionType)
+    and _DEFAULT_HEADERS_GETITEM.__module__ == "starlette.datastructures"
+    and _DEFAULT_HEADERS_GETITEM.__qualname__ == "Headers.__getitem__"
+    and not hasattr(_DEFAULT_HEADERS_GETITEM, "__wrapped__")
+    and isinstance(_DEFAULT_HEADERS_GETLIST, types.FunctionType)
+    and _DEFAULT_HEADERS_GETLIST.__module__ == "starlette.datastructures"
+    and _DEFAULT_HEADERS_GETLIST.__qualname__ == "Headers.getlist"
+    and not hasattr(_DEFAULT_HEADERS_GETLIST, "__wrapped__")
+    and isinstance(_DEFAULT_HEADERS_GET, types.FunctionType)
+    and _DEFAULT_HEADERS_GET.__module__ == "collections.abc"
+    and _DEFAULT_HEADERS_GET.__qualname__ == "Mapping.get"
+    and not hasattr(_DEFAULT_HEADERS_GET, "__wrapped__")
+    and isinstance(_DEFAULT_HTTP_CONN_HEADERS, property)
+    and isinstance(_DEFAULT_HTTP_CONN_HEADERS.fget, types.FunctionType)
+    and _DEFAULT_HTTP_CONN_HEADERS.fget.__module__ == "starlette.requests"
+    and _DEFAULT_HTTP_CONN_HEADERS.fget.__qualname__ == "HTTPConnection.headers"
+    and not hasattr(_DEFAULT_HTTP_CONN_HEADERS.fget, "__wrapped__")
+    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+    and _SAMPLE_HEADERS.__dict__ == {"_list": [(b"a", b"1")]}
+)
+del _SAMPLE_HEADERS
+_CAN_FAST_COOKIES: bool = (
+    _CAN_FAST_HEADERS
+    and isinstance(_DEFAULT_HTTP_CONN_COOKIES, property)
+    and isinstance(_DEFAULT_HTTP_CONN_COOKIES.fget, types.FunctionType)
+    and _DEFAULT_HTTP_CONN_COOKIES.fget.__module__ == "starlette.requests"
+    and _DEFAULT_HTTP_CONN_COOKIES.fget.__qualname__ == "HTTPConnection.cookies"
+    and not hasattr(_DEFAULT_HTTP_CONN_COOKIES.fget, "__wrapped__")
+    and isinstance(_DEFAULT_COOKIE_PARSER, types.FunctionType)
+    and _DEFAULT_COOKIE_PARSER.__module__ == "starlette.requests"
+    and _DEFAULT_COOKIE_PARSER.__qualname__ == "cookie_parser"
+    and not hasattr(_DEFAULT_COOKIE_PARSER, "__wrapped__")
+    and _STARLETTE_REQ_QP_NS.get("http_cookies") is http.cookies
+    and isinstance(_DEFAULT_HTTP_COOKIES_UNQUOTE, types.FunctionType)
+    and _DEFAULT_HTTP_COOKIES_UNQUOTE.__module__ == "http.cookies"
+    and _DEFAULT_HTTP_COOKIES_UNQUOTE.__qualname__ == "_unquote"
+    and not hasattr(_DEFAULT_HTTP_COOKIES_UNQUOTE, "__wrapped__")
+)
+
+
+def _get_cookies_fast(request: Request | WebSocket) -> dict[str, str]:
+    req_type = type(request)
+    if (
+        (req_type is Request or req_type is WebSocket)
+        and _CAN_FAST_COOKIES
+        and req_type.cookies is _DEFAULT_HTTP_CONN_COOKIES
+    ):
+        cached = request.__dict__.get("_cookies", _MISSING)
+        if cached is not _MISSING:
+            return cast(dict[str, str], cached)
+        if (
+            _STARLETTE_REQ_QP_NS.get("cookie_parser") is _DEFAULT_COOKIE_PARSER
+            and _STARLETTE_REQ_QP_NS.get("http_cookies") is http.cookies
+            and http.cookies.__dict__.get("_unquote") is _DEFAULT_HTTP_COOKIES_UNQUOTE
+        ):
+            raw_h = _get_raw_headers_fast(request)
+            if raw_h is not None:
+                cookies: dict[str, str] = {}
+                for k, v in raw_h:
+                    if k == b"cookie":
+                        for chunk in v.decode("latin-1").split(";"):
+                            ck, sep, cv = chunk.partition("=")
+                            if not sep:
+                                ck, cv = "", ck
+                            ck = ck.strip()
+                            cv = cv.strip()
+                            if ck or cv:
+                                if (
+                                    cv
+                                    and cv[0] == '"'
+                                    and len(cv) >= 2
+                                    and cv[-1] == '"'
+                                ):
+                                    cv = _DEFAULT_HTTP_COOKIES_UNQUOTE(cv)
+                                cookies[ck] = cv
+                request._cookies = cookies
+                return cookies
+    return request.cookies
 
 
 def _get_query_params_fast(request: Request | WebSocket) -> QueryParams:
@@ -2341,7 +2635,7 @@ class _PlanNode:
     body_params: list[ModelField] | None
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
-    fast_headers: tuple[_FastHeaderSpec, ...] | None
+    fast_headers: _FastHeadersSpec | None
     fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
@@ -2364,7 +2658,7 @@ class _RootPlan:
     body_params: list[ModelField] | None
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
-    fast_headers: tuple[_FastHeaderSpec, ...] | None
+    fast_headers: _FastHeadersSpec | None
     fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
@@ -2913,9 +3207,28 @@ async def _execute_compiled_plan(
                         else:
                             errs.extend(qe)
             if step.header_params is not None:
-                if step.fast_headers is None or not _extract_fast_headers(
-                    step.fast_headers, request, step_vals
-                ):
+                if step.fast_headers is not None:
+                    handled, fhe = _extract_fast_headers(
+                        step.fast_headers, request, step_vals
+                    )
+                    if handled:
+                        if fhe:
+                            if errs is None:
+                                errs = fhe
+                            else:
+                                errs.extend(fhe)
+                    else:
+                        hv, he = request_params_to_args(
+                            step.header_params, request.headers
+                        )
+                        if hv:
+                            step_vals.update(hv)
+                        if he:
+                            if errs is None:
+                                errs = he
+                            else:
+                                errs.extend(he)
+                else:
                     hv, he = request_params_to_args(step.header_params, request.headers)
                     if hv:
                         step_vals.update(hv)
@@ -2925,7 +3238,9 @@ async def _execute_compiled_plan(
                         else:
                             errs.extend(he)
             if step.cookie_params is not None:
-                cv, ce = request_params_to_args(step.cookie_params, request.cookies)
+                cv, ce = request_params_to_args(
+                    step.cookie_params, _get_cookies_fast(request)
+                )
                 if cv:
                     step_vals.update(cv)
                 if ce:
@@ -3156,16 +3471,25 @@ async def _execute_compiled_plan(
             if qe:
                 root_errs.extend(qe)
     if root.header_params is not None:
-        if root.fast_headers is None or not _extract_fast_headers(
-            root.fast_headers, request, root_vals
-        ):
+        if root.fast_headers is not None:
+            handled, fhe = _extract_fast_headers(root.fast_headers, request, root_vals)
+            if handled:
+                if fhe:
+                    root_errs.extend(fhe)
+            else:
+                hv, he = request_params_to_args(root.header_params, request.headers)
+                if hv:
+                    root_vals.update(hv)
+                if he:
+                    root_errs.extend(he)
+        else:
             hv, he = request_params_to_args(root.header_params, request.headers)
             if hv:
                 root_vals.update(hv)
             if he:
                 root_errs.extend(he)
     if root.cookie_params is not None:
-        cv, ce = request_params_to_args(root.cookie_params, request.cookies)
+        cv, ce = request_params_to_args(root.cookie_params, _get_cookies_fast(request))
         if cv:
             root_vals.update(cv)
         if ce:
@@ -3406,6 +3730,7 @@ class _ParamModelPlan:
     skip_extras: bool
     loc_by_alias: bool
     extra_in_allow_forbid: bool
+    header_bytes_map: dict[bytes, tuple[str, bool]] | None = None
 
 
 _EMPTY_FROZENSET: frozenset[str] = frozenset()
@@ -3792,6 +4117,34 @@ def _get_param_model_plan(
         and not (model_validates_by_name and has_field_without_config)
         and single_processed_keys is not None
     )
+    header_bytes_map: dict[bytes, tuple[str, bool]] | None = None
+    if is_headers and all_single_alias:
+        hmap: dict[bytes, tuple[str, bool]] = {}
+        hmap_ok = True
+        for (
+            _f,
+            f_meta,
+            _als,
+            s_alias,
+            s_req_alias,
+            _h_loc,
+        ) in entries_list:
+            assert s_alias is not None and s_req_alias is not None
+            if f_meta.is_json and f_meta.is_sequence:
+                hmap_ok = False
+                break
+            try:
+                key_b = s_req_alias.lower().encode("latin-1")
+            except UnicodeEncodeError:
+                hmap_ok = False
+                break
+            if key_b in hmap:
+                hmap_ok = False
+                break
+            hmap[key_b] = (s_alias, f_meta.is_sequence)
+        if hmap_ok:
+            header_bytes_map = hmap
+
     plan = _ParamModelPlan(
         model=model,
         core_schema=core_schema,
@@ -3807,6 +4160,7 @@ def _get_param_model_plan(
         skip_extras=skip_extras,
         loc_by_alias=bool(model_config_snapshot.get("loc_by_alias", True)),
         extra_in_allow_forbid=extra_policy in ("allow", "forbid"),
+        header_bytes_map=header_bytes_map,
     )
     if is_headers:
         model_field_meta.param_model_header_plan = plan
@@ -3860,28 +4214,45 @@ def _request_param_model_to_args(
     )
 
     if plan.single_processed_keys is not None:
-        for (
-            field,
-            field_meta,
-            _aliases,
-            single_alias,
-            single_request_alias,
-            _header_loc_alias,
-        ) in plan.entries:
-            assert single_alias is not None and single_request_alias is not None
-            if qp_dict is not None and not field_meta.is_sequence:
-                value: Any = qp_dict.get(single_request_alias, Undefined)
-            else:
-                value = _get_multidict_value(
-                    field,
-                    received_params,
-                    alias=single_request_alias,
-                    _meta=field_meta,
-                    _is_multidict=is_multidict,
-                    _is_form_data=is_form_data,
-                )
-            if value is not Undefined:
-                params_to_process[single_alias] = value
+        if (
+            is_headers
+            and plan.header_bytes_map is not None
+            and _CAN_FAST_HEADERS
+            and Headers is _DEFAULT_HEADERS
+            and type(received_params) is _DEFAULT_HEADERS
+            and _DEFAULT_HEADERS.__getitem__ is _DEFAULT_HEADERS_GETITEM
+            and _DEFAULT_HEADERS.getlist is _DEFAULT_HEADERS_GETLIST
+            and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
+            and "get" not in received_params.__dict__
+            and "getlist" not in received_params.__dict__
+            and "__getitem__" not in received_params.__dict__
+        ):
+            params_to_process = _extract_raw_header_model_params(
+                received_params._list, plan.header_bytes_map
+            )
+        else:
+            for (
+                field,
+                field_meta,
+                _aliases,
+                single_alias,
+                single_request_alias,
+                _header_loc_alias,
+            ) in plan.entries:
+                assert single_alias is not None and single_request_alias is not None
+                if qp_dict is not None and not field_meta.is_sequence:
+                    value: Any = qp_dict.get(single_request_alias, Undefined)
+                else:
+                    value = _get_multidict_value(
+                        field,
+                        received_params,
+                        alias=single_request_alias,
+                        _meta=field_meta,
+                        _is_multidict=is_multidict,
+                        _is_form_data=is_form_data,
+                    )
+                if value is not Undefined:
+                    params_to_process[single_alias] = value
         header_aliases = plan.header_aliases_static
         if not plan.skip_extras:
             # Let each model apply its extra policy to all remaining inputs.
@@ -3995,16 +4366,20 @@ def request_params_to_args(
     if not fields:
         return values, errors
     is_headers, is_multidict, is_form_data = _classify_received_params(received_params)
-    qp_dict: dict[str, str] | None = (
-        received_params._dict
-        if (
-            _CAN_FAST_QUERY_PARAMS
-            and type(received_params) is _DEFAULT_QUERY_PARAMS
-            and _DEFAULT_QUERY_PARAMS.get is _DEFAULT_QUERY_PARAMS_GET
-            and _DEFAULT_QUERY_PARAMS.__getitem__ is _DEFAULT_QUERY_PARAMS_GETITEM
-            and "get" not in received_params.__dict__
+    fast_dict: Mapping[str, Any] | None = (
+        received_params
+        if type(received_params) is dict
+        else (
+            received_params._dict
+            if (
+                _CAN_FAST_QUERY_PARAMS
+                and type(received_params) is _DEFAULT_QUERY_PARAMS
+                and _DEFAULT_QUERY_PARAMS.get is _DEFAULT_QUERY_PARAMS_GET
+                and _DEFAULT_QUERY_PARAMS.__getitem__ is _DEFAULT_QUERY_PARAMS_GETITEM
+                and "get" not in received_params.__dict__
+            )
+            else None
         )
-        else None
     )
     can_fast_validate = ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
     for field in fields:
@@ -4027,8 +4402,9 @@ def request_params_to_args(
         single_alias = meta.single_request_alias
         if single_alias is not None:
             alias = single_alias
-            if qp_dict is not None and not meta.is_sequence:
-                value: Any = qp_dict.get(alias, Undefined)
+            if fast_dict is not None and not meta.is_sequence:
+                raw_val: Any = fast_dict.get(alias)
+                value: Any = Undefined if raw_val is None else raw_val
             else:
                 value = _get_multidict_value(
                     field,
