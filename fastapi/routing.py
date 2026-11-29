@@ -14,6 +14,7 @@ import threading
 import types
 import warnings
 import weakref
+from collections import deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -271,6 +272,19 @@ _STARLETTE_RESPONSES_NS: dict[str, Any] = (
     _DEFAULT_JSON_RESPONSE_RENDER.__globals__
     if isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
     else {}
+)
+_DEFAULT_STREAMING_RESPONSE = StreamingResponse
+_DEFAULT_STREAMING_RESPONSE_INIT: Any = StreamingResponse.__init__
+_DEFAULT_ITERATE_IN_THREADPOOL: Any = iterate_in_threadpool
+_DEFAULT_TO_THREAD_RUN_SYNC: Any = to_thread.run_sync
+_CAN_FAST_SYNC_STREAM_BRIDGE: bool = (
+    isinstance(_DEFAULT_STREAMING_RESPONSE_INIT, types.FunctionType)
+    and _DEFAULT_STREAMING_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_STREAMING_RESPONSE_INIT.__qualname__ == "StreamingResponse.__init__"
+    and not hasattr(_DEFAULT_STREAMING_RESPONSE_INIT, "__wrapped__")
+    and _STARLETTE_RESPONSES_NS.get("__name__") == "starlette.responses"
+    and _STARLETTE_RESPONSES_NS.get("iterate_in_threadpool")
+    is _DEFAULT_ITERATE_IN_THREADPOOL
 )
 _FAST_JSON_ENCODE = json.JSONEncoder(
     ensure_ascii=False,
@@ -1641,6 +1655,424 @@ def _on_sse_timeout(channel: "_AsyncSSEChannel", waiter: asyncio.Future[Any]) ->
         waiter.set_result(_SSE_KEEPALIVE)
 
 
+def _wake_sync_waiter(waiter: asyncio.Future[Any]) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
+
+
+def _on_sync_bridge_timeout(
+    bridge: "_SyncStreamAsyncBridge", waiter: asyncio.Future[Any]
+) -> None:
+    if not waiter.done():
+        with bridge._lock:
+            if bridge._waiter is waiter:
+                bridge._waiter = None
+        if not waiter.done():
+            waiter.set_result(_SSE_KEEPALIVE)
+
+
+def _consume_task_result(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _get_sync_bridge_loop(
+    response_class: type[Response] | None = None,
+) -> asyncio.AbstractEventLoop | None:
+    if (
+        not _CAN_FAST_SYNC_STREAM_BRIDGE
+        or iterate_in_threadpool is not _DEFAULT_ITERATE_IN_THREADPOOL
+        or to_thread.run_sync is not _DEFAULT_TO_THREAD_RUN_SYNC
+    ):
+        return None
+    if response_class is not None and (
+        response_class is not _DEFAULT_STREAMING_RESPONSE
+        or _DEFAULT_STREAMING_RESPONSE.__init__ is not _DEFAULT_STREAMING_RESPONSE_INIT
+        or _STARLETTE_RESPONSES_NS.get("iterate_in_threadpool")
+        is not _DEFAULT_ITERATE_IN_THREADPOOL
+    ):
+        return None
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+class _SyncStreamAsyncBridge:
+    """Single-worker bounded-ring bridge for sync streaming on asyncio.
+
+    Replaces Starlette's per-chunk ``iterate_in_threadpool`` (which schedules
+    ``anyio.to_thread.run_sync`` on every yielded item) with a single worker
+    thread per stream feeding a bounded ring buffer. Preserves lazy worker
+    launch (pre-start disconnect never starts the generator body), 0 ms TTFB
+    on chunk 0, bounded backpressure, optional SSE keepalive pings without
+    cancelling the worker thread, PR #11 F3 raw ``asyncio.Task.cancel()``
+    ownership handoff, and ``gen_closed``-before-``dep_closed`` teardown on
+    structured disconnects and AnyIO ``CancelScope`` cancellations.
+    """
+
+    __slots__ = (
+        "__weakref__",
+        "_gen",
+        "_transform",
+        "_iter",
+        "_loop",
+        "_lock",
+        "_buf",
+        "_max_buf",
+        "_low_water",
+        "_keepalive",
+        "_space_ev",
+        "_waiter",
+        "_worker_task",
+        "_consumer_task_ref",
+        "_steady",
+        "_producer_waiting",
+        "_in_next",
+        "_worker_started",
+        "_done",
+        "_close_requested",
+        "_closed",
+        "_raw_cancelled",
+        "_exc",
+        "_close_exc",
+    )
+
+    def __init__(
+        self,
+        gen: Any,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        transform: Callable[[Any], Any] | None = None,
+        max_buf: int = 16,
+        keepalive: bool = False,
+    ) -> None:
+        self._gen: Any = gen
+        self._transform = transform
+        self._iter: Iterator[Any] | None = None
+        self._loop = loop
+        self._lock = threading.Lock()
+        self._buf: deque[Any] = deque()
+        self._max_buf = max_buf
+        self._low_water = max_buf >> 1
+        self._keepalive = keepalive
+        self._space_ev = threading.Event()
+        self._waiter: asyncio.Future[Any] | None = None
+        self._worker_task: asyncio.Task[None] | None = None
+        self._consumer_task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None
+        self._steady = False
+        self._producer_waiting = False
+        self._in_next = False
+        self._worker_started = False
+        self._done = False
+        self._close_requested = False
+        self._closed = False
+        self._raw_cancelled = False
+        self._exc: BaseException | None = None
+        self._close_exc: BaseException | None = None
+
+    def _close_sync(self) -> None:
+        it = self._iter
+        gen = self._gen
+        self._iter = None
+        self._gen = None
+        self._transform = None
+        try:
+            if it is not None:
+                close = getattr(it, "close", None)
+                if close is not None:
+                    close()
+        finally:
+            if it is not gen and gen is not None:
+                gen_close = getattr(gen, "close", None)
+                if gen_close is not None:
+                    gen_close()
+
+    def _wake_consumer_from_worker(self, waiter: asyncio.Future[Any] | None) -> None:
+        if waiter is not None:
+            try:
+                self._loop.call_soon_threadsafe(_wake_sync_waiter, waiter)
+            except RuntimeError:
+                pass
+
+    def _run_worker(self) -> None:
+        lock = self._lock
+        buf = self._buf
+        max_buf = self._max_buf
+        space_ev = self._space_ev
+        transform = self._transform
+        pending_exc: BaseException | None = None
+        close_exc: BaseException | None = None
+        try:
+            with lock:
+                self._worker_started = True
+                if self._close_requested or self._closed:
+                    return
+                self._in_next = True
+            try:
+                it = iter(self._gen)
+                self._iter = it
+            except BaseException as exc:
+                pending_exc = exc
+                return
+            finally:
+                with lock:
+                    self._in_next = False
+
+            it_next = it.__next__
+            while True:
+                with lock:
+                    if self._close_requested or self._closed:
+                        break
+                    self._in_next = True
+                try:
+                    raw_item = it_next()
+                    if self._close_requested:
+                        break
+                    item = transform(raw_item) if transform is not None else raw_item
+                except StopIteration:
+                    break
+                except BaseException as exc:
+                    pending_exc = exc
+                    break
+                finally:
+                    with lock:
+                        self._in_next = False
+
+                waiter_to_wake: asyncio.Future[Any] | None = None
+                need_wait = False
+                with lock:
+                    if self._close_requested or self._closed:
+                        break
+                    buf.append(item)
+                    waiter_to_wake = self._waiter
+                    self._waiter = None
+                    if not self._steady or len(buf) >= max_buf:
+                        space_ev.clear()
+                        self._producer_waiting = True
+                        need_wait = True
+                self._wake_consumer_from_worker(waiter_to_wake)
+                if need_wait:
+                    space_ev.wait()
+        finally:
+            should_close = False
+            with lock:
+                self._in_next = False
+                if not self._closed:
+                    self._closed = True
+                    should_close = True
+            if should_close:
+                try:
+                    self._close_sync()
+                except BaseException as exc:
+                    close_exc = exc
+            with lock:
+                if pending_exc is not None and self._exc is None:
+                    self._exc = pending_exc
+                if close_exc is not None and self._close_exc is None:
+                    self._close_exc = close_exc
+                self._done = True
+                waiter_to_wake = self._waiter
+                self._waiter = None
+            self._wake_consumer_from_worker(waiter_to_wake)
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> Any:
+        is_noop, task_ref = _asyncio_checkpoint_is_noop(
+            checkpoint_if_cancelled, self._consumer_task_ref
+        )
+        if task_ref is not self._consumer_task_ref:
+            self._consumer_task_ref = task_ref
+        if not is_noop:
+            try:
+                await checkpoint_if_cancelled()
+            except BaseException:
+                await self.aclose()
+                raise
+
+        if self._close_requested:
+            raise StopAsyncIteration
+
+        lock = self._lock
+        buf = self._buf
+        if self._worker_task is None and not self._worker_started:
+            self._worker_task = self._loop.create_task(
+                to_thread.run_sync(self._run_worker, abandon_on_cancel=False)
+            )
+        elif not self._steady:
+            with lock:
+                if not self._steady:
+                    self._steady = True
+                    if self._producer_waiting:
+                        self._producer_waiting = False
+                        self._space_ev.set()
+
+        if buf:
+            # Yield once to the asyncio loop so disconnect listeners, timers,
+            # and pending Task.cancel() scopes run even with non-suspending send().
+            try:
+                await _yield_once()
+            except BaseException as exc_yield:
+                if isinstance(exc_yield, asyncio.CancelledError):
+                    try:
+                        await checkpoint_if_cancelled()
+                    except asyncio.CancelledError:
+                        pass
+                    else:
+                        self._raw_cancelled = True
+                await self.aclose()
+                raise
+            if self._close_requested:
+                await checkpoint_if_cancelled()
+                raise StopAsyncIteration
+
+        exc_to_raise: BaseException | None = None
+        while True:
+            with lock:
+                if buf:
+                    item = buf.popleft()
+                    if self._producer_waiting and len(buf) <= self._low_water:
+                        self._producer_waiting = False
+                        self._space_ev.set()
+                    return item
+                if self._done:
+                    exc_to_raise = self._exc
+                    self._exc = None
+                    if exc_to_raise is None:
+                        exc_to_raise = self._close_exc
+                        self._close_exc = None
+                    break
+                waiter: asyncio.Future[Any] = self._loop.create_future()
+                self._waiter = waiter
+
+            timer: asyncio.TimerHandle | None = None
+            if self._keepalive:
+                timer = self._loop.call_later(
+                    _PING_INTERVAL, _on_sync_bridge_timeout, self, waiter
+                )
+            try:
+                res = await waiter
+            except BaseException as exc_wait:
+                with lock:
+                    if self._waiter is waiter:
+                        self._waiter = None
+                if isinstance(exc_wait, asyncio.CancelledError):
+                    try:
+                        await checkpoint_if_cancelled()
+                    except asyncio.CancelledError:
+                        pass
+                    else:
+                        self._raw_cancelled = True
+                await self.aclose()
+                raise
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                with lock:
+                    if self._waiter is waiter:
+                        self._waiter = None
+            if res is _SSE_KEEPALIVE:
+                return KEEPALIVE_COMMENT
+
+        await self.aclose()
+        if exc_to_raise is not None:
+            raise exc_to_raise
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        is_raw_cancel = self._raw_cancelled
+        if not is_raw_cancel:
+            try:
+                current_task = asyncio.current_task(self._loop)
+            except RuntimeError:
+                current_task = None
+            if current_task is not None and current_task.cancelling() > 0:
+                try:
+                    await checkpoint_if_cancelled()
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    is_raw_cancel = True
+                    self._raw_cancelled = True
+
+        with self._lock:
+            self._close_requested = True
+            self._consumer_task_ref = None
+            self._buf.clear()
+            waiter = self._waiter
+            self._waiter = None
+            self._producer_waiting = False
+            self._space_ev.set()
+            in_next = self._in_next
+            worker_started = self._worker_started
+            already_closed = self._closed
+            if not worker_started and self._worker_task is None and not already_closed:
+                self._closed = True
+                need_direct_close = True
+            else:
+                need_direct_close = False
+
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+        worker_task = self._worker_task
+        if worker_task is not None:
+            if worker_task.done():
+                self._worker_task = None
+                _consume_task_result(worker_task)
+            elif is_raw_cancel and in_next:
+                self._worker_task = None
+                worker_task.add_done_callback(_consume_task_result)
+                return
+            else:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await asyncio.shield(worker_task)
+                    except asyncio.CancelledError:
+                        if not worker_task.done():
+                            self._worker_task = None
+                            worker_task.add_done_callback(_consume_task_result)
+                        raise
+                    finally:
+                        if worker_task.done():
+                            self._worker_task = None
+                            _consume_task_result(worker_task)
+            with self._lock:
+                close_exc = self._close_exc
+                self._close_exc = None
+            if close_exc is not None and not is_raw_cancel:
+                raise close_exc
+            return
+
+        if need_direct_close:
+            it = self._iter
+            gen = self._gen
+            has_iter_close = (
+                it is not None
+                and getattr(it, "gi_frame", True) is not None
+                and getattr(it, "close", None) is not None
+            )
+            has_gen_close = (
+                it is not gen
+                and gen is not None
+                and getattr(gen, "gi_frame", True) is not None
+                and getattr(gen, "close", None) is not None
+            )
+            if not has_iter_close and not has_gen_close:
+                self._iter = None
+                self._gen = None
+                self._transform = None
+                return
+            with anyio.CancelScope(shield=True):
+                await to_thread.run_sync(
+                    self._close_sync,
+                    abandon_on_cancel=False,
+                    limiter=anyio.CapacityLimiter(1),
+                )
+
+
 class _AsyncGeneratorStreamRunner:
     """Pull-on-demand async generator runner backed by a standalone asyncio Task.
 
@@ -2496,17 +2928,31 @@ def get_request_handler(
                 sync_sse_guard: _SyncGeneratorStreamGuard | None = None
                 sse_aiter: AsyncIterator[Any] | None = None
                 sse_asyncio_loop: asyncio.AbstractEventLoop | None = None
+                sync_sse_bridge_loop: asyncio.AbstractEventLoop | None = None
                 if is_async_gen:
                     try:
                         sse_asyncio_loop = asyncio.get_running_loop()
                     except RuntimeError:
                         sse_asyncio_loop = None
                 else:
-                    sync_sse_guard = _SyncGeneratorStreamGuard(
-                        sse_gen, transform=_serialize_sse_item
-                    )
+                    sync_sse_bridge_loop = _get_sync_bridge_loop()
+                    if sync_sse_bridge_loop is None:
+                        sync_sse_guard = _SyncGeneratorStreamGuard(
+                            sse_gen, transform=_serialize_sse_item
+                        )
 
-                if sse_asyncio_loop is not None:
+                if sync_sse_bridge_loop is not None:
+                    sync_sse_bridge = _SyncStreamAsyncBridge(
+                        sse_gen,
+                        loop=sync_sse_bridge_loop,
+                        transform=_serialize_sse_item,
+                        keepalive=True,
+                    )
+                    async_exit_stack.push_async_callback(sync_sse_bridge.aclose)
+                    sse_stream_content: AsyncIterator[bytes] | Iterator[bytes] = (
+                        sync_sse_bridge
+                    )
+                elif sse_asyncio_loop is not None:
 
                     @asynccontextmanager
                     async def _asyncio_sse_producer_cm() -> AsyncIterator[
@@ -2590,9 +3036,7 @@ def get_request_handler(
                             if not cleanup_done:
                                 await _cleanup_sse()
 
-                    sse_stream_content: (
-                        AsyncIterator[bytes] | Iterator[bytes]
-                    ) = await async_exit_stack.enter_async_context(
+                    sse_stream_content = await async_exit_stack.enter_async_context(
                         _asyncio_sse_producer_cm()
                     )
                 else:
@@ -2801,11 +3245,21 @@ def get_request_handler(
                         )
                     )
                 else:
-                    sync_jsonl_guard = _SyncGeneratorStreamGuard(
-                        jsonl_gen, transform=_serialize_item
-                    )
-                    async_exit_stack.push_async_callback(sync_jsonl_guard.aclose)
-                    jsonl_stream_content = sync_jsonl_guard
+                    sync_jsonl_loop = _get_sync_bridge_loop(StreamingResponse)
+                    if sync_jsonl_loop is not None:
+                        sync_jsonl_bridge = _SyncStreamAsyncBridge(
+                            jsonl_gen,
+                            loop=sync_jsonl_loop,
+                            transform=_serialize_item,
+                        )
+                        async_exit_stack.push_async_callback(sync_jsonl_bridge.aclose)
+                        jsonl_stream_content = sync_jsonl_bridge
+                    else:
+                        sync_jsonl_guard = _SyncGeneratorStreamGuard(
+                            jsonl_gen, transform=_serialize_item
+                        )
+                        async_exit_stack.push_async_callback(sync_jsonl_guard.aclose)
+                        jsonl_stream_content = sync_jsonl_guard
 
                 response_args = _build_response_args(
                     status_code=status_code, solved_result=solved_result
@@ -2831,9 +3285,18 @@ def get_request_handler(
                         raw_gen, async_exit_stack
                     )
                 else:
-                    sync_raw_guard = _SyncGeneratorStreamGuard(raw_gen)
-                    async_exit_stack.push_async_callback(sync_raw_guard.aclose)
-                    raw_stream_content = sync_raw_guard
+                    sync_raw_loop = _get_sync_bridge_loop(actual_response_class)
+                    if sync_raw_loop is not None:
+                        sync_raw_bridge = _SyncStreamAsyncBridge(
+                            raw_gen,
+                            loop=sync_raw_loop,
+                        )
+                        async_exit_stack.push_async_callback(sync_raw_bridge.aclose)
+                        raw_stream_content = sync_raw_bridge
+                    else:
+                        sync_raw_guard = _SyncGeneratorStreamGuard(raw_gen)
+                        async_exit_stack.push_async_callback(sync_raw_guard.aclose)
+                        raw_stream_content = sync_raw_guard
                 response_args = _build_response_args(
                     status_code=status_code, solved_result=solved_result
                 )
