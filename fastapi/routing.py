@@ -2995,6 +2995,7 @@ def get_request_handler(
                                 overrides=overrides,
                                 dependency_overrides_provider=dependency_overrides_provider,
                                 embed_body_fields=embed_body_fields,
+                                need_dependency_cache=False,
                             )
                             if solved_result is None:
                                 overrides = (
@@ -3028,6 +3029,7 @@ def get_request_handler(
                                         function_astack=function_astack,
                                         embed_body_fields=embed_body_fields,
                                         uses_scopes_cache=None,
+                                        need_dependency_cache=False,
                                     )
                                 else:
                                     solved_result = await solve_dependencies(
@@ -3052,6 +3054,7 @@ def get_request_handler(
                                 function_astack=function_astack,
                                 embed_body_fields=embed_body_fields,
                                 uses_scopes_cache=None,
+                                need_dependency_cache=False,
                             )
                     else:
                         solved_result = await solve_dependencies(
@@ -4053,6 +4056,7 @@ def get_websocket_app(
                                 overrides=overrides,
                                 dependency_overrides_provider=dependency_overrides_provider,
                                 embed_body_fields=embed_body_fields,
+                                need_dependency_cache=False,
                             )
                             if solved_result is None:
                                 overrides = (
@@ -4086,6 +4090,7 @@ def get_websocket_app(
                                         function_astack=function_astack,
                                         embed_body_fields=embed_body_fields,
                                         uses_scopes_cache=None,
+                                        need_dependency_cache=False,
                                     )
                                 else:
                                     solved_result = await solve_dependencies(
@@ -4109,6 +4114,7 @@ def get_websocket_app(
                                 function_astack=function_astack,
                                 embed_body_fields=embed_body_fields,
                                 uses_scopes_cache=None,
+                                need_dependency_cache=False,
                             )
                     else:
                         solved_result = await solve_dependencies(

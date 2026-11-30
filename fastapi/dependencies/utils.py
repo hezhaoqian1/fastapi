@@ -4281,14 +4281,19 @@ _AncestorFrame = tuple[Dependant | None, int, tuple[tuple[str, int], ...]]
 class _FastHeaderSpec:
     field: ModelField
     field_info: FieldInfo
+    config: ConfigDict | None
     field_name: str
     type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any]
     key_bytes: bytes
+    loc: tuple[str, str]
     expected_fi_alias: Any
     expected_fi_validation_alias: Any
     expected_annotation: Any
     expected_default: Any
     is_required: bool
+    is_plain_str: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -4444,7 +4449,9 @@ def _compile_fast_headers(
             ):
                 return None
             ta0 = f0._type_adapter
-            if type(ta0) is not TypeAdapter:
+            if type(ta0) is not TypeAdapter or not getattr(
+                ta0, "pydantic_complete", False
+            ):
                 return None
             val0 = ta0.validator
             return _FastHeaderModelSpec(
@@ -4467,45 +4474,51 @@ def _compile_fast_headers(
             )
     specs: list[_FastHeaderSpec] = []
     for field in fields:
-        meta = _get_param_field_meta(field)
-        if meta.param_model is not None or meta.is_json or meta.is_sequence:
-            return None
-        if len(meta.aliases_default) != 1:
-            return None
-        fi = field.field_info
-        if (
-            field.config is not None
-            or fi.metadata
-            or fi.default_factory is not None
-            or fi.validate_default
-            or not _is_plain_str_annotation(fi.annotation)
-        ):
+        if type(field) is not ModelField:
             return None
         ta = field._type_adapter
-        if not _is_strict_plain_str_schema(getattr(ta, "core_schema", None)):
+        if type(ta) is not TypeAdapter or not getattr(ta, "pydantic_complete", False):
+            return None
+        meta = _get_param_field_meta(field)
+        if (
+            meta.param_model is not None
+            or meta.is_json
+            or meta.is_sequence
+            or meta.single_request_alias is None
+            or meta.single_loc is None
+        ):
+            return None
+        fi = field.field_info
+        if fi.default_factory is not None or fi.validate_default:
             return None
         is_required = fi.is_required()
-        if not is_required:
-            default = fi.default
-            if not _is_immutable_default(default):
-                return None
-        alias = meta.aliases_default[0][1]
+        if not is_required and not _is_immutable_default(fi.default):
+            return None
+        alias = meta.single_request_alias
+        if type(alias) is not str:
+            return None
         try:
             key_bytes = alias.lower().encode("latin-1")
         except UnicodeEncodeError:
             return None
+        validator = ta.validator
         specs.append(
             _FastHeaderSpec(
                 field=field,
                 field_info=fi,
+                config=field.config,
                 field_name=field.name,
                 type_adapter=ta,
+                validator=validator,
+                validate_python=validator.validate_python,
                 key_bytes=key_bytes,
+                loc=meta.single_loc,
                 expected_fi_alias=fi.alias,
                 expected_fi_validation_alias=fi.validation_alias,
                 expected_annotation=fi.annotation,
                 expected_default=fi.default,
                 is_required=is_required,
+                is_plain_str=meta.is_plain_str,
             )
         )
     return tuple(specs)
@@ -4639,7 +4652,7 @@ def _compile_fast_query(
         if type(field) is not ModelField:
             return None
         ta = field._type_adapter
-        if type(ta) is not TypeAdapter:
+        if type(ta) is not TypeAdapter or not getattr(ta, "pydantic_complete", False):
             return None
         meta = _get_param_field_meta(field)
         if (
@@ -4794,43 +4807,76 @@ def _extract_fast_headers(
                         )
             return True, errs
     assert isinstance(specs, tuple)
+    if ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE:
+        return False, None
     if len(specs) == 1:
         spec = specs[0]
         f = spec.field
         fi = spec.field_info
+        ta = spec.type_adapter
         if (
-            f.field_info is not fi
-            or f.config is not None
+            type(f) is not ModelField
+            or "validate" in f.__dict__
+            or f.field_info is not fi
+            or f.config is not spec.config
             or f.name != spec.field_name
-            or f._type_adapter is not spec.type_adapter
-            or fi.metadata
+            or f._type_adapter is not ta
             or fi.default_factory is not None
             or fi.validate_default
             or fi.alias != spec.expected_fi_alias
             or fi.validation_alias != spec.expected_fi_validation_alias
             or fi.annotation is not spec.expected_annotation
             or fi.default is not spec.expected_default
+        ):
+            return False, None
+        if spec.is_plain_str:
+            if fi.metadata:
+                return False, None
+        elif (
+            not _CAN_FAST_TYPE_ADAPTER_VALIDATE
+            or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+            or type(ta) is not TypeAdapter
+            or "validate_python" in ta.__dict__
+            or ta.validator is not spec.validator
         ):
             return False, None
         target = spec.key_bytes
         for k, v in raw_h:
             if k == target:
-                out_vals[spec.field_name] = v.decode("latin-1")
-                return True, None
+                raw = v.decode("latin-1")
+                if spec.is_plain_str:
+                    if type(raw) is not str:
+                        return False, None
+                    out_vals[spec.field_name] = raw
+                    return True, None
+                try:
+                    out_vals[spec.field_name] = spec.validate_python(
+                        raw, from_attributes=True
+                    )
+                    return True, None
+                except ValidationError as exc:
+                    return True, _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=spec.loc,
+                    )
         if spec.is_required:
-            return False, None
+            return True, [get_missing_field_error(loc=spec.loc)]
         out_vals[spec.field_name] = spec.expected_default
         return True, None
-    extracted: list[tuple[str, Any]] = []
+
+    # Pass 1: verify all field/adapter invariants before invoking any validator
+    # so a bailout never causes duplicate validator calls in request_params_to_args.
     for spec in specs:
         f = spec.field
         fi = spec.field_info
+        ta = spec.type_adapter
         if (
-            f.field_info is not fi
-            or f.config is not None
+            type(f) is not ModelField
+            or "validate" in f.__dict__
+            or f.field_info is not fi
+            or f.config is not spec.config
             or f.name != spec.field_name
-            or f._type_adapter is not spec.type_adapter
-            or fi.metadata
+            or f._type_adapter is not ta
             or fi.default_factory is not None
             or fi.validate_default
             or fi.alias != spec.expected_fi_alias
@@ -4839,6 +4885,21 @@ def _extract_fast_headers(
             or fi.default is not spec.expected_default
         ):
             return False, None
+        if spec.is_plain_str:
+            if fi.metadata:
+                return False, None
+        elif (
+            not _CAN_FAST_TYPE_ADAPTER_VALIDATE
+            or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+            or type(ta) is not TypeAdapter
+            or "validate_python" in ta.__dict__
+            or ta.validator is not spec.validator
+        ):
+            return False, None
+
+    # Pass 2: committed — extract & validate each spec strictly once.
+    scalar_errs: list[Any] | None = None
+    for spec in specs:
         target = spec.key_bytes
         found: Any = _MISSING
         for k, v in raw_h:
@@ -4847,12 +4908,93 @@ def _extract_fast_headers(
                 break
         if found is _MISSING:
             if spec.is_required:
-                return False, None
-            found = spec.expected_default
-        extracted.append((spec.field_name, found))
-    for nm, val in extracted:
-        out_vals[nm] = val
-    return True, None
+                missing_err = get_missing_field_error(loc=spec.loc)
+                if scalar_errs is None:
+                    scalar_errs = [missing_err]
+                else:
+                    scalar_errs.append(missing_err)
+            else:
+                out_vals[spec.field_name] = spec.expected_default
+        elif spec.is_plain_str and type(found) is str:
+            out_vals[spec.field_name] = found
+        else:
+            try:
+                if not spec.is_plain_str:
+                    out_vals[spec.field_name] = spec.validate_python(
+                        found, from_attributes=True
+                    )
+                else:
+                    out_vals[spec.field_name] = spec.type_adapter.validate_python(
+                        found, from_attributes=True
+                    )
+            except ValidationError as exc:
+                err_items = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=spec.loc,
+                )
+                if scalar_errs is None:
+                    scalar_errs = err_items
+                else:
+                    scalar_errs.extend(err_items)
+    return True, scalar_errs
+
+
+def _extract_single_fast_header_value(
+    spec: _FastHeaderSpec,
+    raw_h: Sequence[tuple[bytes, bytes]],
+) -> tuple[bool, Any, list[Any] | None]:
+    f = spec.field
+    fi = spec.field_info
+    ta = spec.type_adapter
+    if (
+        ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+        or type(f) is not ModelField
+        or "validate" in f.__dict__
+        or f.field_info is not fi
+        or f.config is not spec.config
+        or f.name != spec.field_name
+        or f._type_adapter is not ta
+        or fi.default_factory is not None
+        or fi.validate_default
+        or fi.alias != spec.expected_fi_alias
+        or fi.validation_alias != spec.expected_fi_validation_alias
+        or fi.annotation is not spec.expected_annotation
+        or fi.default is not spec.expected_default
+    ):
+        return False, None, None
+    if spec.is_plain_str:
+        if fi.metadata:
+            return False, None, None
+    elif (
+        not _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+        or type(ta) is not TypeAdapter
+        or "validate_python" in ta.__dict__
+        or ta.validator is not spec.validator
+    ):
+        return False, None, None
+    target = spec.key_bytes
+    for k, v in raw_h:
+        if k == target:
+            raw = v.decode("latin-1")
+            if spec.is_plain_str:
+                if type(raw) is not str:
+                    return False, None, None
+                return True, raw, None
+            try:
+                return True, spec.validate_python(raw, from_attributes=True), None
+            except ValidationError as exc:
+                return (
+                    True,
+                    None,
+                    _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=spec.loc,
+                    ),
+                )
+    if spec.is_required:
+        return True, None, [get_missing_field_error(loc=spec.loc)]
+    return True, spec.expected_default, None
 
 
 def _extract_fast_path(
@@ -5896,6 +6038,49 @@ def _compile_fast_security(
     )
 
 
+_STEP_GENERAL = 0
+_STEP_FAST_SEC = 1
+_STEP_PURE_POS = 2
+_STEP_SEC_SCOPES_POS = 3
+_STEP_SINGLE_HEADER_POS = 4
+
+
+def _compile_pos_arg_slots(
+    call: Callable[..., Any],
+    named_deps: tuple[tuple[str, int], ...],
+    extra_param_name: str | None = None,
+) -> tuple[types.CodeType, tuple[int, ...]] | None:
+    if (
+        type(call) is not types.FunctionType
+        or "__signature__" in call.__dict__
+        or "__wrapped__" in call.__dict__
+    ):
+        return None
+    code = call.__code__
+    total = len(named_deps) + (1 if extra_param_name is not None else 0)
+    if (
+        code.co_posonlyargcount != 0
+        or code.co_kwonlyargcount != 0
+        or (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)) != 0
+        or code.co_argcount != total
+    ):
+        return None
+    name_to_slot: dict[str, int] = dict(named_deps)
+    if extra_param_name is not None:
+        if extra_param_name in name_to_slot:
+            return None
+        name_to_slot[extra_param_name] = -1
+    if len(name_to_slot) != total:
+        return None
+    slots_order: list[int] = []
+    for param_name in code.co_varnames[:total]:
+        slot = name_to_slot.get(param_name)
+        if slot is None:
+            return None
+        slots_order.append(slot)
+    return code, tuple(slots_order)
+
+
 @dataclass(frozen=True, slots=True)
 class _PlanNode:
     dep: Dependant
@@ -5905,6 +6090,13 @@ class _PlanNode:
     use_function_stack: bool
     named_deps: tuple[tuple[str, int], ...]
     is_pure_dep_only: bool
+    has_http_params: bool
+    has_special_params: bool
+    fast_step_kind: int
+    call_fn: types.FunctionType | None
+    expected_code: types.CodeType | None
+    pos_arg_slots: tuple[int, ...]
+    fast_single_header: _FastHeaderSpec | None
     fast_security: _FastSecuritySpec | None
     path_params: list[ModelField] | None
     query_params: list[ModelField] | None
@@ -5931,6 +6123,8 @@ class _PlanNode:
 class _RootPlan:
     named_deps: tuple[tuple[str, int], ...]
     is_pure_dep_only: bool
+    has_http_params: bool
+    has_special_params: bool
     path_params: list[ModelField] | None
     query_params: list[ModelField] | None
     header_params: list[ModelField] | None
@@ -6108,19 +6302,14 @@ def _compile_plan_visit_children(
         bg_nm = sub_dep.background_tasks_param_name or None
         resp_nm = sub_dep.response_param_name or None
         sec_nm = sub_dep.security_scopes_param_name or None
-        has_other_params = bool(
-            path_p
-            or query_p
-            or header_p
-            or cookie_p
-            or body_p
-            or req_nm
-            or ws_nm
-            or bg_nm
-            or resp_nm
-            or sec_nm
+        has_http_params = bool(path_p or query_p or header_p or cookie_p or body_p)
+        has_special_params = bool(
+            http_nm or req_nm or ws_nm or bg_nm or resp_nm or sec_nm
         )
-        is_pure = not (has_other_params or http_nm)
+        has_other_params = bool(
+            has_http_params or req_nm or ws_nm or bg_nm or resp_nm or sec_nm
+        )
+        is_pure = not (has_http_params or has_special_params)
         fast_sec = _compile_fast_security(
             call=call,
             call_kind=sub_rt.call_kind,
@@ -6128,6 +6317,50 @@ def _compile_plan_visit_children(
             has_other_params=has_other_params,
             http_connection_param_name=http_nm,
         )
+        fast_headers = _compile_fast_headers(header_p)
+        fast_step_kind = _STEP_GENERAL
+        call_fn: types.FunctionType | None = None
+        expected_code: types.CodeType | None = None
+        pos_arg_slots: tuple[int, ...] = ()
+        fast_single_header: _FastHeaderSpec | None = None
+        if fast_sec is not None:
+            fast_step_kind = _STEP_FAST_SEC
+        elif sub_rt.call_kind == _CALL_CORO or sub_rt.call_kind == _CALL_ASYNC_GEN:
+            if is_pure:
+                compiled_pos = _compile_pos_arg_slots(call, sub_named)
+                if compiled_pos is not None:
+                    assert isinstance(call, types.FunctionType)
+                    call_fn = call
+                    expected_code, pos_arg_slots = compiled_pos
+                    fast_step_kind = _STEP_PURE_POS
+            elif (
+                not has_http_params
+                and sec_nm is not None
+                and not (http_nm or req_nm or ws_nm or bg_nm or resp_nm)
+            ):
+                compiled_pos = _compile_pos_arg_slots(call, sub_named, sec_nm)
+                if compiled_pos is not None:
+                    assert isinstance(call, types.FunctionType)
+                    call_fn = call
+                    expected_code, pos_arg_slots = compiled_pos
+                    fast_step_kind = _STEP_SEC_SCOPES_POS
+            elif (
+                not has_special_params
+                and header_p is not None
+                and not (path_p or query_p or cookie_p or body_p)
+                and isinstance(fast_headers, tuple)
+                and len(fast_headers) == 1
+            ):
+                h_spec0 = fast_headers[0]
+                compiled_pos = _compile_pos_arg_slots(
+                    call, sub_named, h_spec0.field_name
+                )
+                if compiled_pos is not None:
+                    assert isinstance(call, types.FunctionType)
+                    call_fn = call
+                    expected_code, pos_arg_slots = compiled_pos
+                    fast_single_header = h_spec0
+                    fast_step_kind = _STEP_SINGLE_HEADER_POS
         step_scopes = sub_rt.oauth_scopes if sec_nm else ()
         steps.append(
             _PlanNode(
@@ -6138,6 +6371,13 @@ def _compile_plan_visit_children(
                 use_function_stack=(sub_dep.scope == "function"),
                 named_deps=sub_named,
                 is_pure_dep_only=is_pure,
+                has_http_params=has_http_params,
+                has_special_params=has_special_params,
+                fast_step_kind=fast_step_kind,
+                call_fn=call_fn,
+                expected_code=expected_code,
+                pos_arg_slots=pos_arg_slots,
+                fast_single_header=fast_single_header,
                 fast_security=fast_sec,
                 path_params=path_p,
                 query_params=query_p,
@@ -6147,7 +6387,7 @@ def _compile_plan_visit_children(
                 fast_path=_compile_fast_path(path_p),
                 fast_empty_query=_compile_fast_empty_query(query_p),
                 fast_query=_compile_fast_query(query_p),
-                fast_headers=_compile_fast_headers(header_p),
+                fast_headers=fast_headers,
                 fast_single_body=_compile_fast_single_body(body_p),
                 http_connection_param_name=http_nm,
                 request_param_name=req_nm,
@@ -6227,19 +6467,11 @@ def _compile_solve_plan(
     r_fast_single_body = _compile_fast_single_body(r_body)
     if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
         return None
-    root_has_non_dep_input = bool(
-        r_path
-        or r_query
-        or r_header
-        or r_cookie
-        or r_body
-        or r_http
-        or r_req
-        or r_ws
-        or r_bg
-        or r_resp
-        or root_sec_nm
+    root_has_http_params = bool(r_path or r_query or r_header or r_cookie or r_body)
+    root_has_special_params = bool(
+        r_http or r_req or r_ws or r_bg or r_resp or root_sec_nm
     )
+    root_has_non_dep_input = root_has_http_params or root_has_special_params
     steps_tuple = tuple(steps)
     is_empty = not steps_tuple and not root_has_non_dep_input
     is_sync_only = all(step.fast_security is not None for step in steps_tuple) and (
@@ -6248,6 +6480,8 @@ def _compile_solve_plan(
     root_plan = _RootPlan(
         named_deps=root_named,
         is_pure_dep_only=not root_has_non_dep_input,
+        has_http_params=root_has_http_params,
+        has_special_params=root_has_special_params,
         path_params=r_path,
         query_params=r_query,
         header_params=r_header,
@@ -6467,9 +6701,12 @@ async def _execute_compiled_plan(
     function_astack: AsyncExitStack,
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
+    need_dependency_cache: bool = True,
 ) -> SolvedDependency:
     steps = plan.steps
-    dependency_cache: dict[DependencyCacheKey, Any] = {}
+    dependency_cache: dict[DependencyCacheKey, Any] | None = (
+        {} if need_dependency_cache else None
+    )
     cached_raw_h: Any = _MISSING
     if steps:
         plan_version = plan.plan_version
@@ -6483,32 +6720,379 @@ async def _execute_compiled_plan(
         cleanup_scope = None
 
     for idx, step in enumerate(steps):
-        fast_sec = step.fast_security
-        if fast_sec is not None:
+        step_kind = step.fast_step_kind
+        fast_handled = False
+        keep_raw_h = False
+        solved: Any = None
+        if step_kind == _STEP_PURE_POS:
+            call_fn = step.call_fn
+            if call_fn is not None and call_fn.__code__ is step.expected_code:
+                call_kind = step.call_kind
+                if call_kind == _CALL_CORO:
+                    pos = step.pos_arg_slots
+                    n_pos = len(pos)
+                    if n_pos == 1:
+                        solved = await call_fn(slots[pos[0]])
+                    elif n_pos == 2:
+                        solved = await call_fn(slots[pos[0]], slots[pos[1]])
+                    elif n_pos == 3:
+                        solved = await call_fn(
+                            slots[pos[0]], slots[pos[1]], slots[pos[2]]
+                        )
+                    elif n_pos == 0:
+                        solved = await call_fn()
+                    else:
+                        solved = await call_fn(*(slots[s] for s in pos))
+                    fast_handled = True
+                elif (
+                    _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
+                    and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                    and _dep_models.asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                ):
+                    pos = step.pos_arg_slots
+                    n_pos = len(pos)
+                    if n_pos == 1:
+                        agen = call_fn(slots[pos[0]])
+                    elif n_pos == 2:
+                        agen = call_fn(slots[pos[0]], slots[pos[1]])
+                    elif n_pos == 3:
+                        agen = call_fn(slots[pos[0]], slots[pos[1]], slots[pos[2]])
+                    elif n_pos == 0:
+                        agen = call_fn()
+                    else:
+                        agen = call_fn(*(slots[s] for s in pos))
+                    if cleanup_scope is None:
+                        cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
+                            request.scope.setdefault("fastapi_async_cleanup_scopes", {})
+                        )
+                        cleanup_scope = cleanup_scopes.get(request_astack)
+                        if cleanup_scope is None:
+                            cleanup_scope = request_astack.enter_context(
+                                _AsyncCleanupScopeEntry(cleanup_scopes, request_astack)
+                            )
+                    use_stack = (
+                        function_astack if step.use_function_stack else request_astack
+                    )
+                    solved = await use_stack.enter_async_context(
+                        _DirectAsyncGenCM(agen, cleanup_scope)
+                    )
+                    fast_handled = True
+        elif step_kind == _STEP_FAST_SEC:
+            fast_sec = step.fast_security
+            assert fast_sec is not None
             if fast_sec.uses_raw_headers:
                 if cached_raw_h is _MISSING:
                     cached_raw_h = _get_raw_headers_fast(request)
                 handled_sec, solved_sec = fast_sec.solver(
                     fast_sec, request, cached_raw_h
                 )
+                if handled_sec:
+                    solved = solved_sec
+                    fast_handled = True
+                    keep_raw_h = cached_raw_h is not None
             else:
                 handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
                 # Non-header security schemes may invoke patched query_params/cookies
                 # getters that mutate request.scope["headers"] or request._headers.
                 cached_raw_h = _MISSING
-            if handled_sec:
-                slots[idx] = solved_sec
-                dependency_cache[step.cache_key] = solved_sec
-                if (
-                    overrides
+                if handled_sec:
+                    solved = solved_sec
+                    fast_handled = True
+        elif step_kind == _STEP_SEC_SCOPES_POS or step_kind == _STEP_SINGLE_HEADER_POS:
+            call_fn = step.call_fn
+            call_kind = step.call_kind
+            if (
+                call_fn is not None
+                and call_fn.__code__ is step.expected_code
+                and (
+                    call_kind == _CALL_CORO
                     or (
-                        dependency_overrides_provider
-                        and dependency_overrides_provider.dependency_overrides
-                        is not overrides
+                        _asynccontextmanager_with_shielded_exit
+                        is _DEFAULT_SHIELDED_EXIT
+                        and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                        and _dep_models.asynccontextmanager
+                        is _DEFAULT_ASYNCCONTEXTMANAGER
                     )
-                    or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
-                    or (has_untracked and not _plan_is_valid(plan))
-                ):
+                )
+            ):
+                extra_ready = False
+                extra_val: Any = None
+                if step_kind == _STEP_SEC_SCOPES_POS:
+                    extra_val = _make_security_scopes(
+                        step.oauth_scopes, step.oauth_scope_str
+                    )
+                    extra_ready = True
+                else:
+                    h_spec = step.fast_single_header
+                    assert h_spec is not None
+                    if cached_raw_h is _MISSING:
+                        cached_raw_h = _get_raw_headers_fast(request)
+                    if cached_raw_h is not None:
+                        handled_h, h_val, h_errs = _extract_single_fast_header_value(
+                            h_spec, cached_raw_h
+                        )
+                        if handled_h:
+                            if h_errs is not None:
+                                if dependency_cache is None:
+                                    dependency_cache = {
+                                        steps[i].cache_key: slots[i] for i in range(idx)
+                                    }
+                                return await _resume_from_plan_bailout(
+                                    root_dependant=dependant,
+                                    request=request,
+                                    body=body,
+                                    background_tasks=background_tasks,
+                                    response=response,
+                                    dependency_overrides_provider=dependency_overrides_provider,
+                                    dependency_cache=dependency_cache,
+                                    request_astack=request_astack,
+                                    function_astack=function_astack,
+                                    embed_body_fields=embed_body_fields,
+                                    uses_scopes_cache=uses_scopes_cache,
+                                    slots=slots,
+                                    step=step,
+                                    step_failed_errors=h_errs,
+                                    step_succeeded_val=None,
+                                )
+                            extra_val = h_val
+                            extra_ready = True
+                if extra_ready:
+                    pos = step.pos_arg_slots
+                    n_pos = len(pos)
+                    if n_pos == 1:
+                        raw_res = call_fn(extra_val)
+                    elif n_pos == 2:
+                        s0, s1 = pos
+                        raw_res = call_fn(
+                            extra_val if s0 < 0 else slots[s0],
+                            extra_val if s1 < 0 else slots[s1],
+                        )
+                    elif n_pos == 3:
+                        s0, s1, s2 = pos
+                        raw_res = call_fn(
+                            extra_val if s0 < 0 else slots[s0],
+                            extra_val if s1 < 0 else slots[s1],
+                            extra_val if s2 < 0 else slots[s2],
+                        )
+                    else:
+                        raw_res = call_fn(
+                            *(extra_val if s < 0 else slots[s] for s in pos)
+                        )
+                    if call_kind == _CALL_CORO:
+                        solved = await raw_res
+                    else:
+                        if cleanup_scope is None:
+                            cleanup_scopes = request.scope.setdefault(
+                                "fastapi_async_cleanup_scopes", {}
+                            )
+                            cleanup_scope = cleanup_scopes.get(request_astack)
+                            if cleanup_scope is None:
+                                cleanup_scope = request_astack.enter_context(
+                                    _AsyncCleanupScopeEntry(
+                                        cleanup_scopes, request_astack
+                                    )
+                                )
+                        use_stack = (
+                            function_astack
+                            if step.use_function_stack
+                            else request_astack
+                        )
+                        solved = await use_stack.enter_async_context(
+                            _DirectAsyncGenCM(raw_res, cleanup_scope)
+                        )
+                    fast_handled = True
+
+        if not fast_handled:
+            named_deps = step.named_deps
+            vals: dict[str, Any] | None
+            if step.is_pure_dep_only:
+                n_deps = len(named_deps)
+                if n_deps == 0:
+                    vals = None
+                elif n_deps == 1:
+                    k0, s0 = named_deps[0]
+                    vals = {k0: slots[s0]}
+                else:
+                    vals = {k: slots[s] for k, s in named_deps}
+            else:
+                step_vals: dict[str, Any] = (
+                    {k: slots[s] for k, s in named_deps} if named_deps else {}
+                )
+                errs: list[Any] | None = None
+                if step.has_http_params:
+                    if step.path_params is not None:
+                        if step.fast_path is not None:
+                            handled, fpe = _extract_fast_path(
+                                step.fast_path, request, step_vals
+                            )
+                            if handled:
+                                if fpe:
+                                    errs = fpe
+                            else:
+                                pv, pe = request_params_to_args(
+                                    step.path_params, request.path_params
+                                )
+                                if pv:
+                                    step_vals.update(pv)
+                                if pe:
+                                    errs = pe
+                        else:
+                            pv, pe = request_params_to_args(
+                                step.path_params, request.path_params
+                            )
+                            if pv:
+                                step_vals.update(pv)
+                            if pe:
+                                errs = pe
+                    if step.query_params is not None:
+                        handled = False
+                        fqe: list[Any] | None = None
+                        if (
+                            step.fast_empty_query is not None
+                            and type(req_scope := request.scope) is dict
+                            and type(qs := req_scope.get("query_string")) is bytes
+                            and not qs
+                        ):
+                            handled, fqe = _extract_fast_empty_query(
+                                step.fast_empty_query, request, step_vals
+                            )
+                        if not handled and step.fast_query is not None:
+                            handled, fqe = _extract_fast_query(
+                                step.fast_query, request, step_vals
+                            )
+                        if handled:
+                            if fqe:
+                                if errs is None:
+                                    errs = fqe
+                                else:
+                                    errs.extend(fqe)
+                        else:
+                            qv, qe = request_params_to_args(
+                                step.query_params, _get_query_params_fast(request)
+                            )
+                            if qv:
+                                step_vals.update(qv)
+                            if qe:
+                                if errs is None:
+                                    errs = qe
+                                else:
+                                    errs.extend(qe)
+                    if step.header_params is not None:
+                        if step.fast_headers is not None:
+                            if cached_raw_h is _MISSING:
+                                cached_raw_h = _get_raw_headers_fast(request)
+                            handled, fhe = _extract_fast_headers(
+                                step.fast_headers, request, step_vals, cached_raw_h
+                            )
+                            if handled:
+                                if fhe:
+                                    if errs is None:
+                                        errs = fhe
+                                    else:
+                                        errs.extend(fhe)
+                            else:
+                                hv, he = request_params_to_args(
+                                    step.header_params, request.headers
+                                )
+                                if hv:
+                                    step_vals.update(hv)
+                                if he:
+                                    if errs is None:
+                                        errs = he
+                                    else:
+                                        errs.extend(he)
+                        else:
+                            hv, he = request_params_to_args(
+                                step.header_params, request.headers
+                            )
+                            if hv:
+                                step_vals.update(hv)
+                            if he:
+                                if errs is None:
+                                    errs = he
+                                else:
+                                    errs.extend(he)
+                    if step.cookie_params is not None:
+                        cv, ce = request_params_to_args(
+                            step.cookie_params, _get_cookies_fast(request)
+                        )
+                        if cv:
+                            step_vals.update(cv)
+                        if ce:
+                            if errs is None:
+                                errs = ce
+                            else:
+                                errs.extend(ce)
+                    if step.body_params is not None:
+                        if step.fast_single_body is not None:
+                            handled, fbe = _extract_fast_single_body(
+                                step.fast_single_body,
+                                body,
+                                embed_body_fields,
+                                step_vals,
+                            )
+                            if handled:
+                                if fbe:
+                                    if errs is None:
+                                        errs = fbe
+                                    else:
+                                        errs.extend(fbe)
+                            else:
+                                bv, be = await request_body_to_args(
+                                    body_fields=step.body_params,
+                                    received_body=body,
+                                    embed_body_fields=embed_body_fields,
+                                )
+                                if bv:
+                                    step_vals.update(bv)
+                                if be:
+                                    if errs is None:
+                                        errs = be
+                                    else:
+                                        errs.extend(be)
+                        else:
+                            bv, be = await request_body_to_args(
+                                body_fields=step.body_params,
+                                received_body=body,
+                                embed_body_fields=embed_body_fields,
+                            )
+                            if bv:
+                                step_vals.update(bv)
+                            if be:
+                                if errs is None:
+                                    errs = be
+                                else:
+                                    errs.extend(be)
+                if step.has_special_params:
+                    if step.http_connection_param_name is not None:
+                        step_vals[step.http_connection_param_name] = request
+                    if step.request_param_name is not None and isinstance(
+                        request, Request
+                    ):
+                        step_vals[step.request_param_name] = request
+                    elif step.websocket_param_name is not None and isinstance(
+                        request, WebSocket
+                    ):
+                        step_vals[step.websocket_param_name] = request
+                    if step.background_tasks_param_name is not None:
+                        if background_tasks is None:
+                            background_tasks = BackgroundTasks()
+                        step_vals[step.background_tasks_param_name] = background_tasks
+                    if step.response_param_name is not None:
+                        if response is None:
+                            response = _create_empty_response()
+                        step_vals[step.response_param_name] = response
+                    if step.security_scopes_param_name is not None:
+                        step_vals[step.security_scopes_param_name] = (
+                            _make_security_scopes(
+                                step.oauth_scopes, step.oauth_scope_str
+                            )
+                        )
+                if errs is not None:
+                    if dependency_cache is None:
+                        dependency_cache = {
+                            steps[i].cache_key: slots[i] for i in range(idx)
+                        }
                     return await _resume_from_plan_bailout(
                         root_dependant=dependant,
                         request=request,
@@ -6523,226 +7107,53 @@ async def _execute_compiled_plan(
                         uses_scopes_cache=uses_scopes_cache,
                         slots=slots,
                         step=step,
-                        step_failed_errors=None,
-                        step_succeeded_val=solved_sec,
+                        step_failed_errors=errs,
+                        step_succeeded_val=None,
                     )
-                continue
-        named_deps = step.named_deps
-        vals: dict[str, Any] | None
-        if step.is_pure_dep_only:
-            n_deps = len(named_deps)
-            if n_deps == 0:
-                vals = None
-            elif n_deps == 1:
-                k0, s0 = named_deps[0]
-                vals = {k0: slots[s0]}
-            else:
-                vals = {k: slots[s] for k, s in named_deps}
-        else:
-            step_vals: dict[str, Any] = (
-                {k: slots[s] for k, s in named_deps} if named_deps else {}
-            )
-            errs: list[Any] | None = None
-            if step.path_params is not None:
-                if step.fast_path is not None:
-                    handled, fpe = _extract_fast_path(
-                        step.fast_path, request, step_vals
-                    )
-                    if handled:
-                        if fpe:
-                            errs = fpe
-                    else:
-                        pv, pe = request_params_to_args(
-                            step.path_params, request.path_params
-                        )
-                        if pv:
-                            step_vals.update(pv)
-                        if pe:
-                            errs = pe
-                else:
-                    pv, pe = request_params_to_args(
-                        step.path_params, request.path_params
-                    )
-                    if pv:
-                        step_vals.update(pv)
-                    if pe:
-                        errs = pe
-            if step.query_params is not None:
-                handled = False
-                fqe: list[Any] | None = None
-                if step.fast_empty_query is not None:
-                    handled, fqe = _extract_fast_empty_query(
-                        step.fast_empty_query, request, step_vals
-                    )
-                if not handled and step.fast_query is not None:
-                    handled, fqe = _extract_fast_query(
-                        step.fast_query, request, step_vals
-                    )
-                if handled:
-                    if fqe:
-                        if errs is None:
-                            errs = fqe
-                        else:
-                            errs.extend(fqe)
-                else:
-                    qv, qe = request_params_to_args(
-                        step.query_params, _get_query_params_fast(request)
-                    )
-                    if qv:
-                        step_vals.update(qv)
-                    if qe:
-                        if errs is None:
-                            errs = qe
-                        else:
-                            errs.extend(qe)
-            if step.header_params is not None:
-                if step.fast_headers is not None:
-                    if cached_raw_h is _MISSING:
-                        cached_raw_h = _get_raw_headers_fast(request)
-                    handled, fhe = _extract_fast_headers(
-                        step.fast_headers, request, step_vals, cached_raw_h
-                    )
-                    if handled:
-                        if fhe:
-                            if errs is None:
-                                errs = fhe
-                            else:
-                                errs.extend(fhe)
-                    else:
-                        hv, he = request_params_to_args(
-                            step.header_params, request.headers
-                        )
-                        if hv:
-                            step_vals.update(hv)
-                        if he:
-                            if errs is None:
-                                errs = he
-                            else:
-                                errs.extend(he)
-                else:
-                    hv, he = request_params_to_args(step.header_params, request.headers)
-                    if hv:
-                        step_vals.update(hv)
-                    if he:
-                        if errs is None:
-                            errs = he
-                        else:
-                            errs.extend(he)
-            if step.cookie_params is not None:
-                cv, ce = request_params_to_args(
-                    step.cookie_params, _get_cookies_fast(request)
-                )
-                if cv:
-                    step_vals.update(cv)
-                if ce:
-                    if errs is None:
-                        errs = ce
-                    else:
-                        errs.extend(ce)
-            if step.body_params is not None:
-                if step.fast_single_body is not None:
-                    handled, fbe = _extract_fast_single_body(
-                        step.fast_single_body, body, embed_body_fields, step_vals
-                    )
-                    if handled:
-                        if fbe:
-                            if errs is None:
-                                errs = fbe
-                            else:
-                                errs.extend(fbe)
-                    else:
-                        bv, be = await request_body_to_args(
-                            body_fields=step.body_params,
-                            received_body=body,
-                            embed_body_fields=embed_body_fields,
-                        )
-                        if bv:
-                            step_vals.update(bv)
-                        if be:
-                            if errs is None:
-                                errs = be
-                            else:
-                                errs.extend(be)
-                else:
-                    bv, be = await request_body_to_args(
-                        body_fields=step.body_params,
-                        received_body=body,
-                        embed_body_fields=embed_body_fields,
-                    )
-                    if bv:
-                        step_vals.update(bv)
-                    if be:
-                        if errs is None:
-                            errs = be
-                        else:
-                            errs.extend(be)
-            if step.http_connection_param_name is not None:
-                step_vals[step.http_connection_param_name] = request
-            if step.request_param_name is not None and isinstance(request, Request):
-                step_vals[step.request_param_name] = request
-            elif step.websocket_param_name is not None and isinstance(
-                request, WebSocket
-            ):
-                step_vals[step.websocket_param_name] = request
-            if step.background_tasks_param_name is not None:
-                if background_tasks is None:
-                    background_tasks = BackgroundTasks()
-                step_vals[step.background_tasks_param_name] = background_tasks
-            if step.response_param_name is not None:
-                if response is None:
-                    response = _create_empty_response()
-                step_vals[step.response_param_name] = response
-            if step.security_scopes_param_name is not None:
-                step_vals[step.security_scopes_param_name] = _make_security_scopes(
-                    step.oauth_scopes, step.oauth_scope_str
-                )
-            if errs is not None:
-                return await _resume_from_plan_bailout(
-                    root_dependant=dependant,
-                    request=request,
-                    body=body,
-                    background_tasks=background_tasks,
-                    response=response,
-                    dependency_overrides_provider=dependency_overrides_provider,
-                    dependency_cache=dependency_cache,
-                    request_astack=request_astack,
-                    function_astack=function_astack,
-                    embed_body_fields=embed_body_fields,
-                    uses_scopes_cache=uses_scopes_cache,
-                    slots=slots,
-                    step=step,
-                    step_failed_errors=errs,
-                    step_succeeded_val=None,
-                )
-            vals = step_vals if step_vals else None
+                vals = step_vals if step_vals else None
 
-        call_kind = step.call_kind
-        call = step.call
-        if call_kind == _CALL_CORO:
-            solved = await (call(**vals) if vals else call())
-        elif call_kind == _CALL_ASYNC_GEN:
-            if (
-                _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
-                and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
-                and _dep_models.asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
-            ):
-                agen = call(**vals) if vals else call()
-                if cleanup_scope is None:
-                    cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
-                        request.scope.setdefault("fastapi_async_cleanup_scopes", {})
-                    )
-                    cleanup_scope = cleanup_scopes.get(request_stack := request_astack)
+            call_kind = step.call_kind
+            call = step.call
+            if call_kind == _CALL_CORO:
+                solved = await (call(**vals) if vals else call())
+            elif call_kind == _CALL_ASYNC_GEN:
+                if (
+                    _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
+                    and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                    and _dep_models.asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                ):
+                    agen = call(**vals) if vals else call()
                     if cleanup_scope is None:
-                        cleanup_scope = request_stack.enter_context(
-                            _AsyncCleanupScopeEntry(cleanup_scopes, request_stack)
+                        cleanup_scopes = request.scope.setdefault(
+                            "fastapi_async_cleanup_scopes", {}
                         )
-                use_stack = (
-                    function_astack if step.use_function_stack else request_astack
-                )
-                solved = await use_stack.enter_async_context(
-                    _DirectAsyncGenCM(agen, cleanup_scope)
-                )
-            else:
+                        cleanup_scope = cleanup_scopes.get(request_astack)
+                        if cleanup_scope is None:
+                            cleanup_scope = request_astack.enter_context(
+                                _AsyncCleanupScopeEntry(cleanup_scopes, request_astack)
+                            )
+                    use_stack = (
+                        function_astack if step.use_function_stack else request_astack
+                    )
+                    solved = await use_stack.enter_async_context(
+                        _DirectAsyncGenCM(agen, cleanup_scope)
+                    )
+                else:
+                    use_stack = (
+                        function_astack if step.use_function_stack else request_astack
+                    )
+                    step_rt = _get_dependant_runtime_cache(
+                        dependant=step.dep,
+                        uses_scopes_cache=uses_scopes_cache,
+                    )
+                    solved = await _solve_generator(
+                        request=request,
+                        dependant=step.dep,
+                        stack=use_stack,
+                        sub_values=vals if vals is not None else {},
+                        _runtime_cache=step_rt,
+                    )
+            elif call_kind == _CALL_GEN:
                 use_stack = (
                     function_astack if step.use_function_stack else request_astack
                 )
@@ -6757,30 +7168,20 @@ async def _execute_compiled_plan(
                     sub_values=vals if vals is not None else {},
                     _runtime_cache=step_rt,
                 )
-        elif call_kind == _CALL_GEN:
-            use_stack = function_astack if step.use_function_stack else request_astack
-            step_rt = _get_dependant_runtime_cache(
-                dependant=step.dep,
-                uses_scopes_cache=uses_scopes_cache,
-            )
-            solved = await _solve_generator(
-                request=request,
-                dependant=step.dep,
-                stack=use_stack,
-                sub_values=vals if vals is not None else {},
-                _runtime_cache=step_rt,
-            )
-        else:
-            solved = (
-                await run_in_threadpool(call, **vals)
-                if vals
-                else await run_in_threadpool(call)
-            )
-        # User dependency code may mutate request.scope["headers"] or request._headers.
-        cached_raw_h = _MISSING
+            else:
+                solved = (
+                    await run_in_threadpool(call, **vals)
+                    if vals
+                    else await run_in_threadpool(call)
+                )
+
+        if not keep_raw_h:
+            # User dependency code may mutate request.scope["headers"] or request._headers.
+            cached_raw_h = _MISSING
 
         slots[idx] = solved
-        dependency_cache[step.cache_key] = solved
+        if dependency_cache is not None:
+            dependency_cache[step.cache_key] = solved
 
         if (
             overrides
@@ -6791,6 +7192,10 @@ async def _execute_compiled_plan(
             or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
             or (has_untracked and not _plan_is_valid(plan))
         ):
+            if dependency_cache is None:
+                dependency_cache = {
+                    steps[i].cache_key: slots[i] for i in range(idx + 1)
+                }
             return await _resume_from_plan_bailout(
                 root_dependant=dependant,
                 request=request,
@@ -6818,87 +7223,107 @@ async def _execute_compiled_plan(
             errors=[],
             background_tasks=background_tasks,
             response=response,
-            dependency_cache=dependency_cache,
+            dependency_cache=dependency_cache if dependency_cache is not None else {},
         )
 
     root_vals: dict[str, Any] = (
         {k: slots[s] for k, s in root_named} if root_named else {}
     )
     root_errs: list[Any] = []
-    if root.path_params is not None:
-        if root.fast_path is not None:
-            handled, fpe = _extract_fast_path(root.fast_path, request, root_vals)
-            if handled:
-                if fpe:
-                    root_errs.extend(fpe)
+    if root.has_http_params:
+        if root.path_params is not None:
+            if root.fast_path is not None:
+                handled, fpe = _extract_fast_path(root.fast_path, request, root_vals)
+                if handled:
+                    if fpe:
+                        root_errs.extend(fpe)
+                else:
+                    pv, pe = request_params_to_args(
+                        root.path_params, request.path_params
+                    )
+                    if pv:
+                        root_vals.update(pv)
+                    if pe:
+                        root_errs.extend(pe)
             else:
                 pv, pe = request_params_to_args(root.path_params, request.path_params)
                 if pv:
                     root_vals.update(pv)
                 if pe:
                     root_errs.extend(pe)
-        else:
-            pv, pe = request_params_to_args(root.path_params, request.path_params)
-            if pv:
-                root_vals.update(pv)
-            if pe:
-                root_errs.extend(pe)
-    if root.query_params is not None:
-        handled = False
-        fqe = None
-        if root.fast_empty_query is not None:
-            handled, fqe = _extract_fast_empty_query(
-                root.fast_empty_query, request, root_vals
-            )
-        if not handled and root.fast_query is not None:
-            handled, fqe = _extract_fast_query(root.fast_query, request, root_vals)
-        if handled:
-            if fqe:
-                root_errs.extend(fqe)
-        else:
-            qv, qe = request_params_to_args(
-                root.query_params, _get_query_params_fast(request)
-            )
-            if qv:
-                root_vals.update(qv)
-            if qe:
-                root_errs.extend(qe)
-    if root.header_params is not None:
-        if root.fast_headers is not None:
-            if cached_raw_h is _MISSING:
-                cached_raw_h = _get_raw_headers_fast(request)
-            handled, fhe = _extract_fast_headers(
-                root.fast_headers, request, root_vals, cached_raw_h
-            )
+        if root.query_params is not None:
+            handled = False
+            fqe = None
+            if (
+                root.fast_empty_query is not None
+                and type(req_scope := request.scope) is dict
+                and type(qs := req_scope.get("query_string")) is bytes
+                and not qs
+            ):
+                handled, fqe = _extract_fast_empty_query(
+                    root.fast_empty_query, request, root_vals
+                )
+            if not handled and root.fast_query is not None:
+                handled, fqe = _extract_fast_query(root.fast_query, request, root_vals)
             if handled:
-                if fhe:
-                    root_errs.extend(fhe)
+                if fqe:
+                    root_errs.extend(fqe)
+            else:
+                qv, qe = request_params_to_args(
+                    root.query_params, _get_query_params_fast(request)
+                )
+                if qv:
+                    root_vals.update(qv)
+                if qe:
+                    root_errs.extend(qe)
+        if root.header_params is not None:
+            if root.fast_headers is not None:
+                if cached_raw_h is _MISSING:
+                    cached_raw_h = _get_raw_headers_fast(request)
+                handled, fhe = _extract_fast_headers(
+                    root.fast_headers, request, root_vals, cached_raw_h
+                )
+                if handled:
+                    if fhe:
+                        root_errs.extend(fhe)
+                else:
+                    hv, he = request_params_to_args(root.header_params, request.headers)
+                    if hv:
+                        root_vals.update(hv)
+                    if he:
+                        root_errs.extend(he)
             else:
                 hv, he = request_params_to_args(root.header_params, request.headers)
                 if hv:
                     root_vals.update(hv)
                 if he:
                     root_errs.extend(he)
-        else:
-            hv, he = request_params_to_args(root.header_params, request.headers)
-            if hv:
-                root_vals.update(hv)
-            if he:
-                root_errs.extend(he)
-    if root.cookie_params is not None:
-        cv, ce = request_params_to_args(root.cookie_params, _get_cookies_fast(request))
-        if cv:
-            root_vals.update(cv)
-        if ce:
-            root_errs.extend(ce)
-    if root.body_params is not None:
-        if root.fast_single_body is not None:
-            handled, fbe = _extract_fast_single_body(
-                root.fast_single_body, body, embed_body_fields, root_vals
+        if root.cookie_params is not None:
+            cv, ce = request_params_to_args(
+                root.cookie_params, _get_cookies_fast(request)
             )
-            if handled:
-                if fbe:
-                    root_errs.extend(fbe)
+            if cv:
+                root_vals.update(cv)
+            if ce:
+                root_errs.extend(ce)
+        if root.body_params is not None:
+            if root.fast_single_body is not None:
+                handled, fbe = _extract_fast_single_body(
+                    root.fast_single_body, body, embed_body_fields, root_vals
+                )
+                if handled:
+                    if fbe:
+                        root_errs.extend(fbe)
+                else:
+                    bv, be = await request_body_to_args(
+                        body_fields=root.body_params,
+                        received_body=body,
+                        embed_body_fields=embed_body_fields,
+                    )
+                    if bv:
+                        root_vals.update(bv)
+                    if be:
+                        root_errs.extend(be)
             else:
                 bv, be = await request_body_to_args(
                     body_fields=root.body_params,
@@ -6909,40 +7334,31 @@ async def _execute_compiled_plan(
                     root_vals.update(bv)
                 if be:
                     root_errs.extend(be)
-        else:
-            bv, be = await request_body_to_args(
-                body_fields=root.body_params,
-                received_body=body,
-                embed_body_fields=embed_body_fields,
+    if root.has_special_params:
+        if root.http_connection_param_name is not None:
+            root_vals[root.http_connection_param_name] = request
+        if root.request_param_name is not None and isinstance(request, Request):
+            root_vals[root.request_param_name] = request
+        elif root.websocket_param_name is not None and isinstance(request, WebSocket):
+            root_vals[root.websocket_param_name] = request
+        if root.background_tasks_param_name is not None:
+            if background_tasks is None:
+                background_tasks = BackgroundTasks()
+            root_vals[root.background_tasks_param_name] = background_tasks
+        if root.response_param_name is not None:
+            if response is None:
+                response = _create_empty_response()
+            root_vals[root.response_param_name] = response
+        if root.security_scopes_param_name is not None:
+            root_vals[root.security_scopes_param_name] = _make_security_scopes(
+                root.oauth_scopes, root.oauth_scope_str
             )
-            if bv:
-                root_vals.update(bv)
-            if be:
-                root_errs.extend(be)
-    if root.http_connection_param_name is not None:
-        root_vals[root.http_connection_param_name] = request
-    if root.request_param_name is not None and isinstance(request, Request):
-        root_vals[root.request_param_name] = request
-    elif root.websocket_param_name is not None and isinstance(request, WebSocket):
-        root_vals[root.websocket_param_name] = request
-    if root.background_tasks_param_name is not None:
-        if background_tasks is None:
-            background_tasks = BackgroundTasks()
-        root_vals[root.background_tasks_param_name] = background_tasks
-    if root.response_param_name is not None:
-        if response is None:
-            response = _create_empty_response()
-        root_vals[root.response_param_name] = response
-    if root.security_scopes_param_name is not None:
-        root_vals[root.security_scopes_param_name] = _make_security_scopes(
-            root.oauth_scopes, root.oauth_scope_str
-        )
     return SolvedDependency(
         values=root_vals,
         errors=root_errs,
         background_tasks=background_tasks,
         response=response,
-        dependency_cache=dependency_cache,
+        dependency_cache=dependency_cache if dependency_cache is not None else {},
     )
 
 
@@ -6956,6 +7372,7 @@ def _execute_compiled_plan_sync(
     overrides: Any | None,
     dependency_overrides_provider: Any | None,
     embed_body_fields: bool,
+    need_dependency_cache: bool = True,
 ) -> SolvedDependency | None:
     if plan.is_empty:
         return SolvedDependency(
@@ -6977,7 +7394,9 @@ def _execute_compiled_plan_sync(
             return None
 
     cached_raw_h: Any = _MISSING
-    dependency_cache: dict[DependencyCacheKey, Any] = {}
+    dependency_cache: dict[DependencyCacheKey, Any] | None = (
+        {} if need_dependency_cache else None
+    )
     if steps:
         plan_version = plan.plan_version
         has_untracked = bool(plan.untracked_lists)
@@ -7008,7 +7427,8 @@ def _execute_compiled_plan_sync(
             if not handled_sec:
                 return None
             slots[idx] = solved_sec
-            dependency_cache[step.cache_key] = solved_sec
+            if dependency_cache is not None:
+                dependency_cache[step.cache_key] = solved_sec
             if (
                 overrides
                 or (
@@ -7027,7 +7447,9 @@ def _execute_compiled_plan_sync(
                 errors=[],
                 background_tasks=background_tasks,
                 response=response,
-                dependency_cache=dependency_cache,
+                dependency_cache=dependency_cache
+                if dependency_cache is not None
+                else {},
             )
         root_vals: dict[str, Any] = (
             {k: slots[s] for k, s in root_named} if root_named else {}
@@ -7036,100 +7458,111 @@ def _execute_compiled_plan_sync(
         root_vals = {}
 
     root_errs: list[Any] = []
-    if root.path_params is not None:
-        if root.fast_path is not None:
-            handled, fpe = _extract_fast_path(root.fast_path, request, root_vals)
-            if handled:
-                if fpe:
-                    root_errs.extend(fpe)
+    if root.has_http_params:
+        if root.path_params is not None:
+            if root.fast_path is not None:
+                handled, fpe = _extract_fast_path(root.fast_path, request, root_vals)
+                if handled:
+                    if fpe:
+                        root_errs.extend(fpe)
+                else:
+                    pv, pe = request_params_to_args(
+                        root.path_params, request.path_params
+                    )
+                    if pv:
+                        root_vals.update(pv)
+                    if pe:
+                        root_errs.extend(pe)
             else:
                 pv, pe = request_params_to_args(root.path_params, request.path_params)
                 if pv:
                     root_vals.update(pv)
                 if pe:
                     root_errs.extend(pe)
-        else:
-            pv, pe = request_params_to_args(root.path_params, request.path_params)
-            if pv:
-                root_vals.update(pv)
-            if pe:
-                root_errs.extend(pe)
-    if root.query_params is not None:
-        handled = False
-        fqe: list[Any] | None = None
-        if root.fast_empty_query is not None:
-            handled, fqe = _extract_fast_empty_query(
-                root.fast_empty_query, request, root_vals
-            )
-        if not handled and root.fast_query is not None:
-            handled, fqe = _extract_fast_query(root.fast_query, request, root_vals)
-        if handled:
-            if fqe:
-                root_errs.extend(fqe)
-        else:
-            qv, qe = request_params_to_args(
-                root.query_params, _get_query_params_fast(request)
-            )
-            if qv:
-                root_vals.update(qv)
-            if qe:
-                root_errs.extend(qe)
-    if root.header_params is not None:
-        if root.fast_headers is not None:
-            if cached_raw_h is _MISSING:
-                cached_raw_h = _get_raw_headers_fast(request)
-            handled, fhe = _extract_fast_headers(
-                root.fast_headers, request, root_vals, cached_raw_h
-            )
+        if root.query_params is not None:
+            handled = False
+            fqe: list[Any] | None = None
+            if (
+                root.fast_empty_query is not None
+                and type(req_scope := request.scope) is dict
+                and type(qs := req_scope.get("query_string")) is bytes
+                and not qs
+            ):
+                handled, fqe = _extract_fast_empty_query(
+                    root.fast_empty_query, request, root_vals
+                )
+            if not handled and root.fast_query is not None:
+                handled, fqe = _extract_fast_query(root.fast_query, request, root_vals)
             if handled:
-                if fhe:
-                    root_errs.extend(fhe)
+                if fqe:
+                    root_errs.extend(fqe)
+            else:
+                qv, qe = request_params_to_args(
+                    root.query_params, _get_query_params_fast(request)
+                )
+                if qv:
+                    root_vals.update(qv)
+                if qe:
+                    root_errs.extend(qe)
+        if root.header_params is not None:
+            if root.fast_headers is not None:
+                if cached_raw_h is _MISSING:
+                    cached_raw_h = _get_raw_headers_fast(request)
+                handled, fhe = _extract_fast_headers(
+                    root.fast_headers, request, root_vals, cached_raw_h
+                )
+                if handled:
+                    if fhe:
+                        root_errs.extend(fhe)
+                else:
+                    hv, he = request_params_to_args(root.header_params, request.headers)
+                    if hv:
+                        root_vals.update(hv)
+                    if he:
+                        root_errs.extend(he)
             else:
                 hv, he = request_params_to_args(root.header_params, request.headers)
                 if hv:
                     root_vals.update(hv)
                 if he:
                     root_errs.extend(he)
-        else:
-            hv, he = request_params_to_args(root.header_params, request.headers)
-            if hv:
-                root_vals.update(hv)
-            if he:
-                root_errs.extend(he)
-    if root.cookie_params is not None:
-        cv, ce = request_params_to_args(root.cookie_params, _get_cookies_fast(request))
-        if cv:
-            root_vals.update(cv)
-        if ce:
-            root_errs.extend(ce)
-    if root_fast_body is not None:
-        fbe = _validate_fast_single_body_committed(root_fast_body, body, root_vals)
-        if fbe:
-            root_errs.extend(fbe)
-    if root.http_connection_param_name is not None:
-        root_vals[root.http_connection_param_name] = request
-    if root.request_param_name is not None and isinstance(request, Request):
-        root_vals[root.request_param_name] = request
-    elif root.websocket_param_name is not None and isinstance(request, WebSocket):
-        root_vals[root.websocket_param_name] = request
-    if root.background_tasks_param_name is not None:
-        if background_tasks is None:
-            background_tasks = BackgroundTasks()
-        root_vals[root.background_tasks_param_name] = background_tasks
-    if root.response_param_name is not None:
-        if response is None:
-            response = _create_empty_response()
-        root_vals[root.response_param_name] = response
-    if root.security_scopes_param_name is not None:
-        root_vals[root.security_scopes_param_name] = _make_security_scopes(
-            root.oauth_scopes, root.oauth_scope_str
-        )
+        if root.cookie_params is not None:
+            cv, ce = request_params_to_args(
+                root.cookie_params, _get_cookies_fast(request)
+            )
+            if cv:
+                root_vals.update(cv)
+            if ce:
+                root_errs.extend(ce)
+        if root_fast_body is not None:
+            fbe = _validate_fast_single_body_committed(root_fast_body, body, root_vals)
+            if fbe:
+                root_errs.extend(fbe)
+    if root.has_special_params:
+        if root.http_connection_param_name is not None:
+            root_vals[root.http_connection_param_name] = request
+        if root.request_param_name is not None and isinstance(request, Request):
+            root_vals[root.request_param_name] = request
+        elif root.websocket_param_name is not None and isinstance(request, WebSocket):
+            root_vals[root.websocket_param_name] = request
+        if root.background_tasks_param_name is not None:
+            if background_tasks is None:
+                background_tasks = BackgroundTasks()
+            root_vals[root.background_tasks_param_name] = background_tasks
+        if root.response_param_name is not None:
+            if response is None:
+                response = _create_empty_response()
+            root_vals[root.response_param_name] = response
+        if root.security_scopes_param_name is not None:
+            root_vals[root.security_scopes_param_name] = _make_security_scopes(
+                root.oauth_scopes, root.oauth_scope_str
+            )
     return SolvedDependency(
         values=root_vals,
         errors=root_errs,
         background_tasks=background_tasks,
         response=response,
-        dependency_cache=dependency_cache,
+        dependency_cache=dependency_cache if dependency_cache is not None else {},
     )
 
 
