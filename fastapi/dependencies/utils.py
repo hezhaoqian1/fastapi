@@ -860,6 +860,26 @@ def _snapshot_matches_function(
     return True
 
 
+def _contains_unresolved_forward_ref(annotation: Any, depth: int = 0) -> bool:
+    if depth > 8:
+        return True
+    if isinstance(annotation, (str, ForwardRef)):
+        return True
+    if isinstance(annotation, list):
+        return any(
+            _contains_unresolved_forward_ref(item, depth + 1) for item in annotation
+        )
+    origin = get_origin(annotation)
+    if origin is None:
+        return False
+    if origin is Literal:
+        return False
+    args = get_args(annotation)
+    if origin is Annotated:
+        return bool(args) and _contains_unresolved_forward_ref(args[0], depth + 1)
+    return any(_contains_unresolved_forward_ref(arg, depth + 1) for arg in args)
+
+
 def _eval_signature_from_snapshot(
     call: Callable[..., Any],
     target_fn: types.FunctionType,
@@ -898,8 +918,10 @@ def _eval_signature_from_snapshot(
                 resolved = eval(expected_ann, frozen_ns)
             except Exception:
                 return None
-            if isinstance(resolved, (str, ForwardRef)):
+            if _contains_unresolved_forward_ref(resolved):
                 return None
+            if resolved is type(None):
+                resolved = None
             typed_params.append(
                 inspect.Parameter(
                     name=param.name,
@@ -1238,28 +1260,71 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
                 signature = inspect.signature(call, annotation_format=Format.FORWARDREF)
             else:
                 signature = inspect.signature(call)
+        else:
+            if any(
+                _contains_unresolved_forward_ref(p.annotation)
+                for p in signature.parameters.values()
+            ):
+                eval_succeeded = False
+                if sys.version_info >= (3, 14):
+                    from annotationlib import Format
+
+                    signature = inspect.signature(
+                        call, annotation_format=Format.FORWARDREF
+                    )
+                else:
+                    signature = inspect.signature(call)
     else:
         signature = _get_signature(call)
     params_vals = signature.parameters.values()
+    raw_ann = target_fn.__annotations__ if target_fn is not None else None
     has_str_param = any(isinstance(p.annotation, str) for p in params_vals)
+    has_str_nonetype = (
+        eval_succeeded
+        and type(raw_ann) is dict
+        and any(
+            p.annotation is type(None) and type(raw_ann.get(p.name)) is str
+            for p in params_vals
+        )
+    )
     if (
         can_cache
         and eval_succeeded
         and signature.return_annotation is inspect.Signature.empty
         and not has_str_param
+        and not has_str_nonetype
     ):
         typed_signature = signature
-    elif can_cache and eval_succeeded and not has_str_param:
+    elif can_cache and eval_succeeded and not has_str_param and not has_str_nonetype:
         typed_signature = inspect.Signature(list(params_vals))
     else:
         unwrapped = _unwrapped_call(call)
-        globalns = getattr(unwrapped, "__globals__", {})
+        globalns = getattr(unwrapped, "__globals__", None)
+        if globalns is None:
+            globalns = (
+                getattr(target_fn, "__globals__", {})
+                if target_fn is not None
+                else (
+                    getattr(type(unwrapped).__call__, "__globals__", {})
+                    if callable(unwrapped)
+                    else {}
+                )
+            )
         typed_params = [
             inspect.Parameter(
                 name=param.name,
                 kind=param.kind,
                 default=param.default,
-                annotation=get_typed_annotation(param.annotation, globalns),
+                annotation=(
+                    None
+                    if (
+                        has_str_nonetype
+                        and param.annotation is type(None)
+                        and type(raw_ann) is dict
+                        and type(raw_ann.get(param.name)) is str
+                    )
+                    else get_typed_annotation(param.annotation, globalns)
+                ),
             )
             for param in params_vals
         ]
@@ -1333,26 +1398,60 @@ def _get_typed_signature_and_return(
                 signature = inspect.signature(call, annotation_format=Format.FORWARDREF)
             else:
                 signature = inspect.signature(call)
+        else:
+            if any(
+                _contains_unresolved_forward_ref(p.annotation)
+                for p in signature.parameters.values()
+            ) or _contains_unresolved_forward_ref(signature.return_annotation):
+                eval_succeeded = False
+                if sys.version_info >= (3, 14):
+                    from annotationlib import Format
+
+                    signature = inspect.signature(
+                        call, annotation_format=Format.FORWARDREF
+                    )
+                else:
+                    signature = inspect.signature(call)
     else:
         signature = _get_signature(call)
 
     params_vals = signature.parameters.values()
     ret_ann = signature.return_annotation
+    raw_ann = target_fn.__annotations__ if target_fn is not None else None
     custom_typed_ann = get_typed_annotation is not _DEFAULT_GET_TYPED_ANNOTATION
     has_str_param = any(isinstance(p.annotation, str) for p in params_vals)
-    has_str_ret = isinstance(ret_ann, str)
-    globalns: dict[str, Any] = (
-        getattr(_unwrapped_call(call), "__globals__", {})
-        if (custom_typed_ann or has_str_param or has_str_ret)
-        else {}
+    has_str_nonetype = (
+        eval_succeeded
+        and type(raw_ann) is dict
+        and any(
+            p.annotation is type(None) and type(raw_ann.get(p.name)) is str
+            for p in params_vals
+        )
     )
+    has_str_ret = isinstance(ret_ann, str)
+    if custom_typed_ann or has_str_param or has_str_ret:
+        unwrapped_ret = _unwrapped_call(call)
+        globalns = getattr(unwrapped_ret, "__globals__", None)
+        if globalns is None:
+            globalns = (
+                getattr(target_fn, "__globals__", {})
+                if target_fn is not None
+                else (
+                    getattr(type(unwrapped_ret).__call__, "__globals__", {})
+                    if callable(unwrapped_ret)
+                    else {}
+                )
+            )
+    else:
+        globalns = {}
     if (
         not custom_typed_ann
         and not has_str_param
+        and not has_str_nonetype
         and ret_ann is inspect.Signature.empty
     ):
         typed_signature = signature
-    elif not custom_typed_ann and not has_str_param:
+    elif not custom_typed_ann and not has_str_param and not has_str_nonetype:
         typed_signature = inspect.Signature(list(params_vals))
     else:
         typed_params = [
@@ -1360,7 +1459,16 @@ def _get_typed_signature_and_return(
                 name=param.name,
                 kind=param.kind,
                 default=param.default,
-                annotation=get_typed_annotation(param.annotation, globalns),
+                annotation=(
+                    None
+                    if (
+                        has_str_nonetype
+                        and param.annotation is type(None)
+                        and type(raw_ann) is dict
+                        and type(raw_ann.get(param.name)) is str
+                    )
+                    else get_typed_annotation(param.annotation, globalns)
+                ),
             )
             for param in params_vals
         ]
@@ -1370,6 +1478,13 @@ def _get_typed_signature_and_return(
         typed_return: Any = None
     elif has_str_ret:
         typed_return = _DEFERRED_RETURN_ANNOTATION
+    elif (
+        eval_succeeded
+        and ret_ann is type(None)
+        and type(raw_ann) is dict
+        and type(raw_ann.get("return")) is str
+    ):
+        typed_return = None
     elif custom_typed_ann:
         typed_return = get_typed_annotation(ret_ann, globalns)
     else:

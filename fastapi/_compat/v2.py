@@ -83,6 +83,29 @@ _ENCODE_DEFAULT_EXACT_PRIMITIVES: frozenset[type[Any]] = frozenset({str, int, bo
 _DEFINITIONS_REMAPPING_CLS: Any = getattr(
     _pydantic_json_schema, "_DefinitionsRemapping", None
 )
+
+
+def _json_schemas_equal(a: Any, b: Any) -> bool:
+    if a == b:
+        return True
+    ta = type(a)
+    tb = type(b)
+    if ta is dict and tb is dict:
+        if len(a) != len(b):
+            return False
+        for k, va in a.items():
+            if k not in b:
+                return False
+            if not _json_schemas_equal(va, b[k]):
+                return False
+        return True
+    if (ta is list or ta is tuple) and (tb is list or tb is tuple):
+        if len(a) != len(b):
+            return False
+        return all(_json_schemas_equal(x, y) for x, y in zip(a, b, strict=True))
+    return False
+
+
 _REMAPPING_MISSING: Any = object()
 _REMAPPING_COLLISION: Any = object()
 
@@ -330,7 +353,9 @@ class GenerateJsonSchema(_GenerateJsonSchema):
                     existing = alt_schema.get(alternative, missing)
                     if existing is missing:
                         alt_schema[alternative] = cur_schema
-                    elif existing is not collision and existing != cur_schema:
+                    elif existing is not collision and not _json_schemas_equal(
+                        existing, cur_schema
+                    ):
                         alt_schema[alternative] = collision
 
             defs_remapping: dict[DefsRef, DefsRef] = {}

@@ -1982,6 +1982,24 @@ class _SyncStreamAsyncBridge:
 
         lock = self._lock
         buf = self._buf
+        if self._started and not self._steady and not buf:
+            # Give disconnect listeners a turn on the event loop before waking
+            # the chunk-0 worker to compute chunk 1.
+            try:
+                await _yield_once()
+            except BaseException as exc_yield:
+                if isinstance(exc_yield, asyncio.CancelledError):
+                    try:
+                        await checkpoint_if_cancelled()
+                    except asyncio.CancelledError:
+                        pass
+                    else:
+                        self._raw_cancelled = True
+                await self.aclose()
+                raise
+            if self._close_requested:
+                await checkpoint_if_cancelled()
+                raise StopAsyncIteration
         need_spawn = False
         with lock:
             if not self._started:
@@ -2034,7 +2052,7 @@ class _SyncStreamAsyncBridge:
                     item = buf.popleft()
                     got_item = True
                     if len(buf) <= self._low_water:
-                        if self._producer_waiting:
+                        if self._steady and self._producer_waiting:
                             self._producer_waiting = False
                             self._space_ev.set()
                         elif (
