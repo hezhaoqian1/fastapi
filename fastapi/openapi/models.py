@@ -76,8 +76,50 @@ except ImportError:  # pragma: no cover
             return with_info_plain_validator_function(cls._validate)
 
 
+class _LazyModelSignature:
+    def __get__(self, instance: Any, owner: type[BaseModel] | None = None) -> Any:
+        if instance is not None:
+            raise AttributeError("__signature__")
+        if owner is None:
+            return self
+        if not owner.__pydantic_complete__:
+            owner.model_rebuild(raise_errors=False)
+        raw = owner.__dict__.get("__signature__")
+        if raw is None or isinstance(raw, _LazyModelSignature):
+            raise AttributeError("__signature__")
+        getter = getattr(raw, "__get__", None)
+        if getter is not None:
+            return getter(None, owner)
+        return raw
+
+
+_LAZY_MODEL_SIGNATURE = _LazyModelSignature()
+
+
+class _DeferredBaseModel(BaseModel):
+    model_config = {"defer_build": True}
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        if not cls.__pydantic_complete__ and "__signature__" not in cls.__dict__:
+            type.__setattr__(cls, "__signature__", _LAZY_MODEL_SIGNATURE)
+
+
+type.__setattr__(_DeferredBaseModel, "__signature__", _LAZY_MODEL_SIGNATURE)
+
+
 class _DeferredOpenAPIModel(BaseModelWithConfig):
     model_config = {"extra": "allow", "defer_build": True}
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        if not cls.__pydantic_complete__ and "__signature__" not in cls.__dict__:
+            type.__setattr__(cls, "__signature__", _LAZY_MODEL_SIGNATURE)
+
+
+type.__setattr__(_DeferredOpenAPIModel, "__signature__", _LAZY_MODEL_SIGNATURE)
 
 
 class Contact(_DeferredOpenAPIModel):
@@ -114,15 +156,11 @@ class Server(_DeferredOpenAPIModel):
     variables: dict[str, ServerVariable] | None = None
 
 
-class Reference(BaseModel):
-    model_config = {"defer_build": True}
-
+class Reference(_DeferredBaseModel):
     ref: str = Field(alias="$ref")
 
 
-class Discriminator(BaseModel):
-    model_config = {"defer_build": True}
-
+class Discriminator(_DeferredBaseModel):
     propertyName: str
     mapping: dict[str, str] | None = None
 
@@ -367,3 +405,8 @@ class OpenAPI(_DeferredOpenAPIModel):
     security: list[dict[str, list[str]]] | None = None
     tags: list[Tag] | None = None
     externalDocs: ExternalDocumentation | None = None
+
+
+Schema.model_rebuild()
+Operation.model_rebuild()
+Encoding.model_rebuild()

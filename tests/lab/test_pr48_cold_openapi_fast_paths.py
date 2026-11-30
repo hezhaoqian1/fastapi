@@ -116,6 +116,20 @@ is_sub_ok = issubclass(m.OpenAPI, m.BaseModelWithConfig) and issubclass(
 ref_extra = m.Reference.model_config.get("extra")
 disc_extra = m.Discriminator.model_config.get("extra")
 
+# 16-thread cold concurrent OpenAPI(**payload) first build BEFORE warming OpenAPI
+payload = {
+    "openapi": "3.1.0",
+    "info": {"title": "T", "version": "1.0", "contact": {"email": "a@example.com"}},
+    "paths": {"/x": {"get": {"responses": {"200": {"description": "ok"}}}}},
+}
+barrier = threading.Barrier(16)
+def _build():
+    barrier.wait()
+    return m.OpenAPI(**payload).info.title
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+    titles = [f.result() for f in [pool.submit(_build) for _ in range(16)]]
+
 # Instantiate & validate recursive/forward-ref models directly
 s = m.Schema.model_validate({
     "type": "object",
@@ -131,20 +145,6 @@ op = m.Operation.model_validate({
     "callbacks": {"onEvent": {"{$request.body#/url}": {"post": {"responses": {"200": {"description": "ok"}}}}}},
 })
 ta_schema = TypeAdapter(m.OpenAPI).json_schema()
-
-# 16-thread concurrent OpenAPI(**payload) first build
-payload = {
-    "openapi": "3.1.0",
-    "info": {"title": "T", "version": "1.0", "contact": {"email": "a@example.com"}},
-    "paths": {"/x": {"get": {"responses": {"200": {"description": "ok"}}}}},
-}
-barrier = threading.Barrier(16)
-def _build():
-    barrier.wait()
-    return m.OpenAPI(**payload).info.title
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-    titles = [f.result() for f in [pool.submit(_build) for _ in range(16)]]
 
 print(json.dumps({
     "pre_complete": pre_complete,
@@ -167,7 +167,13 @@ print(json.dumps({
     )
     res = json.loads(cp.stdout.strip().splitlines()[-1])
     pre = res["pre_complete"]
-    assert all(v is False for v in pre.values()), f"Eagerly built models: {pre}"
+    eager_fwd_ref_models = {"Schema", "Encoding", "Operation"}
+    assert all(pre[name] is True for name in eager_fwd_ref_models), (
+        f"Forward-ref models must be rebuilt: {pre}"
+    )
+    assert all(
+        pre[name] is False for name in pre if name not in eager_fwd_ref_models
+    ), f"Unexpected eagerly built models: {pre}"
     assert res["is_sub_ok"] is True
     assert res["ref_extra"] is None
     assert res["disc_extra"] is None

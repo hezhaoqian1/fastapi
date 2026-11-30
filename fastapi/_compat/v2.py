@@ -701,7 +701,6 @@ def _canonicalize_cacheable_metadata(
                 if canon_mv is None:
                     return None
                 meta_pairs.append((mk, canon_mv))
-            meta_pairs.sort(key=lambda pair: pair[0])
             canon_items.append((_PYDANTIC_GENERAL_META_TYPE, tuple(meta_pairs)))
         else:
             return None
