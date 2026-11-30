@@ -631,8 +631,16 @@ def _get_security_scheme(*, dependant: Dependant) -> SecurityBase:
     return unwrapped
 
 
+_DEFAULT_IS_GENERATOR_FUNCTION: Any = inspect.isgeneratorfunction
+_DEFAULT_IS_ASYNC_GEN_FUNCTION: Any = inspect.isasyncgenfunction
+_DEFAULT_IS_COROUTINE_FUNCTION: Any = iscoroutinefunction
+
+
 def _is_gen_callable_uncached(call: Callable[..., Any]) -> bool:
-    if type(call) is types.FunctionType:
+    if (
+        type(call) is types.FunctionType
+        and inspect.isgeneratorfunction is _DEFAULT_IS_GENERATOR_FUNCTION
+    ):
         if call.__code__.co_flags & _CO_GENERATOR:
             return True
         d = call.__dict__
@@ -669,7 +677,10 @@ def _is_gen_callable(call: Callable[..., Any] | None) -> bool:
 
 
 def _is_async_gen_callable_uncached(call: Callable[..., Any]) -> bool:
-    if type(call) is types.FunctionType:
+    if (
+        type(call) is types.FunctionType
+        and inspect.isasyncgenfunction is _DEFAULT_IS_ASYNC_GEN_FUNCTION
+    ):
         if call.__code__.co_flags & _CO_ASYNC_GENERATOR:
             return True
         d = call.__dict__
@@ -708,7 +719,10 @@ def _is_async_gen_callable(call: Callable[..., Any] | None) -> bool:
 
 
 def _is_coroutine_callable_uncached(call: Callable[..., Any]) -> bool:
-    if type(call) is types.FunctionType:
+    if (
+        type(call) is types.FunctionType
+        and iscoroutinefunction is _DEFAULT_IS_COROUTINE_FUNCTION
+    ):
         flags = call.__code__.co_flags
         if flags & _CO_COROUTINE:
             return True

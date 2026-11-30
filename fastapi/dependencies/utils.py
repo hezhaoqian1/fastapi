@@ -399,17 +399,186 @@ def get_flat_params(dependant: Dependant) -> list[ModelField]:
 
 
 _SIG_CACHE_MISSING: Any = object()
+_DEFERRED_RETURN_ANNOTATION: Any = object()
 _SIG_CACHE_MAXSIZE = 2048
 _SIG_SAFE_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset(
     {int, str, float, bool, bytes, complex}
 )
 _DEFAULT_INSPECT_SIGNATURE: Any = inspect.signature
+_SAFE_ANNOTATION_CALL_FACTORIES: frozenset[Any] | None = None
+_DEPENDS_ALLOWED_DICT_KEYS: frozenset[str] = frozenset(
+    {"dependency", "use_cache", "scope", "scopes", "max_concurrency", "_concurrency"}
+)
+_FIELD_INFO_EXTRA_ATTRS: tuple[str, ...] = (
+    "json_schema_extra",
+    "examples",
+    "openapi_examples",
+    "field_title_generator",
+    "exclude_if",
+    "discriminator",
+    "validation_alias",
+    "serialization_alias",
+    "alias",
+    "title",
+    "description",
+    "deprecated",
+)
+
+
+def _get_safe_annotation_call_factories() -> frozenset[Any]:
+    global _SAFE_ANNOTATION_CALL_FACTORIES
+    factories = _SAFE_ANNOTATION_CALL_FACTORIES
+    if factories is not None:
+        return factories
+    import annotated_types
+    from annotated_doc import Doc
+    from fastapi import param_functions
+    from pydantic import Field
+
+    factories = frozenset(
+        {
+            params.Depends,
+            params.Security,
+            params.Query,
+            params.Path,
+            params.Header,
+            params.Cookie,
+            params.Body,
+            params.Form,
+            params.File,
+            param_functions.Depends,
+            param_functions.Security,
+            param_functions.Query,
+            param_functions.Path,
+            param_functions.Header,
+            param_functions.Cookie,
+            param_functions.Body,
+            param_functions.Form,
+            param_functions.File,
+            Field,
+            Doc,
+            annotated_types.Gt,
+            annotated_types.Ge,
+            annotated_types.Lt,
+            annotated_types.Le,
+            annotated_types.Interval,
+            annotated_types.MultipleOf,
+            annotated_types.MinLen,
+            annotated_types.MaxLen,
+            annotated_types.Len,
+            annotated_types.Timezone,
+        }
+    )
+    _SAFE_ANNOTATION_CALL_FACTORIES = factories
+    return factories
+
+
+def _is_module_reachable_type(cls: type[Any]) -> bool:
+    mod_name = getattr(cls, "__module__", None)
+    if mod_name == "builtins":
+        return True
+    qualname = getattr(cls, "__qualname__", "<locals>")
+    if not mod_name or "<locals>" in qualname:
+        return False
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        return False
+    cur: Any = mod
+    for part in qualname.split("."):
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return False
+    return cur is cls
+
+
+def _is_module_reachable_function(fn: types.FunctionType) -> bool:
+    if fn.__closure__ is not None:
+        return False
+    qualname = fn.__qualname__
+    mod_name = fn.__module__
+    if not mod_name or "<locals>" in qualname:
+        return False
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        return False
+    cur: Any = mod
+    for part in qualname.split("."):
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return False
+    return cur is fn
+
+
+def _is_safe_primitive_or_container(obj: Any, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+    if (
+        obj is None
+        or obj is _SIG_CACHE_MISSING
+        or obj is inspect.Parameter.empty
+        or obj is Undefined
+        or type(obj) in _SIG_SAFE_PRIMITIVE_TYPES
+    ):
+        return True
+    if isinstance(obj, Enum):
+        return _is_module_reachable_type(type(obj)) and _is_safe_primitive_or_container(
+            obj.value, depth + 1
+        )
+    if (
+        type(obj).__name__ == "DefaultPlaceholder"
+        and type(obj).__module__ == "fastapi.datastructures"
+    ):
+        return _is_safe_primitive_or_container(obj.value, depth + 1)
+    if type(obj) is tuple or type(obj) is list:
+        return len(obj) <= 32 and all(
+            _is_safe_primitive_or_container(x, depth + 1) for x in obj
+        )
+    if type(obj) is dict:
+        return len(obj) <= 32 and all(
+            type(k) in _SIG_SAFE_PRIMITIVE_TYPES
+            and _is_safe_primitive_or_container(v, depth + 1)
+            for k, v in obj.items()
+        )
+    return False
+
+
+def _is_safe_annotated_types_meta(obj: Any) -> bool:
+    obj_cls = type(obj)
+    if obj_cls.__name__ == "Predicate" or not _is_module_reachable_type(obj_cls):
+        return False
+    obj_dict = getattr(obj, "__dict__", None)
+    if obj_dict:
+        for v in obj_dict.values():
+            if not (
+                v is None
+                or type(v) in _SIG_SAFE_PRIMITIVE_TYPES
+                or type(v).__module__ in ("decimal", "datetime")
+            ):
+                return False
+    for base in obj_cls.__mro__:
+        slots = base.__dict__.get("__slots__")
+        if not slots:
+            continue
+        slot_names = (slots,) if isinstance(slots, str) else slots
+        for slot in slot_names:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            v = getattr(obj, slot, None)
+            if not (
+                v is None
+                or type(v) in _SIG_SAFE_PRIMITIVE_TYPES
+                or type(v).__module__ in ("decimal", "datetime")
+            ):
+                return False
+    return True
 
 
 def _is_safe_sig_cache_obj(
     obj: Any,
     target_fn: types.FunctionType,
     depth: int = 0,
+    *,
+    allow_mutable_containers: bool = False,
 ) -> bool:
     if depth > 6:
         return False
@@ -419,68 +588,213 @@ def _is_safe_sig_cache_obj(
         obj is None
         or obj is _SIG_CACHE_MISSING
         or obj is inspect.Parameter.empty
+        or obj is Undefined
         or type(obj) in _SIG_SAFE_PRIMITIVE_TYPES
     ):
         return True
-    if isinstance(obj, Enum) or isinstance(obj, types.ModuleType):
+    if isinstance(obj, types.ModuleType):
         return True
+    if isinstance(obj, Enum):
+        return _is_module_reachable_type(type(obj)) and _is_safe_sig_cache_obj(
+            obj.value, target_fn, depth + 1, allow_mutable_containers=False
+        )
     if isinstance(obj, type):
-        return "<locals>" not in getattr(obj, "__qualname__", "<locals>")
+        return _is_module_reachable_type(obj)
     if type(obj) is types.FunctionType:
-        return obj.__closure__ is None and "<locals>" not in obj.__qualname__
+        return _is_module_reachable_function(obj)
     if isinstance(obj, params.Depends):
+        if not _is_module_reachable_type(type(obj)):
+            return False
+        inst_dict = getattr(obj, "__dict__", None)
+        if inst_dict is not None and not set(inst_dict).issubset(
+            _DEPENDS_ALLOWED_DICT_KEYS
+        ):
+            return False
+        if getattr(obj, "_concurrency", None) is not None:
+            return False
+        scopes = getattr(obj, "scopes", None)
+        if scopes is not None and not (
+            isinstance(scopes, (list, tuple)) and all(type(s) is str for s in scopes)
+        ):
+            return False
         return obj.dependency is None or _is_safe_sig_cache_obj(
-            obj.dependency, target_fn, depth + 1
+            obj.dependency, target_fn, depth + 1, allow_mutable_containers=False
         )
     if isinstance(obj, FieldInfo):
-        return (
-            obj.default_factory is None
-            and _is_safe_sig_cache_obj(obj.default, target_fn, depth + 1)
-            and all(
-                _is_safe_sig_cache_obj(m, target_fn, depth + 1) for m in obj.metadata
+        if not _is_module_reachable_type(type(obj)):
+            return False
+        if obj.default_factory is not None:
+            return False
+        if not _is_safe_sig_cache_obj(
+            obj.default, target_fn, depth + 1, allow_mutable_containers=True
+        ):
+            return False
+        if not all(
+            _is_safe_sig_cache_obj(
+                m, target_fn, depth + 1, allow_mutable_containers=True
             )
-        )
+            for m in obj.metadata
+        ):
+            return False
+        for attr_name in _FIELD_INFO_EXTRA_ATTRS:
+            val = getattr(obj, attr_name, None)
+            if val is not None and not _is_safe_primitive_or_container(val, depth + 1):
+                return False
+        obj_dict = getattr(obj, "__dict__", None)
+        if obj_dict:
+            for k, v in obj_dict.items():
+                if k in ("default", "default_factory", "metadata", "_attributes_set"):
+                    continue
+                if k in _FIELD_INFO_EXTRA_ATTRS:
+                    continue
+                if v is not None and not _is_safe_primitive_or_container(v, depth + 1):
+                    return False
+        return True
     if isinstance(obj, SecurityBase):
-        return "<locals>" not in getattr(type(obj), "__qualname__", "<locals>")
-    if isinstance(obj, (tuple, list)):
+        if not _is_module_reachable_type(type(obj)):
+            return False
+        inst_dict = getattr(obj, "__dict__", None)
+        if inst_dict is None:
+            return False
+        for k, v in inst_dict.items():
+            if (
+                k == "model"
+                and type(v).__module__ == "fastapi.openapi._security_models"
+            ):
+                continue
+            if not _is_safe_sig_cache_obj(
+                v, target_fn, depth + 1, allow_mutable_containers=False
+            ):
+                return False
+        return True
+    if type(obj) is tuple:
         return len(obj) <= 32 and all(
-            _is_safe_sig_cache_obj(x, target_fn, depth + 1) for x in obj
+            _is_safe_sig_cache_obj(
+                x,
+                target_fn,
+                depth + 1,
+                allow_mutable_containers=allow_mutable_containers,
+            )
+            for x in obj
         )
+    if allow_mutable_containers and (type(obj) is list or type(obj) is dict):
+        return _is_safe_primitive_or_container(obj, depth + 1)
     obj_cls = type(obj)
     obj_mod = getattr(obj_cls, "__module__", "")
-    if obj_mod in ("typing", "typing_extensions"):
-        origin = get_origin(obj)
-        if origin is not None:
-            return (
-                _is_safe_sig_cache_obj(origin, target_fn, depth + 1)
-                and all(
-                    _is_safe_sig_cache_obj(a, target_fn, depth + 1)
-                    for a in get_args(obj)
-                )
-                and all(
-                    _is_safe_sig_cache_obj(m, target_fn, depth + 1)
-                    for m in getattr(obj, "__metadata__", ())
-                )
-            )
-        return True
     origin = get_origin(obj)
     if origin is not None:
         return (
-            _is_safe_sig_cache_obj(origin, target_fn, depth + 1)
-            and all(
-                _is_safe_sig_cache_obj(a, target_fn, depth + 1) for a in get_args(obj)
+            _is_safe_sig_cache_obj(
+                origin, target_fn, depth + 1, allow_mutable_containers=False
             )
             and all(
-                _is_safe_sig_cache_obj(m, target_fn, depth + 1)
+                _is_safe_sig_cache_obj(
+                    a, target_fn, depth + 1, allow_mutable_containers=False
+                )
+                for a in get_args(obj)
+            )
+            and all(
+                _is_safe_sig_cache_obj(
+                    m, target_fn, depth + 1, allow_mutable_containers=False
+                )
                 for m in getattr(obj, "__metadata__", ())
             )
         )
-    if obj_mod.startswith(("annotated_types", "pydantic", "fastapi.")) and (
-        "<locals>" not in getattr(obj_cls, "__qualname__", "<locals>")
+    if obj_mod in ("typing", "typing_extensions"):
+        return obj is Any or any(
+            b.__name__ in ("_SpecialForm", "_AnyMeta") for b in obj_cls.__mro__
+        )
+    if obj_mod == "annotated_types" or obj_mod.startswith("annotated_types."):
+        return _is_safe_annotated_types_meta(obj)
+    if (
+        obj_mod == "annotated_doc"
+        and obj_cls.__name__ == "Doc"
+        and _is_module_reachable_type(obj_cls)
     ):
-        return True
+        return type(getattr(obj, "documentation", None)) is str
     return False
 
+
+def _extract_safe_str_annotation_names(
+    expr: str,
+    g: dict[str, Any],
+    b_dict: dict[str, Any],
+) -> set[str] | None:
+    if "." in expr:
+        return None
+    import ast
+
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+    names: set[str] = set()
+    factories: frozenset[Any] | None = None
+    stack: list[ast.AST] = [tree.body]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > 64:
+            return None
+        node = stack.pop()
+        if isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Load):
+                return None
+            names.add(node.id)
+        elif isinstance(node, ast.Constant):
+            continue
+        elif isinstance(node, ast.Subscript):
+            stack.append(node.value)
+            stack.append(node.slice)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            stack.extend(node.elts)
+        elif isinstance(node, ast.BinOp):
+            if not isinstance(node.op, ast.BitOr):
+                return None
+            stack.append(node.left)
+            stack.append(node.right)
+        elif isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.UAdd, ast.USub)):
+                return None
+            stack.append(node.operand)
+        elif isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                return None
+            func_name = node.func.id
+            callee = g.get(func_name, _SIG_CACHE_MISSING)
+            if callee is _SIG_CACHE_MISSING:
+                callee = b_dict.get(func_name, _SIG_CACHE_MISSING)
+            if factories is None:
+                factories = _get_safe_annotation_call_factories()
+            try:
+                is_allowed = callee in factories
+            except TypeError:
+                is_allowed = False
+            if not is_allowed:
+                return None
+            names.add(func_name)
+            for arg in node.args:
+                if isinstance(arg, ast.Starred):
+                    return None
+                stack.append(arg)
+            for kw in node.keywords:
+                if kw.arg is None:
+                    return None
+                stack.append(kw.value)
+        else:
+            return None
+    return names
+
+
+_TypedSigSnapshot = tuple[
+    types.CodeType,
+    tuple[Any, ...] | None,
+    tuple[tuple[str, Any], ...] | None,
+    tuple[tuple[str, Any], ...] | None,
+    tuple[tuple[str, Any], ...],
+    tuple[tuple[str, Any], ...],
+    bool,
+]
 
 _TypedSigCacheEntry = tuple[
     _KeyedWeakRef,
@@ -490,7 +804,113 @@ _TypedSigCacheEntry = tuple[
     tuple[tuple[str, Any], ...] | None,
     tuple[tuple[str, Any], ...] | None,
     tuple[tuple[str, Any], ...],
+    tuple[tuple[str, Any], ...],
 ]
+
+
+def _snapshot_matches_function(
+    target_fn: types.FunctionType,
+    snap_code: types.CodeType,
+    snap_defaults: tuple[Any, ...] | None,
+    snap_kwdefaults: tuple[tuple[str, Any], ...] | None,
+    snap_ann: tuple[tuple[str, Any], ...] | None,
+    snap_globals: tuple[tuple[str, Any], ...],
+    snap_builtins: tuple[tuple[str, Any], ...],
+) -> bool:
+    if target_fn.__code__ is not snap_code:
+        return False
+    if target_fn.__defaults__ is not snap_defaults:
+        return False
+    kw = target_fn.__kwdefaults__
+    if snap_kwdefaults is None:
+        if kw is not None:
+            return False
+    elif (
+        kw is None
+        or len(kw) != len(snap_kwdefaults)
+        or any(kw.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_kwdefaults)
+    ):
+        return False
+    ann = target_fn.__annotations__
+    if type(ann) is not dict:
+        return False
+    if snap_ann is None:
+        if ann:
+            return False
+    elif len(ann) != len(snap_ann) or any(
+        ann.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_ann
+    ):
+        return False
+    if snap_globals or snap_builtins:
+        g = target_fn.__globals__
+        if type(g) is not dict:
+            return False
+        if snap_globals and any(
+            g.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_globals
+        ):
+            return False
+        if snap_builtins:
+            raw_b = getattr(target_fn, "__builtins__", None)
+            b_dict = raw_b if type(raw_b) is dict else getattr(raw_b, "__dict__", None)
+            if type(b_dict) is not dict or any(
+                k in g or b_dict.get(k, _SIG_CACHE_MISSING) is not v
+                for k, v in snap_builtins
+            ):
+                return False
+    return True
+
+
+def _eval_signature_from_snapshot(
+    call: Callable[..., Any],
+    target_fn: types.FunctionType,
+    pre_snap: _TypedSigSnapshot,
+) -> inspect.Signature | None:
+    (
+        snap_code,
+        snap_defaults,
+        snap_kwdefaults,
+        snap_ann,
+        snap_globals,
+        snap_builtins,
+        _has_str_param_ann,
+    ) = pre_snap
+    raw_sig = inspect.signature(call)
+    # Ensure structural attributes did not change during inspect.signature(call)
+    if (
+        target_fn.__code__ is not snap_code
+        or target_fn.__defaults__ is not snap_defaults
+    ):
+        return None
+    ann_map = dict(snap_ann) if snap_ann is not None else {}
+    frozen_ns: dict[str, Any] = {
+        k: v for k, v in snap_globals if v is not _SIG_CACHE_MISSING
+    }
+    frozen_ns["__builtins__"] = {
+        k: v for k, v in snap_builtins if v is not _SIG_CACHE_MISSING
+    }
+    typed_params: list[inspect.Parameter] = []
+    for param in raw_sig.parameters.values():
+        expected_ann = ann_map.get(param.name, inspect.Parameter.empty)
+        if param.annotation is not expected_ann:
+            return None
+        if type(expected_ann) is str:
+            try:
+                resolved = eval(expected_ann, frozen_ns)
+            except Exception:
+                return None
+            if isinstance(resolved, (str, ForwardRef)):
+                return None
+            typed_params.append(
+                inspect.Parameter(
+                    name=param.name,
+                    kind=param.kind,
+                    default=param.default,
+                    annotation=resolved,
+                )
+            )
+        else:
+            typed_params.append(param)
+    return inspect.Signature(typed_params)
 
 
 class _TypedSignatureCache:
@@ -541,48 +961,25 @@ class _TypedSignatureCache:
                 snap_kwdefaults,
                 snap_ann,
                 snap_globals,
+                snap_builtins,
             ) = entry
-            if ref() is not target_fn or target_fn.__code__ is not snap_code:
+            if ref() is not target_fn:
                 return None
-            if target_fn.__defaults__ is not snap_defaults:
-                return None
-            kw = target_fn.__kwdefaults__
-            if snap_kwdefaults is None:
-                if kw is not None:
-                    return None
-            elif (
-                kw is None
-                or len(kw) != len(snap_kwdefaults)
-                or any(
-                    kw.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_kwdefaults
-                )
+            if not _snapshot_matches_function(
+                target_fn,
+                snap_code,
+                snap_defaults,
+                snap_kwdefaults,
+                snap_ann,
+                snap_globals,
+                snap_builtins,
             ):
                 return None
-            ann = target_fn.__annotations__
-            if type(ann) is not dict:
-                return None
-            if snap_ann is None:
-                if ann:
-                    return None
-            elif len(ann) != len(snap_ann) or any(
-                ann.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_ann
-            ):
-                return None
-            if snap_globals:
-                g = target_fn.__globals__
-                if type(g) is not dict or any(
-                    g.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_globals
-                ):
-                    return None
             del cache[key]
             cache[key] = entry
             return sig
 
-    def put(
-        self,
-        target_fn: types.FunctionType,
-        sig: inspect.Signature,
-    ) -> None:
+    def prepare_put(self, target_fn: types.FunctionType) -> _TypedSigSnapshot | None:
         key = id(target_fn)
         if self._admit_on_second:
             seen = self._seen
@@ -591,56 +988,105 @@ class _TypedSignatureCache:
                     seen[key] = None
                     if len(seen) > 512:
                         seen.pop(next(iter(seen)), None)
-                    return
-                seen.pop(key, None)
+                    return None
         ann = target_fn.__annotations__
         if type(ann) is not dict:
-            return
+            return None
         g = target_fn.__globals__
         if type(g) is not dict:
-            return
+            return None
+        raw_b = getattr(target_fn, "__builtins__", None)
+        b_dict = raw_b if type(raw_b) is dict else getattr(raw_b, "__dict__", None)
+        if type(b_dict) is not dict:
+            return None
         str_names: set[str] = set()
+        has_str_param_ann = False
         for k, v in ann.items():
             if k == "return":
                 continue
             if type(v) is str:
-                if "." in v:
-                    return
-                try:
-                    code_obj = compile(v, "<annotation>", "eval")
-                except SyntaxError:
-                    return
-                str_names.update(code_obj.co_names)
-        snap_globals: tuple[tuple[str, Any], ...] = (
-            tuple((name, g.get(name, _SIG_CACHE_MISSING)) for name in sorted(str_names))
-            if str_names
-            else ()
-        )
+                has_str_param_ann = True
+                extracted = _extract_safe_str_annotation_names(v, g, b_dict)
+                if extracted is None:
+                    return None
+                str_names.update(extracted)
+        globals_items: list[tuple[str, Any]] = []
+        builtins_items: list[tuple[str, Any]] = []
+        for name in sorted(str_names):
+            gv = g.get(name, _SIG_CACHE_MISSING)
+            if gv is _SIG_CACHE_MISSING:
+                bv = b_dict.get(name, _SIG_CACHE_MISSING)
+                if not _is_safe_sig_cache_obj(
+                    bv, target_fn, allow_mutable_containers=False
+                ):
+                    return None
+                builtins_items.append((name, bv))
+            else:
+                if not _is_safe_sig_cache_obj(
+                    gv, target_fn, allow_mutable_containers=False
+                ):
+                    return None
+                globals_items.append((name, gv))
+        snap_globals = tuple(globals_items)
+        snap_builtins = tuple(builtins_items)
+        snap_code = target_fn.__code__
         snap_defaults = target_fn.__defaults__
         kw = target_fn.__kwdefaults__
         snap_kwdefaults = tuple(kw.items()) if kw is not None else None
         snap_ann = tuple(ann.items()) if ann else None
-        # Verify zero strong reference paths back to target_fn or ephemeral locals
-        for _, gv in snap_globals:
-            if not _is_safe_sig_cache_obj(gv, target_fn):
-                return
         if snap_defaults is not None and not _is_safe_sig_cache_obj(
-            snap_defaults, target_fn
+            snap_defaults, target_fn, allow_mutable_containers=False
         ):
-            return
+            return None
         if snap_kwdefaults is not None and any(
-            not _is_safe_sig_cache_obj(v, target_fn) for _, v in snap_kwdefaults
+            not _is_safe_sig_cache_obj(v, target_fn, allow_mutable_containers=False)
+            for _, v in snap_kwdefaults
         ):
-            return
+            return None
         if snap_ann is not None and any(
-            not _is_safe_sig_cache_obj(v, target_fn) for _, v in snap_ann
+            not _is_safe_sig_cache_obj(v, target_fn, allow_mutable_containers=False)
+            for _, v in snap_ann
         ):
-            return
+            return None
+        return (
+            snap_code,
+            snap_defaults,
+            snap_kwdefaults,
+            snap_ann,
+            snap_globals,
+            snap_builtins,
+            has_str_param_ann,
+        )
+
+    def commit_put(
+        self,
+        target_fn: types.FunctionType,
+        pre_snap: _TypedSigSnapshot,
+        sig: inspect.Signature,
+    ) -> None:
+        (
+            snap_code,
+            snap_defaults,
+            snap_kwdefaults,
+            snap_ann,
+            snap_globals,
+            snap_builtins,
+            has_str_param_ann,
+        ) = pre_snap
+        if not has_str_param_ann:
+            ann_map = dict(snap_ann) if snap_ann is not None else {}
+            for p in sig.parameters.values():
+                expected_ann = ann_map.get(p.name, inspect.Parameter.empty)
+                if p.annotation is not expected_ann:
+                    return
         for p in sig.parameters.values():
             if not _is_safe_sig_cache_obj(
-                p.default, target_fn
-            ) or not _is_safe_sig_cache_obj(p.annotation, target_fn):
+                p.default, target_fn, allow_mutable_containers=False
+            ) or not _is_safe_sig_cache_obj(
+                p.annotation, target_fn, allow_mutable_containers=False
+            ):
                 return
+        key = id(target_fn)
         try:
             ref = _KeyedWeakRef(target_fn, key, self._evict_ref)
         except TypeError:
@@ -648,14 +1094,27 @@ class _TypedSignatureCache:
         entry: _TypedSigCacheEntry = (
             ref,
             sig,
-            target_fn.__code__,
+            snap_code,
             snap_defaults,
             snap_kwdefaults,
             snap_ann,
             snap_globals,
+            snap_builtins,
         )
         cache = self._cache
         with self._lock:
+            if not _snapshot_matches_function(
+                target_fn,
+                snap_code,
+                snap_defaults,
+                snap_kwdefaults,
+                snap_ann,
+                snap_globals,
+                snap_builtins,
+            ):
+                return
+            if self._admit_on_second:
+                self._seen.pop(key, None)
             if key in cache:
                 del cache[key]
             cache[key] = entry
@@ -691,7 +1150,15 @@ def _resolve_cacheable_sig_target(
             has_sig_or_wrapped = False
             for base in cls.__mro__:
                 base_dict = base.__dict__
-                if "__signature__" in base_dict or "__wrapped__" in base_dict:
+                if (
+                    "__signature__" in base_dict
+                    or "__wrapped__" in base_dict
+                    or "__getattr__" in base_dict
+                    or (
+                        "__getattribute__" in base_dict
+                        and base_dict["__getattribute__"] is not object.__getattribute__
+                    )
+                ):
                     has_sig_or_wrapped = True
                     break
                 if dunder_call is None and "__call__" in base_dict:
@@ -740,12 +1207,25 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
     )
     target_fn: types.FunctionType | None = None
     sig_cache: _TypedSignatureCache | None = None
+    pre_snap: _TypedSigSnapshot | None = None
     if can_cache:
         target_fn, sig_cache = _resolve_cacheable_sig_target(call)
         if target_fn is not None and sig_cache is not None:
             cached = sig_cache.get(target_fn)
             if cached is not None:
                 return cached
+            pre_snap = sig_cache.prepare_put(target_fn)
+    if (
+        pre_snap is not None
+        and pre_snap[6]
+        and target_fn is not None
+        and sig_cache is not None
+    ):
+        frozen_sig = _eval_signature_from_snapshot(call, target_fn, pre_snap)
+        if frozen_sig is not None:
+            sig_cache.commit_put(target_fn, pre_snap, frozen_sig)
+            return frozen_sig
+        pre_snap = None
     eval_succeeded = True
     if can_cache and target_fn is not None:
         try:
@@ -761,18 +1241,15 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
     else:
         signature = _get_signature(call)
     params_vals = signature.parameters.values()
+    has_str_param = any(isinstance(p.annotation, str) for p in params_vals)
     if (
         can_cache
         and eval_succeeded
         and signature.return_annotation is inspect.Signature.empty
-        and not any(isinstance(p.annotation, str) for p in params_vals)
+        and not has_str_param
     ):
         typed_signature = signature
-    elif (
-        can_cache
-        and eval_succeeded
-        and not any(isinstance(p.annotation, str) for p in params_vals)
-    ):
+    elif can_cache and eval_succeeded and not has_str_param:
         typed_signature = inspect.Signature(list(params_vals))
     else:
         unwrapped = _unwrapped_call(call)
@@ -787,8 +1264,15 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
             for param in params_vals
         ]
         typed_signature = inspect.Signature(typed_params)
-    if can_cache and eval_succeeded and target_fn is not None and sig_cache is not None:
-        sig_cache.put(target_fn, typed_signature)
+    if (
+        can_cache
+        and eval_succeeded
+        and not has_str_param
+        and pre_snap is not None
+        and target_fn is not None
+        and sig_cache is not None
+    ):
+        sig_cache.commit_put(target_fn, pre_snap, typed_signature)
     return typed_signature
 
 
@@ -832,9 +1316,12 @@ def _get_typed_signature_and_return(
     )
     target_fn: types.FunctionType | None = None
     sig_cache: _TypedSignatureCache | None = None
+    pre_snap: _TypedSigSnapshot | None = None
     eval_succeeded = True
     if can_cache:
         target_fn, sig_cache = _resolve_cacheable_sig_target(call)
+        if target_fn is not None and sig_cache is not None:
+            pre_snap = sig_cache.prepare_put(target_fn)
     if can_cache and target_fn is not None:
         try:
             signature = inspect.signature(call, eval_str=True)
@@ -881,13 +1368,23 @@ def _get_typed_signature_and_return(
 
     if ret_ann is inspect.Signature.empty:
         typed_return: Any = None
-    elif custom_typed_ann or has_str_ret:
+    elif has_str_ret:
+        typed_return = _DEFERRED_RETURN_ANNOTATION
+    elif custom_typed_ann:
         typed_return = get_typed_annotation(ret_ann, globalns)
     else:
         typed_return = ret_ann
 
-    if can_cache and eval_succeeded and target_fn is not None and sig_cache is not None:
-        sig_cache.put(target_fn, typed_signature)
+    if (
+        can_cache
+        and eval_succeeded
+        and not has_str_param
+        and pre_snap is not None
+        and not pre_snap[6]
+        and target_fn is not None
+        and sig_cache is not None
+    ):
+        sig_cache.commit_put(target_fn, pre_snap, typed_signature)
     return typed_signature, typed_return
 
 

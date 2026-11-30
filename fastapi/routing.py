@@ -79,6 +79,7 @@ from fastapi.dependencies.models import (
     _ScopeTrackedList,
 )
 from fastapi.dependencies.utils import (
+    _DEFERRED_RETURN_ANNOTATION,
     SolvedDependency,
     _CompiledSolvePlan,
     _DependantBuildCache,
@@ -4442,7 +4443,9 @@ def _populate_api_route_state(
 
     route_cls: Any = type(route)
     use_direct_dict = (
-        route_cls is APIRoute and APIRoute.__setattr__ is _DEFAULT_API_ROUTE_SETATTR
+        route_cls is APIRoute
+        and APIRoute.__setattr__ is _DEFAULT_API_ROUTE_SETATTR
+        and "_route_initialized" not in route.__dict__
     )
     if use_direct_dict:
         d = route.__dict__
@@ -4573,7 +4576,10 @@ def _populate_api_route_state(
     is_json_stream = is_generator and isinstance(response_class, DefaultPlaceholder)
     final_stream_item_type = stream_item_type
     if isinstance(response_model, DefaultPlaceholder):
-        if out_return_annotation:
+        if (
+            out_return_annotation
+            and out_return_annotation[0] is not _DEFERRED_RETURN_ANNOTATION
+        ):
             return_annotation = out_return_annotation[0]
         else:
             return_annotation = get_typed_return_annotation(endpoint)
@@ -4643,6 +4649,59 @@ def _populate_api_route_state(
         route.response_model = response_model
         route.response_field = route_response_field
         route.stream_item_field = route_stream_item_field
+
+
+def _build_default_api_route_app(route: "APIRoute") -> ASGIApp:
+    target = cast(_APIRouteLike, route)
+    effective_context = _effective_route_context_var.get()
+    if effective_context is not None and effective_context.original_route is route:
+        target = cast(_APIRouteLike, effective_context)
+    handler = _DEFAULT_GET_REQUEST_HANDLER(
+        dependant=target.dependant,
+        body_field=target.body_field,
+        status_code=target.status_code,
+        response_class=target.response_class,
+        response_field=target.response_field,
+        response_model_include=target.response_model_include,
+        response_model_exclude=target.response_model_exclude,
+        response_model_by_alias=target.response_model_by_alias,
+        response_model_exclude_unset=target.response_model_exclude_unset,
+        response_model_exclude_defaults=target.response_model_exclude_defaults,
+        response_model_exclude_none=target.response_model_exclude_none,
+        dependency_overrides_provider=target.dependency_overrides_provider,
+        embed_body_fields=target._embed_body_fields,
+        strict_content_type=target.strict_content_type,
+        form_limits=route.form_limits,
+        stream_item_field=target.stream_item_field,
+        is_json_stream=target.is_json_stream,
+    )
+    return _DEFAULT_WRAP_APP_WITH_BODY_LIMIT(
+        _DEFAULT_REQUEST_RESPONSE(handler), route.max_body_size
+    )
+
+
+class _LazyAPIRouteApp:
+    __slots__ = ()
+
+    def __get__(
+        self, instance: "APIRoute | None", owner: type["APIRoute"] | None = None
+    ) -> Any:
+        if instance is None:
+            return self
+        inst_dict = instance.__dict__
+        if "app" in inst_dict:
+            return inst_dict["app"]
+        with _effective_app_build_lock:
+            if "app" in inst_dict:
+                return inst_dict["app"]
+            if type(instance) is APIRoute and "get_route_handler" not in inst_dict:
+                built = _build_default_api_route_app(instance)
+            else:
+                built = wrap_app_with_body_limit(
+                    request_response(instance.get_route_handler()),
+                    instance.max_body_size,
+                )
+            return inst_dict.setdefault("app", built)
 
 
 class APIRoute(routing.Route):
@@ -4720,6 +4779,7 @@ class APIRoute(routing.Route):
         if (
             type(self) is APIRoute
             and APIRoute.__setattr__ is _DEFAULT_API_ROUTE_SETATTR
+            and "_route_initialized" not in self.__dict__
         ):
             self.__dict__["form_limits"] = validated_limits
         else:
@@ -4765,17 +4825,14 @@ class APIRoute(routing.Route):
             self.app = wrap_app_with_body_limit(
                 request_response(self.get_route_handler()), max_body_size
             )
+        else:
+            self.__dict__.pop("app", None)
         self.__dict__["_route_initialized"] = True
 
     if TYPE_CHECKING:
         app: ASGIApp
     else:
-
-        @functools.cached_property
-        def app(self) -> ASGIApp:
-            return wrap_app_with_body_limit(
-                request_response(self.get_route_handler()), self.max_body_size
-            )
+        app = _LazyAPIRouteApp()
 
     def __setattr__(self, name: str, value: Any) -> None:
         d = self.__dict__
