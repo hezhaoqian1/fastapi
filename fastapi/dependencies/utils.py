@@ -89,31 +89,8 @@ from fastapi.dependencies.models import (
 )
 from fastapi.exceptions import DependencyScopeError, FastAPIError
 from fastapi.logger import logger
-from fastapi.security import http as _sec_http
-from fastapi.security import oauth2 as _sec_oauth2
-from fastapi.security.api_key import (
-    APIKeyBase,
-    APIKeyCookie,
-    APIKeyHeader,
-    APIKeyQuery,
-    _get_api_key_header_value,
-)
+from fastapi.security._scopes import SecurityScopes
 from fastapi.security.base import SecurityBase
-from fastapi.security.http import (
-    HTTPAuthorizationCredentials,
-    HTTPBase,
-    HTTPBasic,
-    HTTPBasicCredentials,
-    HTTPBearer,
-    HTTPDigest,
-)
-from fastapi.security.oauth2 import (
-    OAuth2,
-    OAuth2AuthorizationCodeBearer,
-    OAuth2PasswordBearer,
-    SecurityScopes,
-)
-from fastapi.security.open_id_connect_url import OpenIdConnect
 from fastapi.security.utils import (
     _CAN_FAST_HEADERS,
     _CAN_FAST_QUERY_PARAMS,
@@ -3295,12 +3272,16 @@ def _extract_fast_single_body(
 
 
 _AUTHORIZATION_HEADER_BYTES = b"authorization"
-_SEC_HTTP_NS: dict[str, Any] = _sec_http.__dict__
-_SEC_OAUTH2_NS: dict[str, Any] = _sec_oauth2.__dict__
+_FAST_SEC_HEADER = 0
+_FAST_SEC_COOKIE = 1
+_FAST_SEC_QUERY = 2
+_SEC_HTTP_NS: dict[str, Any] = {}
+_SEC_OAUTH2_NS: dict[str, Any] = {}
 _DEFAULT_GET_AUTH_SCHEME_PARAM = get_authorization_scheme_param
-_DEFAULT_HTTP_AUTH_CREDENTIALS = HTTPAuthorizationCredentials
-_DEFAULT_HTTP_BASIC_CREDENTIALS = HTTPBasicCredentials
-_DEFAULT_API_KEY_CHECK: Any = APIKeyBase.check_api_key
+_DEFAULT_HTTP_AUTH_CREDENTIALS: Any = None
+_DEFAULT_HTTP_BASIC_CREDENTIALS: Any = None
+_DEFAULT_API_KEY_CHECK: Any = None
+_GET_API_KEY_HEADER_VALUE: Any = None
 _DEFAULT_SECURITY_SCOPES = SecurityScopes
 _DEFAULT_SECURITY_SCOPES_INIT: Any = SecurityScopes.__init__
 
@@ -3334,6 +3315,7 @@ class _FastSecuritySpec:
     expected_cls: type[Any]
     expected_call: Any
     uses_raw_headers: bool
+    kind: int
 
 
 def _scan_raw_header_bytes(
@@ -3456,7 +3438,7 @@ def _solve_fast_api_key_header(
         else:
             api_key = request.headers.get(name)
     else:
-        api_key = _get_api_key_header_value(scheme, request)
+        api_key = _GET_API_KEY_HEADER_VALUE(scheme, request)
     if not api_key:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -3680,28 +3662,146 @@ _FAST_SECURITY_CLASS_MAP: dict[
         ],
         Any,
         bool,
+        int,
     ],
-] = {
-    HTTPBase: (_solve_fast_http_base, HTTPBase.__call__, True),
-    HTTPBasic: (_solve_fast_http_basic, HTTPBasic.__call__, True),
-    HTTPBearer: (_solve_fast_http_bearer, HTTPBearer.__call__, True),
-    HTTPDigest: (_solve_fast_http_digest, HTTPDigest.__call__, True),
-    OAuth2: (_solve_fast_raw_auth_header, OAuth2.__call__, True),
-    OAuth2PasswordBearer: (
-        _solve_fast_oauth2_bearer,
-        OAuth2PasswordBearer.__call__,
-        True,
-    ),
-    OAuth2AuthorizationCodeBearer: (
-        _solve_fast_oauth2_bearer,
-        OAuth2AuthorizationCodeBearer.__call__,
-        True,
-    ),
-    OpenIdConnect: (_solve_fast_raw_auth_header, OpenIdConnect.__call__, True),
-    APIKeyHeader: (_solve_fast_api_key_header, APIKeyHeader.__call__, True),
-    APIKeyCookie: (_solve_fast_api_key_cookie, APIKeyCookie.__call__, False),
-    APIKeyQuery: (_solve_fast_api_key_query, APIKeyQuery.__call__, False),
-}
+] = {}
+_FAST_SECURITY_LOADED: bool = False
+_FAST_SECURITY_LOAD_LOCK = threading.Lock()
+
+
+def _ensure_fast_security_loaded() -> None:
+    global _FAST_SECURITY_LOADED
+    global _SEC_HTTP_NS
+    global _SEC_OAUTH2_NS
+    global _DEFAULT_HTTP_AUTH_CREDENTIALS
+    global _DEFAULT_HTTP_BASIC_CREDENTIALS
+    global _DEFAULT_API_KEY_CHECK
+    global _GET_API_KEY_HEADER_VALUE
+    if _FAST_SECURITY_LOADED:
+        return
+    with _FAST_SECURITY_LOAD_LOCK:
+        if _FAST_SECURITY_LOADED:
+            return
+        from fastapi.security import http as sec_http
+        from fastapi.security import oauth2 as sec_oauth2
+        from fastapi.security.api_key import (
+            _DEFAULT_API_KEY_CHECK as default_api_key_check,
+        )
+        from fastapi.security.api_key import (
+            _DEFAULT_API_KEY_COOKIE_CALL,
+            _DEFAULT_API_KEY_HEADER_CALL,
+            _DEFAULT_API_KEY_QUERY_CALL,
+            APIKeyCookie,
+            APIKeyHeader,
+            APIKeyQuery,
+            _get_api_key_header_value,
+        )
+        from fastapi.security.http import (
+            _DEFAULT_HTTP_AUTH_CREDENTIALS as default_http_auth_creds,
+        )
+        from fastapi.security.http import (
+            _DEFAULT_HTTP_BASE_CALL,
+            _DEFAULT_HTTP_BASIC_CALL,
+            _DEFAULT_HTTP_BEARER_CALL,
+            _DEFAULT_HTTP_DIGEST_CALL,
+            HTTPBase,
+            HTTPBasic,
+            HTTPBearer,
+            HTTPDigest,
+        )
+        from fastapi.security.http import (
+            _DEFAULT_HTTP_BASIC_CREDENTIALS as default_http_basic_creds,
+        )
+        from fastapi.security.oauth2 import (
+            _DEFAULT_OAUTH2_AUTH_CODE_BEARER_CALL,
+            _DEFAULT_OAUTH2_CALL,
+            _DEFAULT_OAUTH2_PASSWORD_BEARER_CALL,
+            OAuth2,
+            OAuth2AuthorizationCodeBearer,
+            OAuth2PasswordBearer,
+        )
+        from fastapi.security.open_id_connect_url import (
+            _DEFAULT_OPENID_CONNECT_CALL,
+            OpenIdConnect,
+        )
+
+        _SEC_HTTP_NS = sec_http.__dict__
+        _SEC_OAUTH2_NS = sec_oauth2.__dict__
+        _DEFAULT_HTTP_AUTH_CREDENTIALS = default_http_auth_creds
+        _DEFAULT_HTTP_BASIC_CREDENTIALS = default_http_basic_creds
+        _DEFAULT_API_KEY_CHECK = default_api_key_check
+        _GET_API_KEY_HEADER_VALUE = _get_api_key_header_value
+        _FAST_SECURITY_CLASS_MAP.update(
+            {
+                HTTPBase: (
+                    _solve_fast_http_base,
+                    _DEFAULT_HTTP_BASE_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                HTTPBasic: (
+                    _solve_fast_http_basic,
+                    _DEFAULT_HTTP_BASIC_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                HTTPBearer: (
+                    _solve_fast_http_bearer,
+                    _DEFAULT_HTTP_BEARER_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                HTTPDigest: (
+                    _solve_fast_http_digest,
+                    _DEFAULT_HTTP_DIGEST_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                OAuth2: (
+                    _solve_fast_raw_auth_header,
+                    _DEFAULT_OAUTH2_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                OAuth2PasswordBearer: (
+                    _solve_fast_oauth2_bearer,
+                    _DEFAULT_OAUTH2_PASSWORD_BEARER_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                OAuth2AuthorizationCodeBearer: (
+                    _solve_fast_oauth2_bearer,
+                    _DEFAULT_OAUTH2_AUTH_CODE_BEARER_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                OpenIdConnect: (
+                    _solve_fast_raw_auth_header,
+                    _DEFAULT_OPENID_CONNECT_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                APIKeyHeader: (
+                    _solve_fast_api_key_header,
+                    _DEFAULT_API_KEY_HEADER_CALL,
+                    True,
+                    _FAST_SEC_HEADER,
+                ),
+                APIKeyCookie: (
+                    _solve_fast_api_key_cookie,
+                    _DEFAULT_API_KEY_COOKIE_CALL,
+                    False,
+                    _FAST_SEC_COOKIE,
+                ),
+                APIKeyQuery: (
+                    _solve_fast_api_key_query,
+                    _DEFAULT_API_KEY_QUERY_CALL,
+                    False,
+                    _FAST_SEC_QUERY,
+                ),
+            }
+        )
+        _FAST_SECURITY_LOADED = True
 
 
 def _compile_fast_security(
@@ -3716,19 +3816,23 @@ def _compile_fast_security(
         or has_sub_deps
         or has_other_params
         or http_connection_param_name != "request"
+        or not isinstance(call, SecurityBase)
     ):
         return None
+    if not _FAST_SECURITY_LOADED:
+        _ensure_fast_security_loaded()
     cls = type(call)
     entry = _FAST_SECURITY_CLASS_MAP.get(cls)
     if entry is None:
         return None
-    solver, expected_call, uses_raw_headers = entry
+    solver, expected_call, uses_raw_headers, kind = entry
     return _FastSecuritySpec(
         solver=solver,
         scheme=call,
         expected_cls=cls,
         expected_call=expected_call,
         uses_raw_headers=uses_raw_headers,
+        kind=kind,
     )
 
 
@@ -4832,10 +4936,10 @@ def _execute_compiled_plan_sync(
                 )
             else:
                 if (
-                    fast_sec.expected_cls is APIKeyCookie
+                    fast_sec.kind == _FAST_SEC_COOKIE
                     and not _can_get_cookies_fast(request)
                 ) or (
-                    fast_sec.expected_cls is APIKeyQuery
+                    fast_sec.kind == _FAST_SEC_QUERY
                     and not _can_get_query_param_value_fast(request)
                 ):
                     return None

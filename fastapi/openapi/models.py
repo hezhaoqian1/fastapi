@@ -4,13 +4,35 @@ from typing import Annotated, Any, Literal, Optional, Union
 
 from fastapi._compat import with_info_plain_validator_function
 from fastapi.logger import logger
+from fastapi.openapi._example import Example as Example
+from fastapi.openapi._security_models import APIKey as APIKey
+from fastapi.openapi._security_models import APIKeyIn as APIKeyIn
+from fastapi.openapi._security_models import (
+    BaseModelWithConfig as BaseModelWithConfig,
+)
+from fastapi.openapi._security_models import HTTPBase as HTTPBase
+from fastapi.openapi._security_models import HTTPBearer as HTTPBearer
+from fastapi.openapi._security_models import OAuth2 as OAuth2
+from fastapi.openapi._security_models import OAuthFlow as OAuthFlow
+from fastapi.openapi._security_models import (
+    OAuthFlowAuthorizationCode as OAuthFlowAuthorizationCode,
+)
+from fastapi.openapi._security_models import (
+    OAuthFlowClientCredentials as OAuthFlowClientCredentials,
+)
+from fastapi.openapi._security_models import OAuthFlowImplicit as OAuthFlowImplicit
+from fastapi.openapi._security_models import OAuthFlowPassword as OAuthFlowPassword
+from fastapi.openapi._security_models import OAuthFlows as OAuthFlows
+from fastapi.openapi._security_models import OpenIdConnect as OpenIdConnect
+from fastapi.openapi._security_models import SecurityBase as SecurityBase
+from fastapi.openapi._security_models import SecurityScheme as SecurityScheme
+from fastapi.openapi._security_models import SecuritySchemeType as SecuritySchemeType
 from pydantic import (
     AnyUrl,
     BaseModel,
     Field,
     GetJsonSchemaHandler,
 )
-from typing_extensions import TypedDict
 from typing_extensions import deprecated as typing_deprecated
 
 try:
@@ -52,10 +74,6 @@ except ImportError:  # pragma: no cover
             cls, source: type[Any], handler: Callable[[Any], Mapping[str, Any]]
         ) -> Mapping[str, Any]:
             return with_info_plain_validator_function(cls._validate)
-
-
-class BaseModelWithConfig(BaseModel):
-    model_config = {"extra": "allow"}
 
 
 class Contact(BaseModelWithConfig):
@@ -209,15 +227,6 @@ class Schema(BaseModelWithConfig):
 SchemaOrBool = Schema | bool
 
 
-class Example(TypedDict, total=False):
-    summary: str | None
-    description: str | None
-    value: Any | None
-    externalValue: AnyUrl | None
-
-    __pydantic_config__ = {"extra": "allow"}  # type: ignore[misc]  # ty: ignore[invalid-typed-dict-statement]
-
-
 class ParameterInType(Enum):
     query = "query"
     header = "header"
@@ -316,84 +325,6 @@ class PathItem(BaseModelWithConfig):
     trace: Operation | None = None
     servers: list[Server] | None = None
     parameters: list[Parameter | Reference] | None = None
-
-
-class SecuritySchemeType(Enum):
-    apiKey = "apiKey"
-    http = "http"
-    oauth2 = "oauth2"
-    openIdConnect = "openIdConnect"
-
-
-class SecurityBase(BaseModelWithConfig):
-    type_: SecuritySchemeType = Field(alias="type")
-    description: str | None = None
-
-
-class APIKeyIn(Enum):
-    query = "query"
-    header = "header"
-    cookie = "cookie"
-
-
-class APIKey(SecurityBase):
-    type_: SecuritySchemeType = Field(default=SecuritySchemeType.apiKey, alias="type")
-    in_: APIKeyIn = Field(alias="in")
-    name: str
-
-
-class HTTPBase(SecurityBase):
-    type_: SecuritySchemeType = Field(default=SecuritySchemeType.http, alias="type")
-    scheme: str
-
-
-class HTTPBearer(HTTPBase):
-    scheme: Literal["bearer"] = "bearer"
-    bearerFormat: str | None = None
-
-
-class OAuthFlow(BaseModelWithConfig):
-    refreshUrl: str | None = None
-    scopes: dict[str, str] = {}
-
-
-class OAuthFlowImplicit(OAuthFlow):
-    authorizationUrl: str
-
-
-class OAuthFlowPassword(OAuthFlow):
-    tokenUrl: str
-
-
-class OAuthFlowClientCredentials(OAuthFlow):
-    tokenUrl: str
-
-
-class OAuthFlowAuthorizationCode(OAuthFlow):
-    authorizationUrl: str
-    tokenUrl: str
-
-
-class OAuthFlows(BaseModelWithConfig):
-    implicit: OAuthFlowImplicit | None = None
-    password: OAuthFlowPassword | None = None
-    clientCredentials: OAuthFlowClientCredentials | None = None
-    authorizationCode: OAuthFlowAuthorizationCode | None = None
-
-
-class OAuth2(SecurityBase):
-    type_: SecuritySchemeType = Field(default=SecuritySchemeType.oauth2, alias="type")
-    flows: OAuthFlows
-
-
-class OpenIdConnect(SecurityBase):
-    type_: SecuritySchemeType = Field(
-        default=SecuritySchemeType.openIdConnect, alias="type"
-    )
-    openIdConnectUrl: str
-
-
-SecurityScheme = APIKey | HTTPBase | OAuth2 | OpenIdConnect | HTTPBearer
 
 
 class Components(BaseModelWithConfig):

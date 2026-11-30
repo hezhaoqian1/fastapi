@@ -4,8 +4,8 @@ from typing import Annotated
 
 from annotated_doc import Doc
 from fastapi.exceptions import HTTPException
-from fastapi.openapi.models import HTTPBase as HTTPBaseModel
-from fastapi.openapi.models import HTTPBearer as HTTPBearerModel
+from fastapi.openapi._security_models import HTTPBase as HTTPBaseModel
+from fastapi.openapi._security_models import HTTPBearer as HTTPBearerModel
 from fastapi.security.base import SecurityBase
 from fastapi.security.utils import (
     _get_header_value_fast,
@@ -437,3 +437,11 @@ class HTTPDigest(HTTPBase):
             else:
                 return None
         return HTTPAuthorizationCredentials(scheme=scheme, credentials=credentials)
+
+
+_DEFAULT_HTTP_AUTH_CREDENTIALS = HTTPAuthorizationCredentials
+_DEFAULT_HTTP_BASIC_CREDENTIALS = HTTPBasicCredentials
+_DEFAULT_HTTP_BASE_CALL = HTTPBase.__call__
+_DEFAULT_HTTP_BASIC_CALL = HTTPBasic.__call__
+_DEFAULT_HTTP_BEARER_CALL = HTTPBearer.__call__
+_DEFAULT_HTTP_DIGEST_CALL = HTTPDigest.__call__

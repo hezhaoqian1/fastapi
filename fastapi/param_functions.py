@@ -6,7 +6,7 @@ from annotated_doc import Doc
 from fastapi import params
 from fastapi._compat import Undefined
 from fastapi.datastructures import _Unset
-from fastapi.openapi.models import Example
+from fastapi.openapi._example import Example
 from pydantic import AliasChoices, AliasPath, Discriminator
 from typing_extensions import deprecated
 

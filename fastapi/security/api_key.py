@@ -2,7 +2,7 @@ from typing import Annotated
 
 from annotated_doc import Doc
 from fastapi.exceptions import HTTPException
-from fastapi.openapi.models import APIKey, APIKeyIn
+from fastapi.openapi._security_models import APIKey, APIKeyIn
 from fastapi.security.base import SecurityBase
 from fastapi.security.utils import (
     _get_cookies_fast,
@@ -345,3 +345,9 @@ class APIKeyCookie(APIKeyBase):
     async def __call__(self, request: HTTPConnection) -> str | None:
         api_key = _get_cookies_fast(request).get(self.model.name)
         return self.check_api_key(api_key)
+
+
+_DEFAULT_API_KEY_CHECK = APIKeyBase.check_api_key
+_DEFAULT_API_KEY_HEADER_CALL = APIKeyHeader.__call__
+_DEFAULT_API_KEY_COOKIE_CALL = APIKeyCookie.__call__
+_DEFAULT_API_KEY_QUERY_CALL = APIKeyQuery.__call__

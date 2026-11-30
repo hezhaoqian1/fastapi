@@ -5,7 +5,7 @@ import types
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from enum import Enum
-from typing import Annotated, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 
 from annotated_doc import Doc
 from fastapi import routing
@@ -31,12 +31,6 @@ from fastapi.middleware.asyncexitstack import (
     AsyncExitStackMiddleware,
 )
 from fastapi.middleware.asyncexitstack import _MISSING as _ASTACK_MISSING
-from fastapi.openapi.docs import (
-    get_redoc_html,
-    get_swagger_ui_html,
-    get_swagger_ui_oauth2_redirect_html,
-)
-from fastapi.openapi.utils import get_openapi
 from fastapi.params import Depends
 from fastapi.telemetry import TelemetryConfig
 from fastapi.telemetry import _asgi as _telemetry_asgi
@@ -158,6 +152,57 @@ _CAN_FAST_DEFAULT_MIDDLEWARE: bool = (
     and _DEFAULT_ASTACK_MW_CALL.__qualname__ == "AsyncExitStackMiddleware.__call__"
     and not hasattr(_DEFAULT_ASTACK_MW_CALL, "__wrapped__")
 )
+
+
+if TYPE_CHECKING:
+    from fastapi.openapi.docs import (
+        get_redoc_html as get_redoc_html,
+    )
+    from fastapi.openapi.docs import (
+        get_swagger_ui_html as get_swagger_ui_html,
+    )
+    from fastapi.openapi.docs import (
+        get_swagger_ui_oauth2_redirect_html as get_swagger_ui_oauth2_redirect_html,
+    )
+    from fastapi.openapi.utils import get_openapi as get_openapi
+
+_LAZY_OPENAPI_EXPORTS = (
+    "get_openapi",
+    "get_redoc_html",
+    "get_swagger_ui_html",
+    "get_swagger_ui_oauth2_redirect_html",
+)
+_LAZY_MISSING = object()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "get_openapi":
+        from fastapi.openapi.utils import get_openapi as _val
+
+        globals()["get_openapi"] = _val
+        return _val
+    if name in (
+        "get_redoc_html",
+        "get_swagger_ui_html",
+        "get_swagger_ui_oauth2_redirect_html",
+    ):
+        from fastapi.openapi import docs as _openapi_docs
+
+        val = getattr(_openapi_docs, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_OPENAPI_EXPORTS))
+
+
+def _get_lazy_openapi_attr(name: str) -> Any:
+    val = globals().get(name, _LAZY_MISSING)
+    if val is _LAZY_MISSING:
+        val = __getattr__(name)
+    return val
 
 
 def _ns_get(ns: dict[str, Any], name: str) -> Any:
@@ -1374,7 +1419,10 @@ class FastAPI(Starlette):
             self.webhooks._get_routes_version(),
         )
         if not self.openapi_schema or self._openapi_routes_version != routes_version:
-            self.openapi_schema = get_openapi(
+            get_openapi_fn: Callable[..., dict[str, Any]] = _get_lazy_openapi_attr(
+                "get_openapi"
+            )
+            self.openapi_schema = get_openapi_fn(
                 title=self.title,
                 version=self.version,
                 openapi_version=self.openapi_version,
@@ -1417,7 +1465,10 @@ class FastAPI(Starlette):
                 oauth2_redirect_url = self.swagger_ui_oauth2_redirect_url
                 if oauth2_redirect_url:
                     oauth2_redirect_url = root_path + oauth2_redirect_url
-                return get_swagger_ui_html(
+                get_swagger_ui_html_fn: Callable[..., HTMLResponse] = (
+                    _get_lazy_openapi_attr("get_swagger_ui_html")
+                )
+                return get_swagger_ui_html_fn(
                     openapi_url=openapi_url,
                     title=f"{self.title} - Swagger UI",
                     oauth2_redirect_url=oauth2_redirect_url,
@@ -1430,7 +1481,10 @@ class FastAPI(Starlette):
             if self.swagger_ui_oauth2_redirect_url:
 
                 async def swagger_ui_redirect(req: Request) -> HTMLResponse:
-                    return get_swagger_ui_oauth2_redirect_html()
+                    get_swagger_ui_oauth2_redirect_html_fn: Callable[
+                        ..., HTMLResponse
+                    ] = _get_lazy_openapi_attr("get_swagger_ui_oauth2_redirect_html")
+                    return get_swagger_ui_oauth2_redirect_html_fn()
 
                 self.add_route(
                     self.swagger_ui_oauth2_redirect_url,
@@ -1442,7 +1496,10 @@ class FastAPI(Starlette):
             async def redoc_html(req: Request) -> HTMLResponse:
                 root_path = req.scope.get("root_path", "").rstrip("/")
                 openapi_url = root_path + self.openapi_url
-                return get_redoc_html(
+                get_redoc_html_fn: Callable[..., HTMLResponse] = _get_lazy_openapi_attr(
+                    "get_redoc_html"
+                )
+                return get_redoc_html_fn(
                     openapi_url=openapi_url, title=f"{self.title} - ReDoc"
                 )
 

@@ -2,7 +2,7 @@ from typing import Annotated
 
 from annotated_doc import Doc
 from fastapi.exceptions import HTTPException
-from fastapi.openapi.models import OpenIdConnect as OpenIdConnectModel
+from fastapi.openapi._security_models import OpenIdConnect as OpenIdConnectModel
 from fastapi.security.base import SecurityBase
 from fastapi.security.utils import _get_header_value_fast
 from starlette.requests import HTTPConnection
@@ -97,3 +97,6 @@ class OpenIdConnect(SecurityBase):
             else:
                 return None
         return authorization
+
+
+_DEFAULT_OPENID_CONNECT_CALL = OpenIdConnect.__call__

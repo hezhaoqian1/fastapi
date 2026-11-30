@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi.concurrency import _DependencyConcurrency
 from fastapi.exceptions import FastAPIDeprecationWarning
-from fastapi.openapi.models import Example
+from fastapi.openapi._example import Example
 from pydantic import AliasChoices, AliasPath, Discriminator
 from pydantic.fields import FieldInfo
 from typing_extensions import deprecated
