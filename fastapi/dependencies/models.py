@@ -52,13 +52,15 @@ _SCOPE_MUTATION_ATTRS: frozenset[str] = frozenset(
 )
 
 _T = TypeVar("_T")
+_EMPTY_ITERABLE: tuple[Any, ...] = ()
 
 
 class _ScopeTrackedList(list[_T]):
     __slots__ = ("_armed", "_plan_armed")
 
-    def __init__(self, iterable: Iterable[_T] = ()) -> None:
-        super().__init__(iterable)
+    def __init__(self, iterable: Iterable[_T] = _EMPTY_ITERABLE) -> None:
+        if iterable is not _EMPTY_ITERABLE:
+            list.__init__(self, iterable)
         self._armed: bool = False
         self._plan_armed: bool = False
 

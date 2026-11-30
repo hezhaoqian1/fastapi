@@ -5,6 +5,7 @@ import operator
 import sys
 import threading
 import types
+import weakref
 from base64 import b64decode as _DEFAULT_B64DECODE
 from collections.abc import (
     AsyncGenerator,
@@ -58,7 +59,11 @@ from fastapi._compat import (
     serialize_sequence_value,
     value_is_sequence,
 )
-from fastapi._compat.v2 import _regenerate_error_with_loc
+from fastapi._compat.v2 import (
+    _PYDANTIC_GENERAL_META_TYPE,
+    _canonicalize_cacheable_annotation,
+    _regenerate_error_with_loc,
+)
 from fastapi.background import BackgroundTasks
 from fastapi.concurrency import (
     _AsyncCleanupScopeEntry,
@@ -212,16 +217,75 @@ _CallAnalysis = tuple[Dependant, bool, tuple[_SubDepSpec, ...]]
 class _DependantBuildCache:
     __slots__ = (
         "path_param_names",
+        "use_global_cache",
         "call_analysis",
         "sub_dependants",
         "exact_sub_dependants",
+        "node_cache_info",
     )
 
     def __init__(self, path_param_names: set[str]) -> None:
         self.path_param_names: set[str] = path_param_names
+        self.use_global_cache: bool = _can_use_dep_analysis_cache()
         self.call_analysis: dict[int, _CallAnalysis] = {}
         self.sub_dependants: dict[_SubtreeKey, Dependant] = {}
         self.exact_sub_dependants: dict[_ExactKey, Dependant] = {}
+        self.node_cache_info: dict[
+            int,
+            tuple[
+                Callable[..., Any],
+                types.FunctionType,
+                bool,
+                _DepAnalysisCacheEntry,
+            ],
+        ] = {}
+
+
+_UNSET_CALL: Any = object()
+
+
+def _clone_model_field(field: ModelField) -> ModelField:
+    fi = field.field_info
+    fi_cls = type(fi)
+    if fi_cls in _CACHEABLE_FIELD_INFO_TYPES:
+        fi_copy: FieldInfo = object.__new__(fi_cls)
+        for slot in FieldInfo.__slots__:
+            val = getattr(fi, slot, _UNSET_CALL)
+            if val is not _UNSET_CALL:
+                setattr(fi_copy, slot, val)
+        fi_dict = getattr(fi, "__dict__", None)
+        if fi_dict:
+            fi_copy.__dict__.update(fi_dict)
+    else:
+        fi_copy = copy(fi)
+    fi_copy._attributes_set = fi_copy._attributes_set.copy()
+    qualifiers = getattr(fi_copy, "_qualifiers", None)
+    if qualifiers is not None:
+        fi_copy._qualifiers = qualifiers.copy()
+    raw_meta = fi_copy.metadata
+    if raw_meta:
+        if _PYDANTIC_GENERAL_META_TYPE is not None:
+            meta_copy: list[Any] = []
+            for m in raw_meta:
+                if type(m) is _PYDANTIC_GENERAL_META_TYPE:
+                    mc = object.__new__(_PYDANTIC_GENERAL_META_TYPE)
+                    mc.__dict__.update(m.__dict__)
+                    meta_copy.append(mc)
+                else:
+                    meta_copy.append(m)
+            fi_copy.metadata = meta_copy
+        else:
+            fi_copy.metadata = list(raw_meta)
+    else:
+        fi_copy.metadata = []
+    cloned = object.__new__(ModelField)
+    cloned.field_info = fi_copy
+    cloned.name = field.name
+    cloned.mode = field.mode
+    cloned.config = field.config
+    cloned._param_meta = None
+    cloned._type_adapter = field._type_adapter
+    return cloned
 
 
 def _clone_dependant_from_template(
@@ -235,6 +299,7 @@ def _clone_dependant_from_template(
     path: str | None,
     scope: Literal["function", "request"] | None,
     concurrency: _DependencyConcurrency | None,
+    call: Any = _UNSET_CALL,
 ) -> Dependant:
     return Dependant(
         path_params=_ScopeTrackedList(template.path_params),
@@ -244,7 +309,7 @@ def _clone_dependant_from_template(
         body_params=_ScopeTrackedList(template.body_params),
         dependencies=dependencies,
         name=name,
-        call=template.call,
+        call=template.call if call is _UNSET_CALL else call,
         request_param_name=template.request_param_name,
         websocket_param_name=template.websocket_param_name,
         http_connection_param_name=template.http_connection_param_name,
@@ -509,6 +574,40 @@ def _is_module_reachable_function(fn: types.FunctionType) -> bool:
     return cur is fn
 
 
+def _is_immutable_field_value(obj: Any, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+    if (
+        obj is None
+        or obj is _SIG_CACHE_MISSING
+        or obj is inspect.Parameter.empty
+        or obj is Undefined
+        or type(obj) in _SIG_SAFE_PRIMITIVE_TYPES
+    ):
+        return True
+    obj_cls = type(obj)
+    obj_mod = getattr(obj_cls, "__module__", "")
+    if obj_mod in ("decimal", "datetime") and _is_module_reachable_type(obj_cls):
+        return True
+    if (
+        obj_mod == "uuid"
+        and obj_cls.__name__ == "UUID"
+        and _is_module_reachable_type(obj_cls)
+    ):
+        return True
+    if isinstance(obj, Enum):
+        return _is_module_reachable_type(obj_cls) and _is_immutable_field_value(
+            obj.value, depth + 1
+        )
+    if obj_cls.__name__ == "DefaultPlaceholder" and obj_mod == "fastapi.datastructures":
+        return _is_immutable_field_value(obj.value, depth + 1)
+    if obj_cls is tuple or obj_cls is frozenset:
+        return len(obj) <= 32 and all(
+            _is_immutable_field_value(x, depth + 1) for x in obj
+        )
+    return False
+
+
 def _is_safe_primitive_or_container(obj: Any, depth: int = 0) -> bool:
     if depth > 6:
         return False
@@ -683,27 +782,30 @@ def _is_safe_sig_cache_obj(
     obj_mod = getattr(obj_cls, "__module__", "")
     origin = get_origin(obj)
     if origin is not None:
-        return (
-            _is_safe_sig_cache_obj(
-                origin, target_fn, depth + 1, allow_mutable_containers=False
-            )
-            and all(
-                _is_safe_sig_cache_obj(
-                    a, target_fn, depth + 1, allow_mutable_containers=False
-                )
-                for a in get_args(obj)
-            )
-            and all(
-                _is_safe_sig_cache_obj(
+        if not _is_safe_sig_cache_obj(
+            origin, target_fn, depth + 1, allow_mutable_containers=False
+        ):
+            return False
+        for a in get_args(obj):
+            if not _is_safe_sig_cache_obj(
+                a, target_fn, depth + 1, allow_mutable_containers=False
+            ):
+                return False
+        meta = getattr(obj, "__metadata__", ())
+        if meta:
+            for m in meta:
+                if not _is_safe_sig_cache_obj(
                     m, target_fn, depth + 1, allow_mutable_containers=False
-                )
-                for m in getattr(obj, "__metadata__", ())
-            )
-        )
+                ):
+                    return False
+        return True
     if obj_mod in ("typing", "typing_extensions"):
-        return obj is Any or any(
-            b.__name__ in ("_SpecialForm", "_AnyMeta") for b in obj_cls.__mro__
-        )
+        if obj is Any:
+            return True
+        for b in obj_cls.__mro__:
+            if b.__name__ in ("_SpecialForm", "_AnyMeta"):
+                return True
+        return False
     if obj_mod == "annotated_types" or obj_mod.startswith("annotated_types."):
         return _is_safe_annotated_types_meta(obj)
     if (
@@ -712,6 +814,17 @@ def _is_safe_sig_cache_obj(
         and _is_module_reachable_type(obj_cls)
     ):
         return type(getattr(obj, "documentation", None)) is str
+    if (
+        _PYDANTIC_GENERAL_META_TYPE is not None
+        and obj_cls is _PYDANTIC_GENERAL_META_TYPE
+    ):
+        meta_dict = getattr(obj, "__dict__", None)
+        if type(meta_dict) is not dict or len(meta_dict) > 32:
+            return False
+        for k, v in meta_dict.items():
+            if type(k) is not str or not _is_immutable_field_value(v, depth + 1):
+                return False
+        return True
     return False
 
 
@@ -825,50 +938,59 @@ def _snapshot_matches_function(
     if snap_kwdefaults is None:
         if kw is not None:
             return False
-    elif (
-        kw is None
-        or len(kw) != len(snap_kwdefaults)
-        or any(kw.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_kwdefaults)
-    ):
-        return False
+    else:
+        if kw is None or len(kw) != len(snap_kwdefaults):
+            return False
+        for k, v in snap_kwdefaults:
+            if kw.get(k, _SIG_CACHE_MISSING) is not v:
+                return False
     ann = target_fn.__annotations__
     if type(ann) is not dict:
         return False
     if snap_ann is None:
         if ann:
             return False
-    elif len(ann) != len(snap_ann) or any(
-        ann.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_ann
-    ):
-        return False
+    else:
+        if len(ann) != len(snap_ann):
+            return False
+        for k, v in snap_ann:
+            if ann.get(k, _SIG_CACHE_MISSING) is not v:
+                return False
     if snap_globals or snap_builtins:
         g = target_fn.__globals__
         if type(g) is not dict:
             return False
-        if snap_globals and any(
-            g.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_globals
-        ):
-            return False
+        if snap_globals:
+            for k, v in snap_globals:
+                if g.get(k, _SIG_CACHE_MISSING) is not v:
+                    return False
         if snap_builtins:
             raw_b = getattr(target_fn, "__builtins__", None)
             b_dict = raw_b if type(raw_b) is dict else getattr(raw_b, "__dict__", None)
-            if type(b_dict) is not dict or any(
-                k in g or b_dict.get(k, _SIG_CACHE_MISSING) is not v
-                for k, v in snap_builtins
-            ):
+            if type(b_dict) is not dict:
                 return False
+            for k, v in snap_builtins:
+                if k in g or b_dict.get(k, _SIG_CACHE_MISSING) is not v:
+                    return False
     return True
 
 
 def _contains_unresolved_forward_ref(annotation: Any, depth: int = 0) -> bool:
+    if (
+        type(annotation) is type
+        or annotation is Any
+        or annotation is inspect.Parameter.empty
+    ):
+        return False
     if depth > 8:
         return True
     if isinstance(annotation, (str, ForwardRef)):
         return True
     if isinstance(annotation, list):
-        return any(
-            _contains_unresolved_forward_ref(item, depth + 1) for item in annotation
-        )
+        for item in annotation:
+            if _contains_unresolved_forward_ref(item, depth + 1):
+                return True
+        return False
     origin = get_origin(annotation)
     if origin is None:
         return False
@@ -877,7 +999,62 @@ def _contains_unresolved_forward_ref(annotation: Any, depth: int = 0) -> bool:
     args = get_args(annotation)
     if origin is Annotated:
         return bool(args) and _contains_unresolved_forward_ref(args[0], depth + 1)
-    return any(_contains_unresolved_forward_ref(arg, depth + 1) for arg in args)
+    for arg in args:
+        if _contains_unresolved_forward_ref(arg, depth + 1):
+            return True
+    return False
+
+
+def _signature_params_match_snapshot(
+    params_vals: Iterable[inspect.Parameter],
+    snap_code: types.CodeType,
+    snap_defaults: tuple[Any, ...] | None,
+    snap_kwdefaults: tuple[tuple[str, Any], ...] | None,
+) -> bool:
+    total = snap_code.co_argcount + snap_code.co_kwonlyargcount
+    expected_names = list(snap_code.co_varnames[:total])
+    if snap_code.co_flags & inspect.CO_VARARGS:
+        expected_names.append(snap_code.co_varnames[total])
+        total += 1
+    if snap_code.co_flags & inspect.CO_VARKEYWORDS:
+        expected_names.append(snap_code.co_varnames[total])
+    params_list = list(params_vals)
+    actual_names = [p.name for p in params_list]
+    if actual_names != expected_names and not (
+        expected_names and actual_names == expected_names[1:]
+    ):
+        return False
+    pos_defaults_map: dict[str, Any] | None = None
+    if snap_defaults:
+        pos_count = snap_code.co_argcount
+        d_len = len(snap_defaults)
+        if d_len > pos_count:
+            return False
+        pos_names = snap_code.co_varnames[pos_count - d_len : pos_count]
+        pos_defaults_map = dict(zip(pos_names, snap_defaults, strict=True))
+    kw_defaults_map = dict(snap_kwdefaults) if snap_kwdefaults else None
+    for p in params_list:
+        kind = p.kind
+        if (
+            kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+            or kind is inspect.Parameter.POSITIONAL_ONLY
+        ):
+            expected_default = (
+                pos_defaults_map.get(p.name, inspect.Parameter.empty)
+                if pos_defaults_map is not None
+                else inspect.Parameter.empty
+            )
+        elif kind is inspect.Parameter.KEYWORD_ONLY:
+            expected_default = (
+                kw_defaults_map.get(p.name, inspect.Parameter.empty)
+                if kw_defaults_map is not None
+                else inspect.Parameter.empty
+            )
+        else:
+            expected_default = inspect.Parameter.empty
+        if p.default is not expected_default:
+            return False
+    return True
 
 
 def _eval_signature_from_snapshot(
@@ -899,6 +1076,20 @@ def _eval_signature_from_snapshot(
     if (
         target_fn.__code__ is not snap_code
         or target_fn.__defaults__ is not snap_defaults
+    ):
+        return None
+    kw = target_fn.__kwdefaults__
+    if snap_kwdefaults is None:
+        if kw is not None:
+            return None
+    else:
+        if kw is None or len(kw) != len(snap_kwdefaults):
+            return None
+        for k, v in snap_kwdefaults:
+            if kw.get(k, _SIG_CACHE_MISSING) is not v:
+                return None
+    if not _signature_params_match_snapshot(
+        raw_sig.parameters.values(), snap_code, snap_defaults, snap_kwdefaults
     ):
         return None
     ann_map = dict(snap_ann) if snap_ann is not None else {}
@@ -933,6 +1124,77 @@ def _eval_signature_from_snapshot(
         else:
             typed_params.append(param)
     return inspect.Signature(typed_params)
+
+
+def _prepare_sig_snapshot(target_fn: types.FunctionType) -> _TypedSigSnapshot | None:
+    ann = target_fn.__annotations__
+    if type(ann) is not dict:
+        return None
+    g = target_fn.__globals__
+    if type(g) is not dict:
+        return None
+    raw_b = getattr(target_fn, "__builtins__", None)
+    b_dict = raw_b if type(raw_b) is dict else getattr(raw_b, "__dict__", None)
+    if type(b_dict) is not dict:
+        return None
+    str_names: set[str] = set()
+    has_str_param_ann = False
+    for k, v in ann.items():
+        if k == "return":
+            continue
+        if type(v) is str:
+            has_str_param_ann = True
+            extracted = _extract_safe_str_annotation_names(v, g, b_dict)
+            if extracted is None:
+                return None
+            str_names.update(extracted)
+    globals_items: list[tuple[str, Any]] = []
+    builtins_items: list[tuple[str, Any]] = []
+    for name in sorted(str_names):
+        gv = g.get(name, _SIG_CACHE_MISSING)
+        if gv is _SIG_CACHE_MISSING:
+            bv = b_dict.get(name, _SIG_CACHE_MISSING)
+            if not _is_safe_sig_cache_obj(
+                bv, target_fn, allow_mutable_containers=False
+            ):
+                return None
+            builtins_items.append((name, bv))
+        else:
+            if not _is_safe_sig_cache_obj(
+                gv, target_fn, allow_mutable_containers=False
+            ):
+                return None
+            globals_items.append((name, gv))
+    snap_globals = tuple(globals_items)
+    snap_builtins = tuple(builtins_items)
+    snap_code = target_fn.__code__
+    snap_defaults = target_fn.__defaults__
+    kw = target_fn.__kwdefaults__
+    snap_kwdefaults = tuple(kw.items()) if kw is not None else None
+    snap_ann = tuple(ann.items()) if ann else None
+    if snap_defaults is not None and not _is_safe_sig_cache_obj(
+        snap_defaults, target_fn, allow_mutable_containers=False
+    ):
+        return None
+    if snap_kwdefaults is not None and any(
+        not _is_safe_sig_cache_obj(v, target_fn, allow_mutable_containers=False)
+        for _, v in snap_kwdefaults
+    ):
+        return None
+    if snap_ann is not None and any(
+        not _is_safe_sig_cache_obj(v, target_fn, allow_mutable_containers=False)
+        for _, v in snap_ann
+    ):
+        return None
+    return (
+        snap_code,
+        snap_defaults,
+        snap_kwdefaults,
+        snap_ann,
+        snap_globals,
+        snap_builtins,
+        has_str_param_ann,
+    )
 
 
 class _TypedSignatureCache:
@@ -1011,74 +1273,7 @@ class _TypedSignatureCache:
                     if len(seen) > 512:
                         seen.pop(next(iter(seen)), None)
                     return None
-        ann = target_fn.__annotations__
-        if type(ann) is not dict:
-            return None
-        g = target_fn.__globals__
-        if type(g) is not dict:
-            return None
-        raw_b = getattr(target_fn, "__builtins__", None)
-        b_dict = raw_b if type(raw_b) is dict else getattr(raw_b, "__dict__", None)
-        if type(b_dict) is not dict:
-            return None
-        str_names: set[str] = set()
-        has_str_param_ann = False
-        for k, v in ann.items():
-            if k == "return":
-                continue
-            if type(v) is str:
-                has_str_param_ann = True
-                extracted = _extract_safe_str_annotation_names(v, g, b_dict)
-                if extracted is None:
-                    return None
-                str_names.update(extracted)
-        globals_items: list[tuple[str, Any]] = []
-        builtins_items: list[tuple[str, Any]] = []
-        for name in sorted(str_names):
-            gv = g.get(name, _SIG_CACHE_MISSING)
-            if gv is _SIG_CACHE_MISSING:
-                bv = b_dict.get(name, _SIG_CACHE_MISSING)
-                if not _is_safe_sig_cache_obj(
-                    bv, target_fn, allow_mutable_containers=False
-                ):
-                    return None
-                builtins_items.append((name, bv))
-            else:
-                if not _is_safe_sig_cache_obj(
-                    gv, target_fn, allow_mutable_containers=False
-                ):
-                    return None
-                globals_items.append((name, gv))
-        snap_globals = tuple(globals_items)
-        snap_builtins = tuple(builtins_items)
-        snap_code = target_fn.__code__
-        snap_defaults = target_fn.__defaults__
-        kw = target_fn.__kwdefaults__
-        snap_kwdefaults = tuple(kw.items()) if kw is not None else None
-        snap_ann = tuple(ann.items()) if ann else None
-        if snap_defaults is not None and not _is_safe_sig_cache_obj(
-            snap_defaults, target_fn, allow_mutable_containers=False
-        ):
-            return None
-        if snap_kwdefaults is not None and any(
-            not _is_safe_sig_cache_obj(v, target_fn, allow_mutable_containers=False)
-            for _, v in snap_kwdefaults
-        ):
-            return None
-        if snap_ann is not None and any(
-            not _is_safe_sig_cache_obj(v, target_fn, allow_mutable_containers=False)
-            for _, v in snap_ann
-        ):
-            return None
-        return (
-            snap_code,
-            snap_defaults,
-            snap_kwdefaults,
-            snap_ann,
-            snap_globals,
-            snap_builtins,
-            has_str_param_ann,
-        )
+        return _prepare_sig_snapshot(target_fn)
 
     def commit_put(
         self,
@@ -1095,6 +1290,10 @@ class _TypedSignatureCache:
             snap_builtins,
             has_str_param_ann,
         ) = pre_snap
+        if not _signature_params_match_snapshot(
+            sig.parameters.values(), snap_code, snap_defaults, snap_kwdefaults
+        ):
+            return
         if not has_str_param_ann:
             ann_map = dict(snap_ann) if snap_ann is not None else {}
             for p in sig.parameters.values():
@@ -1147,6 +1346,918 @@ class _TypedSignatureCache:
 _FUNC_TYPED_SIG_CACHE = _TypedSignatureCache(admit_on_second=True)
 _BOUND_CALL_TYPED_SIG_CACHE = _TypedSignatureCache(maxsize=512)
 
+_HAS_PEP649_ANNOTATE = sys.version_info >= (3, 14)
+_MAX_SUBTREE_PLAN_NODES = 32
+
+_CACHEABLE_FIELD_INFO_TYPES: tuple[type[Any], ...] = (
+    params.Query,
+    params.Header,
+    params.Cookie,
+    FieldInfo,
+)
+
+_DepEdgeCheck = tuple[
+    params.Depends,
+    Callable[..., Any] | None,
+    bool,
+    Literal["function", "request"] | None,
+    _DependencyConcurrency | None,
+    tuple[str, ...] | None,
+]
+
+_SubtreeChildEdge = tuple[
+    str,
+    tuple[str, ...],
+    bool,
+    Literal["function", "request"] | None,
+    _DependencyConcurrency | None,
+    int,
+]
+
+
+def _normalize_fp_value(v: Any) -> Any:
+    v_cls = type(v)
+    if (
+        v_cls.__name__ == "DefaultPlaceholder"
+        and v_cls.__module__ == "fastapi.datastructures"
+    ):
+        inner = v.value
+        return (v_cls, type(inner), inner)
+    return (v_cls, v)
+
+
+def _fingerprint_field_info_fast(fi: FieldInfo) -> tuple[Any, ...]:
+    meta = fi.metadata
+    if meta:
+        if _PYDANTIC_GENERAL_META_TYPE is not None:
+            meta_items: list[Any] = []
+            for m in meta:
+                if type(m) is _PYDANTIC_GENERAL_META_TYPE:
+                    md_items = [
+                        (k, _normalize_fp_value(v)) for k, v in m.__dict__.items()
+                    ]
+                    meta_items.append((_PYDANTIC_GENERAL_META_TYPE, tuple(md_items)))
+                else:
+                    meta_items.append(m)
+            meta_fp: tuple[Any, ...] = tuple(meta_items)
+        else:
+            meta_fp = tuple(meta)
+    else:
+        meta_fp = ()
+    attrs = fi._attributes_set
+    attrs_fp = (
+        tuple([(k, _normalize_fp_value(v)) for k, v in attrs.items()]) if attrs else ()
+    )
+    fi_dict = getattr(fi, "__dict__", None)
+    dict_fp = (
+        tuple([(k, _normalize_fp_value(v)) for k, v in fi_dict.items()])
+        if fi_dict
+        else ()
+    )
+    qualifiers = getattr(fi, "_qualifiers", None)
+    qual_fp: frozenset[Any] = frozenset(qualifiers) if qualifiers else frozenset()
+    return (
+        type(fi),
+        _normalize_fp_value(fi.default),
+        fi.alias,
+        _normalize_fp_value(fi.alias_priority),
+        _normalize_fp_value(fi.validation_alias),
+        _normalize_fp_value(fi.serialization_alias),
+        fi.title,
+        fi.description,
+        _normalize_fp_value(fi.deprecated),
+        _normalize_fp_value(fi.exclude),
+        _normalize_fp_value(fi.discriminator),
+        _normalize_fp_value(fi.frozen),
+        _normalize_fp_value(fi.validate_default),
+        _normalize_fp_value(fi.repr),
+        _normalize_fp_value(fi.init),
+        _normalize_fp_value(fi.init_var),
+        _normalize_fp_value(fi.kw_only),
+        fi.annotation,
+        getattr(fi, "_complete", None),
+        getattr(fi, "_final", None),
+        _normalize_fp_value(getattr(fi, "_original_assignment", _SIG_CACHE_MISSING)),
+        getattr(fi, "_original_annotation", _SIG_CACHE_MISSING),
+        getattr(fi, "in_", None),
+        qual_fp,
+        meta_fp,
+        attrs_fp,
+        dict_fp,
+    )
+
+
+def _fingerprint_field_info(
+    fi: FieldInfo, target_fn: types.FunctionType
+) -> tuple[Any, ...] | None:
+    if type(fi) not in _CACHEABLE_FIELD_INFO_TYPES:
+        return None
+    if (
+        fi.default_factory is not None
+        or fi.examples is not None
+        or fi.json_schema_extra is not None
+        or fi.field_title_generator is not None
+        or fi.exclude_if is not None
+        or getattr(fi, "openapi_examples", None) is not None
+    ):
+        return None
+    if not _is_immutable_field_value(fi.default):
+        return None
+    for slot_val in (
+        fi.alias,
+        fi.alias_priority,
+        fi.validation_alias,
+        fi.serialization_alias,
+        fi.title,
+        fi.description,
+        fi.deprecated,
+        fi.exclude,
+        fi.discriminator,
+        fi.frozen,
+        fi.validate_default,
+        fi.repr,
+        fi.init,
+        fi.init_var,
+        fi.kw_only,
+        getattr(fi, "_complete", None),
+        getattr(fi, "_final", None),
+        getattr(fi, "_original_assignment", None),
+    ):
+        if not _is_immutable_field_value(slot_val):
+            return None
+    if not _is_safe_sig_cache_obj(
+        fi.annotation, target_fn, allow_mutable_containers=False
+    ):
+        return None
+    orig_ann = getattr(fi, "_original_annotation", Undefined)
+    if not _is_safe_sig_cache_obj(orig_ann, target_fn, allow_mutable_containers=False):
+        return None
+    qualifiers = getattr(fi, "_qualifiers", None)
+    if qualifiers is not None and not (
+        isinstance(qualifiers, (set, frozenset))
+        and all(type(q) is str for q in qualifiers)
+    ):
+        return None
+    for m in fi.metadata:
+        if not _is_safe_sig_cache_obj(m, target_fn, allow_mutable_containers=False):
+            return None
+    for k, v in fi._attributes_set.items():
+        if type(k) is not str:
+            return None
+        if k == "annotation":
+            if (
+                _PYDANTIC_GENERAL_META_TYPE is not None
+                and type(v) is _PYDANTIC_GENERAL_META_TYPE
+            ) or not _is_safe_sig_cache_obj(
+                v, target_fn, allow_mutable_containers=False
+            ):
+                return None
+        elif not _is_immutable_field_value(v):
+            return None
+    fi_dict = getattr(fi, "__dict__", None)
+    if fi_dict is not None:
+        if type(fi_dict) is not dict or len(fi_dict) > 32:
+            return None
+        for k, v in fi_dict.items():
+            if type(k) is not str or not _is_immutable_field_value(v):
+                return None
+    return _fingerprint_field_info_fast(fi)
+
+
+def _extract_raw_param_objects(
+    param: inspect.Parameter,
+) -> tuple[params.Depends | None, list[FieldInfo], bool]:
+    raw_dep: params.Depends | None = None
+    raw_fis: list[FieldInfo] = []
+    has_standalone_pgm = False
+    ann = param.annotation
+    if is_typealiastype(ann):
+        ann = ann.__value__
+    if ann is not inspect.Signature.empty and get_origin(ann) is Annotated:
+        ann_args = get_args(ann)
+        for arg in ann_args[1:]:
+            if isinstance(arg, params.Depends):
+                raw_dep = arg
+            elif isinstance(arg, FieldInfo):
+                raw_fis.append(arg)
+            elif (
+                _PYDANTIC_GENERAL_META_TYPE is not None
+                and type(arg) is _PYDANTIC_GENERAL_META_TYPE
+            ):
+                has_standalone_pgm = True
+    val = param.default
+    if isinstance(val, params.Depends):
+        raw_dep = val
+    elif isinstance(val, FieldInfo):
+        raw_fis.append(val)
+    return raw_dep, raw_fis, has_standalone_pgm
+
+
+def _collect_model_field_schema_checks(
+    fields: Sequence[ModelField],
+) -> tuple[tuple[type[Any], dict[str, Any]], ...] | None:
+    if not fields:
+        return ()
+    checks: list[tuple[type[Any], dict[str, Any]]] = []
+    for field in fields:
+        if field.config is not None:
+            return None
+        ann = field.field_info.annotation
+        if _canonicalize_cacheable_annotation(ann) is not None:
+            continue
+        if isinstance(ann, type) and issubclass(ann, Enum):
+            if not _is_module_reachable_type(ann):
+                return None
+            continue
+        if (
+            isinstance(ann, type)
+            and getattr(ann, "__pydantic_complete__", False) is True
+        ):
+            core_schema = getattr(ann, "__pydantic_core_schema__", None)
+            if isinstance(core_schema, dict) and _is_module_reachable_type(ann):
+                checks.append((ann, core_schema))
+                continue
+        return None
+    return tuple(checks)
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedCallTemplate:
+    param_names: frozenset[str]
+    query_params: tuple[ModelField, ...]
+    header_params: tuple[ModelField, ...]
+    cookie_params: tuple[ModelField, ...]
+    request_param_name: str | None
+    websocket_param_name: str | None
+    http_connection_param_name: str | None
+    response_param_name: str | None
+    background_tasks_param_name: str | None
+    security_scopes_param_name: str | None
+    is_gen: bool
+    sub_dep_specs: tuple[_SubDepSpec, ...]
+    dep_edge_checks: tuple[_DepEdgeCheck, ...]
+    field_info_checks: tuple[tuple[FieldInfo, tuple[Any, ...]], ...]
+    schema_checks: tuple[tuple[type[Any], dict[str, Any]], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _SubtreeNodeSpec:
+    call: Callable[..., Any] | None
+    is_plain_fn: bool
+    target_fn_ref: weakref.ref[types.FunctionType]
+    tmpl: _CachedCallTemplate
+    snap_code: types.CodeType
+    snap_defaults: tuple[Any, ...] | None
+    snap_kwdefaults: tuple[tuple[str, Any], ...] | None
+    snap_ann: tuple[tuple[str, Any], ...] | None
+    snap_globals: tuple[tuple[str, Any], ...]
+    snap_builtins: tuple[tuple[str, Any], ...]
+    children: tuple[_SubtreeChildEdge, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedSubtreePlan:
+    all_param_names: frozenset[str]
+    descendant_call_ids: frozenset[int]
+    nodes: tuple[_SubtreeNodeSpec, ...]
+
+
+_DepAnalysisCacheEntry = tuple[
+    _KeyedWeakRef,
+    _CachedCallTemplate,
+    _CachedSubtreePlan | None,
+    types.CodeType,
+    tuple[Any, ...] | None,
+    tuple[tuple[str, Any], ...] | None,
+    tuple[tuple[str, Any], ...] | None,
+    tuple[tuple[str, Any], ...],
+    tuple[tuple[str, Any], ...],
+]
+
+
+def _dep_template_checks_match(tmpl: _CachedCallTemplate) -> bool:
+    dep_checks = tmpl.dep_edge_checks
+    if dep_checks:
+        for (
+            dep_obj,
+            expected_dep,
+            expected_use_cache,
+            expected_scope,
+            expected_conc,
+            expected_scopes,
+        ) in dep_checks:
+            if (
+                dep_obj.dependency is not expected_dep
+                or dep_obj.use_cache is not expected_use_cache
+                or dep_obj.scope != expected_scope
+                or dep_obj._concurrency is not expected_conc
+            ):
+                return False
+            if expected_scopes is not None:
+                if type(dep_obj) is not params.Security:
+                    return False
+                cur_scopes = tuple(dep_obj.scopes) if dep_obj.scopes is not None else ()
+                if cur_scopes != expected_scopes:
+                    return False
+    fi_checks = tmpl.field_info_checks
+    if fi_checks:
+        for raw_fi, snap_fp in fi_checks:
+            if (
+                raw_fi.default_factory is not None
+                or raw_fi.examples is not None
+                or raw_fi.json_schema_extra is not None
+                or raw_fi.field_title_generator is not None
+                or raw_fi.exclude_if is not None
+                or getattr(raw_fi, "openapi_examples", None) is not None
+                or _fingerprint_field_info_fast(raw_fi) != snap_fp
+            ):
+                return False
+    schema_checks = tmpl.schema_checks
+    if schema_checks:
+        for model_cls, expected_schema in schema_checks:
+            if (
+                getattr(model_cls, "__pydantic_core_schema__", None)
+                is not expected_schema
+            ):
+                return False
+    return True
+
+
+def _build_subtree_plan(
+    *,
+    root_call: Callable[..., Any],
+    root_target_fn: types.FunctionType,
+    root_is_plain_fn: bool,
+    root_tmpl: _CachedCallTemplate,
+    root_pre_snap: _TypedSigSnapshot,
+    build_cache: _DependantBuildCache,
+) -> _CachedSubtreePlan | None:
+    if not root_tmpl.sub_dep_specs:
+        return None
+    root_call_id = id(root_call)
+    try:
+        root_ref: weakref.ref[types.FunctionType] = weakref.ref(root_target_fn)
+    except TypeError:
+        return None
+    nodes: list[_SubtreeNodeSpec | None] = [None]
+    idx_by_call_id: dict[int, int] = {}
+
+    def _merge_node(
+        call_obj: Callable[..., Any],
+        is_plain_fn: bool,
+        target_fn_ref: weakref.ref[types.FunctionType],
+        tmpl: _CachedCallTemplate,
+        snap_code: types.CodeType,
+        snap_defaults: tuple[Any, ...] | None,
+        snap_kwdefaults: tuple[tuple[str, Any], ...] | None,
+        snap_ann: tuple[tuple[str, Any], ...] | None,
+        snap_globals: tuple[tuple[str, Any], ...],
+        snap_builtins: tuple[tuple[str, Any], ...],
+        src_nodes: tuple[_SubtreeNodeSpec, ...] | None,
+        src_idx: int,
+    ) -> int | None:
+        cid = id(call_obj)
+        if cid == root_call_id:
+            return None
+        existing = idx_by_call_id.get(cid)
+        if existing is not None:
+            existing_node = nodes[existing]
+            if existing_node is None or existing_node.call is not call_obj:
+                return None
+            return existing
+        if len(nodes) >= _MAX_SUBTREE_PLAN_NODES:
+            return None
+        my_idx = len(nodes)
+        nodes.append(None)
+        idx_by_call_id[cid] = my_idx
+        mapped_children: list[_SubtreeChildEdge] = []
+        if src_nodes is not None:
+            src_node = src_nodes[src_idx]
+            if not src_node.children and src_node.call is call_obj:
+                nodes[my_idx] = src_node
+                return my_idx
+            for (
+                e_name,
+                e_own,
+                e_use_cache,
+                e_scope,
+                e_conc,
+                src_child_idx,
+            ) in src_node.children:
+                src_child = src_nodes[src_child_idx]
+                if src_child.call is None:
+                    return None
+                mapped_idx = _merge_node(
+                    src_child.call,
+                    src_child.is_plain_fn,
+                    src_child.target_fn_ref,
+                    src_child.tmpl,
+                    src_child.snap_code,
+                    src_child.snap_defaults,
+                    src_child.snap_kwdefaults,
+                    src_child.snap_ann,
+                    src_child.snap_globals,
+                    src_child.snap_builtins,
+                    src_nodes,
+                    src_child_idx,
+                )
+                if mapped_idx is None:
+                    return None
+                mapped_children.append(
+                    (e_name, e_own, e_use_cache, e_scope, e_conc, mapped_idx)
+                )
+        elif tmpl.sub_dep_specs:
+            return None
+        nodes[my_idx] = _SubtreeNodeSpec(
+            call=call_obj,
+            is_plain_fn=is_plain_fn,
+            target_fn_ref=target_fn_ref,
+            tmpl=tmpl,
+            snap_code=snap_code,
+            snap_defaults=snap_defaults,
+            snap_kwdefaults=snap_kwdefaults,
+            snap_ann=snap_ann,
+            snap_globals=snap_globals,
+            snap_builtins=snap_builtins,
+            children=tuple(mapped_children),
+        )
+        return my_idx
+
+    root_children: list[_SubtreeChildEdge] = []
+    node_cache_info = build_cache.node_cache_info
+    for (
+        spec_name,
+        spec_call,
+        spec_own_scopes,
+        spec_use_cache,
+        spec_scope,
+        spec_concurrency,
+    ) in root_tmpl.sub_dep_specs:
+        child_info = node_cache_info.get(id(spec_call))
+        if child_info is None or child_info[0] is not spec_call:
+            return None
+        c_call, c_target_fn, c_is_plain_fn, c_entry = child_info
+        (
+            _c_ref,
+            c_tmpl,
+            c_plan,
+            c_code,
+            c_defaults,
+            c_kwdefaults,
+            c_ann,
+            c_globals,
+            c_builtins,
+        ) = c_entry
+        if c_tmpl.sub_dep_specs and c_plan is None:
+            return None
+        try:
+            c_fn_ref: weakref.ref[types.FunctionType] = weakref.ref(c_target_fn)
+        except TypeError:
+            return None
+        mapped_idx = _merge_node(
+            c_call,
+            c_is_plain_fn,
+            c_fn_ref,
+            c_tmpl,
+            c_code,
+            c_defaults,
+            c_kwdefaults,
+            c_ann,
+            c_globals,
+            c_builtins,
+            c_plan.nodes if c_plan is not None else None,
+            0,
+        )
+        if mapped_idx is None:
+            return None
+        root_children.append(
+            (
+                spec_name,
+                spec_own_scopes,
+                spec_use_cache,
+                spec_scope,
+                spec_concurrency,
+                mapped_idx,
+            )
+        )
+
+    (
+        r_code,
+        r_defaults,
+        r_kwdefaults,
+        r_ann,
+        r_globals,
+        r_builtins,
+        _r_has_str,
+    ) = root_pre_snap
+    nodes[0] = _SubtreeNodeSpec(
+        call=None,
+        is_plain_fn=root_is_plain_fn,
+        target_fn_ref=root_ref,
+        tmpl=root_tmpl,
+        snap_code=r_code,
+        snap_defaults=r_defaults,
+        snap_kwdefaults=r_kwdefaults,
+        snap_ann=r_ann,
+        snap_globals=r_globals,
+        snap_builtins=r_builtins,
+        children=tuple(root_children),
+    )
+    final_nodes: list[_SubtreeNodeSpec] = []
+    all_params: set[str] = set()
+    desc_call_ids: set[int] = set()
+    for idx, n in enumerate(nodes):
+        if n is None:
+            return None
+        final_nodes.append(n)
+        all_params.update(n.tmpl.param_names)
+        if idx > 0:
+            if n.call is None:
+                return None
+            desc_call_ids.add(id(n.call))
+    return _CachedSubtreePlan(
+        all_param_names=frozenset(all_params),
+        descendant_call_ids=frozenset(desc_call_ids),
+        nodes=tuple(final_nodes),
+    )
+
+
+def _new_dependant_from_cached_template(
+    tmpl: _CachedCallTemplate,
+    *,
+    dependencies: list[Dependant],
+    name: str | None,
+    call: Callable[..., Any],
+    own_oauth_scopes: list[str] | None,
+    parent_oauth_scopes: list[str] | None,
+    use_cache: bool,
+    path: str,
+    scope: Literal["function", "request"] | None,
+    concurrency: _DependencyConcurrency | None,
+) -> Dependant:
+    return Dependant(
+        query_params=(
+            _ScopeTrackedList([_clone_model_field(f) for f in tmpl.query_params])
+            if tmpl.query_params
+            else None
+        ),
+        header_params=(
+            _ScopeTrackedList([_clone_model_field(f) for f in tmpl.header_params])
+            if tmpl.header_params
+            else None
+        ),
+        cookie_params=(
+            _ScopeTrackedList([_clone_model_field(f) for f in tmpl.cookie_params])
+            if tmpl.cookie_params
+            else None
+        ),
+        dependencies=dependencies,
+        name=name,
+        call=call,
+        request_param_name=tmpl.request_param_name,
+        websocket_param_name=tmpl.websocket_param_name,
+        http_connection_param_name=tmpl.http_connection_param_name,
+        response_param_name=tmpl.response_param_name,
+        background_tasks_param_name=tmpl.background_tasks_param_name,
+        security_scopes_param_name=tmpl.security_scopes_param_name,
+        own_oauth_scopes=own_oauth_scopes,
+        parent_oauth_scopes=parent_oauth_scopes,
+        use_cache=use_cache,
+        path=path,
+        scope=scope,
+        concurrency=concurrency,
+    )
+
+
+def _instantiate_subtree_node(
+    nodes: tuple[_SubtreeNodeSpec, ...],
+    node_idx: int,
+    *,
+    call: Callable[..., Any],
+    path: str,
+    name: str | None,
+    own_key: tuple[str, ...] | None,
+    parent_key: tuple[str, ...] | None,
+    use_cache: bool,
+    scope: Literal["function", "request"] | None,
+    concurrency: _DependencyConcurrency | None,
+    build_cache: _DependantBuildCache,
+) -> Dependant:
+    call_id = id(call)
+    subtree_key: _SubtreeKey = (call_id, own_key, parent_key, scope)
+    conc_key = id(concurrency) if concurrency is not None else None
+    exact_key: _ExactKey = (subtree_key, name, use_cache, conc_key)
+    cached_exact = build_cache.exact_sub_dependants.get(exact_key)
+    if (
+        cached_exact is not None
+        and cached_exact.call is call
+        and cached_exact.concurrency is concurrency
+    ):
+        return cached_exact
+    cached_sub = build_cache.sub_dependants.get(subtree_key)
+    if cached_sub is not None and cached_sub.call is call:
+        cloned = _clone_dependant_for_edge(
+            cached_sub,
+            name=name,
+            use_cache=use_cache,
+            concurrency=concurrency,
+        )
+        build_cache.exact_sub_dependants[exact_key] = cloned
+        return cloned
+    node = nodes[node_idx]
+    tmpl = node.tmpl
+    dependencies: list[Dependant] = _ScopeTrackedList()
+    if node.children:
+        if parent_key and own_key:
+            child_parent_key: tuple[str, ...] = parent_key + own_key
+        elif parent_key:
+            child_parent_key = parent_key
+        elif own_key:
+            child_parent_key = own_key
+        else:
+            child_parent_key = ()
+        for (
+            spec_name,
+            spec_own_scopes,
+            spec_use_cache,
+            spec_scope,
+            spec_concurrency,
+            child_idx,
+        ) in node.children:
+            if (
+                spec_scope == "function"
+                and tmpl.is_gen
+                and (not scope or scope == "request")
+            ):
+                call_name = getattr(call, "__name__", "<unnamed_callable>")
+                raise DependencyScopeError(
+                    f'The dependency "{call_name}" has a scope of '
+                    '"request", it cannot depend on dependencies with scope "function".'
+                )
+            child_call = nodes[child_idx].call
+            assert child_call is not None
+            dependencies.append(
+                _instantiate_subtree_node(
+                    nodes,
+                    child_idx,
+                    call=child_call,
+                    path=path,
+                    name=spec_name,
+                    own_key=spec_own_scopes,
+                    parent_key=child_parent_key,
+                    use_cache=spec_use_cache,
+                    scope=spec_scope,
+                    concurrency=spec_concurrency,
+                    build_cache=build_cache,
+                )
+            )
+    own_list: list[str] | None = (
+        _ScopeTrackedList(own_key)
+        if own_key
+        else (_ScopeTrackedList() if own_key is not None else None)
+    )
+    parent_list: list[str] | None = (
+        _ScopeTrackedList(parent_key)
+        if parent_key
+        else (_ScopeTrackedList() if parent_key is not None else None)
+    )
+    dependant = _new_dependant_from_cached_template(
+        tmpl,
+        dependencies=dependencies,
+        name=name,
+        call=call,
+        own_oauth_scopes=own_list,
+        parent_oauth_scopes=parent_list,
+        use_cache=use_cache,
+        path=path,
+        scope=scope,
+        concurrency=concurrency,
+    )
+    build_cache.call_analysis[call_id] = (
+        dependant,
+        tmpl.is_gen,
+        tmpl.sub_dep_specs,
+    )
+    build_cache.sub_dependants[subtree_key] = dependant
+    build_cache.exact_sub_dependants[exact_key] = dependant
+    return dependant
+
+
+_DEP_ANALYSIS_LOCK = threading.RLock()
+
+
+class _DependantCallAnalysisCache:
+    __slots__ = ("_cache", "_lock", "_evict_ref", "_maxsize")
+
+    def __init__(
+        self,
+        maxsize: int = 1024,
+        *,
+        lock: threading.RLock = _DEP_ANALYSIS_LOCK,
+    ) -> None:
+        cache: dict[int, _DepAnalysisCacheEntry] = {}
+        self._cache = cache
+        self._lock = lock
+        self._maxsize = maxsize
+
+        def _evict_ref(dead_ref: _KeyedWeakRef) -> None:
+            key = dead_ref.key
+            with lock:
+                entry = cache.get(key)
+                if entry is not None and entry[0] is dead_ref:
+                    cache.pop(key, None)
+
+        self._evict_ref = _evict_ref
+
+    def get_with_plan(
+        self,
+        target_fn: types.FunctionType,
+        call: Callable[..., Any],
+        path_param_names: set[str],
+        call_stack: tuple[Callable[..., Any], ...],
+    ) -> tuple[
+        _CachedCallTemplate | None,
+        _CachedSubtreePlan | None,
+        _DepAnalysisCacheEntry | None,
+    ]:
+        key = id(target_fn)
+        cache = self._cache
+        with self._lock:
+            entry = cache.get(key)
+            if entry is None:
+                return None, None, None
+            (
+                ref,
+                tmpl,
+                subtree_plan,
+                snap_code,
+                snap_defaults,
+                snap_kwdefaults,
+                snap_ann,
+                snap_globals,
+                snap_builtins,
+            ) = entry
+            if ref() is not target_fn:
+                return None, None, None
+            if path_param_names and not tmpl.param_names.isdisjoint(path_param_names):
+                return None, None, None
+            if not _snapshot_matches_function(
+                target_fn,
+                snap_code,
+                snap_defaults,
+                snap_kwdefaults,
+                snap_ann,
+                snap_globals,
+                snap_builtins,
+            ):
+                return None, None, None
+            if not _dep_template_checks_match(tmpl):
+                return None, None, None
+            valid_plan: _CachedSubtreePlan | None = None
+            if subtree_plan is not None:
+                if not path_param_names or subtree_plan.all_param_names.isdisjoint(
+                    path_param_names
+                ):
+                    desc_ids = subtree_plan.descendant_call_ids
+                    has_cycle = id(call) in desc_ids
+                    if not has_cycle and call_stack:
+                        for c in call_stack:
+                            if id(c) in desc_ids:
+                                has_cycle = True
+                                break
+                    if not has_cycle:
+                        all_ok = True
+                        for node in subtree_plan.nodes[1:]:
+                            t_fn = node.target_fn_ref()
+                            if t_fn is None:
+                                all_ok = False
+                                break
+                            if node.is_plain_fn:
+                                fn_dict = t_fn.__dict__
+                                if fn_dict and (
+                                    "__signature__" in fn_dict
+                                    or "__wrapped__" in fn_dict
+                                    or "__annotate__" in fn_dict
+                                    or "__call__" in fn_dict
+                                ):
+                                    all_ok = False
+                                    break
+                                if (
+                                    _HAS_PEP649_ANNOTATE
+                                    and getattr(t_fn, "__annotate__", None) is not None
+                                ):
+                                    all_ok = False
+                                    break
+                            else:
+                                assert node.call is not None
+                                resolved_fn, _ = _resolve_cacheable_sig_target(
+                                    node.call
+                                )
+                                if resolved_fn is not t_fn:
+                                    all_ok = False
+                                    break
+                            if not _snapshot_matches_function(
+                                t_fn,
+                                node.snap_code,
+                                node.snap_defaults,
+                                node.snap_kwdefaults,
+                                node.snap_ann,
+                                node.snap_globals,
+                                node.snap_builtins,
+                            ) or not _dep_template_checks_match(node.tmpl):
+                                all_ok = False
+                                break
+                        if all_ok:
+                            valid_plan = subtree_plan
+                        else:
+                            cache.pop(key, None)
+                            return None, None, None
+            del cache[key]
+            cache[key] = entry
+            return tmpl, valid_plan, entry
+
+    def prepare_put(self, target_fn: types.FunctionType) -> _TypedSigSnapshot | None:
+        return _prepare_sig_snapshot(target_fn)
+
+    def commit_put(
+        self,
+        target_fn: types.FunctionType,
+        pre_snap: _TypedSigSnapshot,
+        tmpl: _CachedCallTemplate,
+        subtree_plan: _CachedSubtreePlan | None,
+        signature_params: Mapping[str, inspect.Parameter],
+    ) -> _DepAnalysisCacheEntry | None:
+        (
+            snap_code,
+            snap_defaults,
+            snap_kwdefaults,
+            snap_ann,
+            snap_globals,
+            snap_builtins,
+            has_str_param_ann,
+        ) = pre_snap
+        if not _signature_params_match_snapshot(
+            signature_params.values(), snap_code, snap_defaults, snap_kwdefaults
+        ):
+            return None
+        if not has_str_param_ann:
+            ann_map = dict(snap_ann) if snap_ann is not None else {}
+            for p in signature_params.values():
+                expected_ann = ann_map.get(p.name, inspect.Parameter.empty)
+                if p.annotation is not expected_ann:
+                    return None
+        for p in signature_params.values():
+            if (
+                _contains_unresolved_forward_ref(p.annotation)
+                or not _is_safe_sig_cache_obj(
+                    p.default, target_fn, allow_mutable_containers=False
+                )
+                or not _is_safe_sig_cache_obj(
+                    p.annotation, target_fn, allow_mutable_containers=False
+                )
+            ):
+                return None
+        key = id(target_fn)
+        try:
+            ref = _KeyedWeakRef(target_fn, key, self._evict_ref)
+        except TypeError:
+            return None
+        entry: _DepAnalysisCacheEntry = (
+            ref,
+            tmpl,
+            subtree_plan,
+            snap_code,
+            snap_defaults,
+            snap_kwdefaults,
+            snap_ann,
+            snap_globals,
+            snap_builtins,
+        )
+        cache = self._cache
+        with self._lock:
+            if not _snapshot_matches_function(
+                target_fn,
+                snap_code,
+                snap_defaults,
+                snap_kwdefaults,
+                snap_ann,
+                snap_globals,
+                snap_builtins,
+            ):
+                return None
+            if not _dep_template_checks_match(tmpl):
+                return None
+            if key in cache:
+                del cache[key]
+            cache[key] = entry
+            if len(cache) > self._maxsize:
+                cache.pop(next(iter(cache)), None)
+        return entry
+
+
+_FUNC_DEP_ANALYSIS_CACHE = _DependantCallAnalysisCache(maxsize=1024)
+_BOUND_CALL_DEP_ANALYSIS_CACHE = _DependantCallAnalysisCache(maxsize=512)
+
 
 def _resolve_cacheable_sig_target(
     call: Callable[..., Any],
@@ -1154,10 +2265,14 @@ def _resolve_cacheable_sig_target(
     if type(call) is types.FunctionType:
         fn_dict = call.__dict__
         if (
-            "__signature__" not in fn_dict
-            and "__wrapped__" not in fn_dict
-            and getattr(call, "__annotate__", None) is None
-        ):
+            not fn_dict
+            or (
+                "__signature__" not in fn_dict
+                and "__wrapped__" not in fn_dict
+                and "__annotate__" not in fn_dict
+                and "__call__" not in fn_dict
+            )
+        ) and (not _HAS_PEP649_ANNOTATE or getattr(call, "__annotate__", None) is None):
             return call, _FUNC_TYPED_SIG_CACHE
         return None, None
     if not isinstance(call, type) and not isinstance(call, partial):
@@ -1188,9 +2303,18 @@ def _resolve_cacheable_sig_target(
             if (
                 not has_sig_or_wrapped
                 and type(dunder_call) is types.FunctionType
-                and "__signature__" not in dunder_call.__dict__
-                and "__wrapped__" not in dunder_call.__dict__
-                and getattr(dunder_call, "__annotate__", None) is None
+                and (
+                    not dunder_call.__dict__
+                    or (
+                        "__signature__" not in dunder_call.__dict__
+                        and "__wrapped__" not in dunder_call.__dict__
+                        and "__annotate__" not in dunder_call.__dict__
+                    )
+                )
+                and (
+                    not _HAS_PEP649_ANNOTATE
+                    or getattr(dunder_call, "__annotate__", None) is None
+                )
             ):
                 call_any: Any = call
                 bound = call_any.__call__
@@ -1221,7 +2345,12 @@ def _get_signature(call: Callable[..., Any]) -> inspect.Signature:
 _DEFAULT_GET_SIGNATURE: Any = _get_signature
 
 
-def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
+def _get_typed_signature_impl(
+    call: Callable[..., Any],
+    *,
+    skip_cache_prepare: bool = False,
+    pre_snap_override: _TypedSigSnapshot | None = None,
+) -> inspect.Signature:
     can_cache = (
         _get_signature is _DEFAULT_GET_SIGNATURE
         and get_typed_annotation is _DEFAULT_GET_TYPED_ANNOTATION
@@ -1236,7 +2365,10 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
             cached = sig_cache.get(target_fn)
             if cached is not None:
                 return cached
-            pre_snap = sig_cache.prepare_put(target_fn)
+            if pre_snap_override is not None:
+                pre_snap = pre_snap_override
+            elif not skip_cache_prepare:
+                pre_snap = sig_cache.prepare_put(target_fn)
     if (
         pre_snap is not None
         and pre_snap[6]
@@ -1261,10 +2393,12 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
             else:
                 signature = inspect.signature(call)
         else:
-            if any(
-                _contains_unresolved_forward_ref(p.annotation)
-                for p in signature.parameters.values()
-            ):
+            has_unresolved = False
+            for p in signature.parameters.values():
+                if _contains_unresolved_forward_ref(p.annotation):
+                    has_unresolved = True
+                    break
+            if has_unresolved:
                 eval_succeeded = False
                 if sys.version_info >= (3, 14):
                     from annotationlib import Format
@@ -1278,15 +2412,20 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
         signature = _get_signature(call)
     params_vals = signature.parameters.values()
     raw_ann = target_fn.__annotations__ if target_fn is not None else None
-    has_str_param = any(isinstance(p.annotation, str) for p in params_vals)
-    has_str_nonetype = (
-        eval_succeeded
-        and type(raw_ann) is dict
-        and any(
-            p.annotation is type(None) and type(raw_ann.get(p.name)) is str
-            for p in params_vals
-        )
-    )
+    has_str_param = False
+    has_str_nonetype = False
+    check_str_nonetype = eval_succeeded and type(raw_ann) is dict
+    for p in params_vals:
+        p_ann = p.annotation
+        if isinstance(p_ann, str):
+            has_str_param = True
+        elif (
+            check_str_nonetype
+            and p_ann is type(None)
+            and raw_ann is not None
+            and type(raw_ann.get(p.name)) is str
+        ):
+            has_str_nonetype = True
     if (
         can_cache
         and eval_succeeded
@@ -1339,6 +2478,10 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
     ):
         sig_cache.commit_put(target_fn, pre_snap, typed_signature)
     return typed_signature
+
+
+def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
+    return _get_typed_signature_impl(call)
 
 
 _DEFAULT_GET_TYPED_SIGNATURE: Any = get_typed_signature
@@ -1636,11 +2779,130 @@ def get_dependant(
                 path=path,
                 scope=scope,
                 concurrency=concurrency,
+                call=call,
             )
             if _allow_cache:
                 _build_cache.sub_dependants[subtree_key] = dependant
                 _build_cache.exact_sub_dependants[exact_key] = dependant
             return dependant
+
+    dep_target_fn: types.FunctionType | None = None
+    dep_sig_cache: _TypedSignatureCache | None = None
+    dep_is_plain_fn = False
+    dep_analysis_cache: _DependantCallAnalysisCache | None = None
+    dep_pre_snap: _TypedSigSnapshot | None = None
+    if (
+        _allow_cache
+        and _build_cache is not None
+        and _out_return_annotation is None
+        and _build_cache.use_global_cache
+    ):
+        dep_target_fn, dep_sig_cache = _resolve_cacheable_sig_target(call)
+        if dep_target_fn is not None and dep_sig_cache is not None:
+            dep_is_plain_fn = dep_sig_cache is _FUNC_TYPED_SIG_CACHE
+            dep_analysis_cache = (
+                _FUNC_DEP_ANALYSIS_CACHE
+                if dep_is_plain_fn
+                else _BOUND_CALL_DEP_ANALYSIS_CACHE
+            )
+            cached_tmpl, cached_plan, cached_entry = dep_analysis_cache.get_with_plan(
+                dep_target_fn,
+                call,
+                _build_cache.path_param_names,
+                _call_stack,
+            )
+            if cached_tmpl is not None:
+                assert cached_entry is not None
+                if cached_plan is not None or not cached_tmpl.sub_dep_specs:
+                    _build_cache.node_cache_info[call_id] = (
+                        call,
+                        dep_target_fn,
+                        dep_is_plain_fn,
+                        cached_entry,
+                    )
+                if cached_plan is not None:
+                    return _instantiate_subtree_node(
+                        cached_plan.nodes,
+                        0,
+                        call=call,
+                        path=path,
+                        name=name,
+                        own_key=own_key,
+                        parent_key=parent_key,
+                        use_cache=use_cache,
+                        scope=scope,
+                        concurrency=concurrency,
+                        build_cache=_build_cache,
+                    )
+                dependencies = _ScopeTrackedList()
+                if cached_tmpl.sub_dep_specs:
+                    next_call_stack = (*_call_stack, call)
+                    current_scopes = (parent_oauth_scopes or []) + (
+                        own_oauth_scopes or []
+                    )
+                    for (
+                        spec_name,
+                        spec_call,
+                        spec_own_scopes,
+                        spec_use_cache,
+                        spec_scope,
+                        spec_concurrency,
+                    ) in cached_tmpl.sub_dep_specs:
+                        if (
+                            spec_scope == "function"
+                            and cached_tmpl.is_gen
+                            and (not scope or scope == "request")
+                        ):
+                            call_name = getattr(call, "__name__", "<unnamed_callable>")
+                            raise DependencyScopeError(
+                                f'The dependency "{call_name}" has a scope of '
+                                '"request", it cannot depend on dependencies with scope "function".'
+                            )
+                        dependencies.append(
+                            get_dependant(
+                                path=path,
+                                call=spec_call,
+                                name=spec_name,
+                                own_oauth_scopes=_ScopeTrackedList(spec_own_scopes),
+                                parent_oauth_scopes=_ScopeTrackedList(current_scopes),
+                                use_cache=spec_use_cache,
+                                scope=spec_scope,
+                                concurrency=spec_concurrency,
+                                _call_stack=next_call_stack,
+                                _build_cache=_build_cache,
+                                _allow_cache=True,
+                            )
+                        )
+                dependant = _new_dependant_from_cached_template(
+                    cached_tmpl,
+                    dependencies=dependencies,
+                    name=name,
+                    call=call,
+                    own_oauth_scopes=(
+                        _ScopeTrackedList(own_oauth_scopes)
+                        if own_oauth_scopes is not None
+                        else None
+                    ),
+                    parent_oauth_scopes=(
+                        _ScopeTrackedList(parent_oauth_scopes)
+                        if parent_oauth_scopes is not None
+                        else None
+                    ),
+                    use_cache=use_cache,
+                    path=path,
+                    scope=scope,
+                    concurrency=concurrency,
+                )
+                assert subtree_key is not None and exact_key is not None
+                _build_cache.call_analysis[call_id] = (
+                    dependant,
+                    cached_tmpl.is_gen,
+                    cached_tmpl.sub_dep_specs,
+                )
+                _build_cache.sub_dependants[subtree_key] = dependant
+                _build_cache.exact_sub_dependants[exact_key] = dependant
+                return dependant
+            dep_pre_snap = dep_analysis_cache.prepare_put(dep_target_fn)
 
     next_call_stack = (*_call_stack, call)
     dependant = Dependant(
@@ -1667,12 +2929,61 @@ def get_dependant(
     ):
         endpoint_signature, _ret_ann = _get_typed_signature_and_return(call)
         _out_return_annotation.append(_ret_ann)
+    elif (
+        dep_pre_snap is not None
+        and dep_pre_snap[6]
+        and dep_target_fn is not None
+        and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
+    ):
+        frozen_dep_sig = _eval_signature_from_snapshot(
+            call, dep_target_fn, dep_pre_snap
+        )
+        if frozen_dep_sig is not None:
+            endpoint_signature = frozen_dep_sig
+            if dep_sig_cache is not None:
+                dep_sig_cache.commit_put(dep_target_fn, dep_pre_snap, frozen_dep_sig)
+        else:
+            dep_pre_snap = None
+            endpoint_signature = _get_typed_signature_impl(
+                call, skip_cache_prepare=True
+            )
+    elif (
+        dep_analysis_cache is not None
+        and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
+    ):
+        endpoint_signature = _get_typed_signature_impl(
+            call,
+            skip_cache_prepare=True,
+            pre_snap_override=dep_pre_snap,
+        )
     else:
         endpoint_signature = get_typed_signature(call)
     signature_params = endpoint_signature.parameters
     is_gen_for_scope_check: bool | None = None
     sub_dep_specs: list[_SubDepSpec] | None = [] if _build_cache is not None else None
+    dep_edge_checks: list[_DepEdgeCheck] | None = (
+        [] if dep_pre_snap is not None else None
+    )
+    field_info_checks: list[tuple[FieldInfo, tuple[Any, ...]]] | None = (
+        [] if dep_pre_snap is not None else None
+    )
+    dep_cache_checks_ok = dep_pre_snap is not None
     for param_name, param in signature_params.items():
+        if dep_cache_checks_ok and dep_target_fn is not None:
+            raw_dep_obj, raw_fi_objs, has_standalone_pgm = _extract_raw_param_objects(
+                param
+            )
+            if has_standalone_pgm:
+                dep_cache_checks_ok = False
+            elif raw_fi_objs:
+                for raw_fi_obj in raw_fi_objs:
+                    fp = _fingerprint_field_info(raw_fi_obj, dep_target_fn)
+                    if fp is None or field_info_checks is None:
+                        dep_cache_checks_ok = False
+                        break
+                    field_info_checks.append((raw_fi_obj, fp))
+        else:
+            raw_dep_obj = None
         param_details = analyze_param(
             param_name=param_name,
             annotation=param.annotation,
@@ -1682,6 +2993,32 @@ def get_dependant(
         if param_details.depends is not None:
             dep_call = param_details.depends.dependency
             assert dep_call
+            if dep_cache_checks_ok:
+                if (
+                    raw_dep_obj is None
+                    or dep_edge_checks is None
+                    or type(raw_dep_obj) not in (params.Depends, params.Security)
+                ):
+                    dep_cache_checks_ok = False
+                else:
+                    dep_edge_checks.append(
+                        (
+                            raw_dep_obj,
+                            raw_dep_obj.dependency,
+                            raw_dep_obj.use_cache,
+                            raw_dep_obj.scope,
+                            raw_dep_obj._concurrency,
+                            (
+                                (
+                                    tuple(raw_dep_obj.scopes)
+                                    if raw_dep_obj.scopes is not None
+                                    else ()
+                                )
+                                if isinstance(raw_dep_obj, params.Security)
+                                else None
+                            ),
+                        )
+                    )
             if param_details.depends.scope == "function":
                 if is_gen_for_scope_check is None:
                     is_gen_for_scope_check = _is_gen_callable(
@@ -1744,10 +3081,85 @@ def get_dependant(
             add_param_to_fields(field=param_details.field, dependant=dependant)
     if _build_cache is not None:
         assert sub_dep_specs is not None
+        sub_dep_specs_tuple = tuple(sub_dep_specs)
+        cached_is_gen_val = bool(is_gen_for_scope_check)
+        if (
+            dep_cache_checks_ok
+            and dep_pre_snap is not None
+            and dep_target_fn is not None
+            and dep_analysis_cache is not None
+            and dep_edge_checks is not None
+            and field_info_checks is not None
+            and not dependant.body_params
+            and not dependant.path_params
+            and (
+                not path_param_names
+                or frozenset(signature_params.keys()).isdisjoint(path_param_names)
+            )
+            and _can_use_dep_analysis_cache()
+        ):
+            schema_checks = _collect_model_field_schema_checks(
+                (
+                    *dependant.query_params,
+                    *dependant.header_params,
+                    *dependant.cookie_params,
+                )
+            )
+            if schema_checks is not None:
+                cached_is_gen_val = (
+                    bool(is_gen_for_scope_check)
+                    if is_gen_for_scope_check is not None
+                    else (_is_gen_callable(call) or _is_async_gen_callable(call))
+                )
+                tmpl = _CachedCallTemplate(
+                    param_names=frozenset(signature_params.keys()),
+                    query_params=tuple(
+                        _clone_model_field(f) for f in dependant.query_params
+                    ),
+                    header_params=tuple(
+                        _clone_model_field(f) for f in dependant.header_params
+                    ),
+                    cookie_params=tuple(
+                        _clone_model_field(f) for f in dependant.cookie_params
+                    ),
+                    request_param_name=dependant.request_param_name,
+                    websocket_param_name=dependant.websocket_param_name,
+                    http_connection_param_name=dependant.http_connection_param_name,
+                    response_param_name=dependant.response_param_name,
+                    background_tasks_param_name=dependant.background_tasks_param_name,
+                    security_scopes_param_name=dependant.security_scopes_param_name,
+                    is_gen=cached_is_gen_val,
+                    sub_dep_specs=sub_dep_specs_tuple,
+                    dep_edge_checks=tuple(dep_edge_checks),
+                    field_info_checks=tuple(field_info_checks),
+                    schema_checks=schema_checks,
+                )
+                subtree_plan = _build_subtree_plan(
+                    root_call=call,
+                    root_target_fn=dep_target_fn,
+                    root_is_plain_fn=dep_is_plain_fn,
+                    root_tmpl=tmpl,
+                    root_pre_snap=dep_pre_snap,
+                    build_cache=_build_cache,
+                )
+                committed_entry = dep_analysis_cache.commit_put(
+                    dep_target_fn,
+                    dep_pre_snap,
+                    tmpl,
+                    subtree_plan,
+                    signature_params,
+                )
+                if committed_entry is not None:
+                    _build_cache.node_cache_info[call_id] = (
+                        call,
+                        dep_target_fn,
+                        dep_is_plain_fn,
+                        committed_entry,
+                    )
         _build_cache.call_analysis[call_id] = (
             dependant,
-            bool(is_gen_for_scope_check),
-            tuple(sub_dep_specs),
+            cached_is_gen_val,
+            sub_dep_specs_tuple,
         )
         if _allow_cache:
             assert subtree_key is not None and exact_key is not None
@@ -2030,6 +3442,29 @@ def add_param_to_fields(*, field: ModelField, dependant: Dependant) -> None:
             f"non-body parameters must be in path, query, header or cookie: {field.name}"
         )
         dependant.cookie_params.append(field)
+
+
+_DEFAULT_GET_DEPENDANT: Any = get_dependant
+_DEFAULT_ANALYZE_PARAM: Any = analyze_param
+_DEFAULT_CREATE_MODEL_FIELD: Any = create_model_field
+_DEFAULT_ADD_PARAM_TO_FIELDS: Any = add_param_to_fields
+_DEFAULT_IS_GEN_CALLABLE: Any = _is_gen_callable
+_DEFAULT_IS_ASYNC_GEN_CALLABLE: Any = _is_async_gen_callable
+
+
+def _can_use_dep_analysis_cache() -> bool:
+    return (
+        _get_signature is _DEFAULT_GET_SIGNATURE
+        and get_typed_annotation is _DEFAULT_GET_TYPED_ANNOTATION
+        and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
+        and get_dependant is _DEFAULT_GET_DEPENDANT
+        and inspect.signature is _DEFAULT_INSPECT_SIGNATURE
+        and analyze_param is _DEFAULT_ANALYZE_PARAM
+        and create_model_field is _DEFAULT_CREATE_MODEL_FIELD
+        and add_param_to_fields is _DEFAULT_ADD_PARAM_TO_FIELDS
+        and _is_gen_callable is _DEFAULT_IS_GEN_CALLABLE
+        and _is_async_gen_callable is _DEFAULT_IS_ASYNC_GEN_CALLABLE
+    )
 
 
 _DEFAULT_ASYNCCONTEXTMANAGER = asynccontextmanager

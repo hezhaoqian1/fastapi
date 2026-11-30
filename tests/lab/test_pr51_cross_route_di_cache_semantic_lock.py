@@ -22,10 +22,15 @@ from fastapi import (
     Form,
     Header,
     Path,
+    Query,
     Security,
 )
 from fastapi.dependencies import utils as dep_utils
-from fastapi.exceptions import DependencyScopeError, FastAPIError
+from fastapi.exceptions import (
+    DependencyScopeError,
+    FastAPIDeprecationWarning,
+    FastAPIError,
+)
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer, SecurityScopes
 from fastapi.testclient import TestClient
@@ -582,4 +587,543 @@ def test_pr51_lock_zero_dynamic_memory_leak_and_concurrent_registration() -> Non
     assert all(len(s["paths"]) == 10 for s in schemas)
     assert all(
         "OAuth2PasswordBearer" in s["components"]["securitySchemes"] for s in schemas
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Module-level cached subtree plan: pattern metadata, descendant mutation,
+#    diamond SecurityScopes, and BaseModel Query model_rebuild(force=True)
+# ---------------------------------------------------------------------------
+
+_MOD_PATTERN_HEADER = Header(description="Tenant pattern", pattern=r"^[a-z]+$")
+_MOD_OAUTH2 = OAuth2PasswordBearer(
+    tokenUrl="/mod-tok", scopes={"read": "Read", "write": "Write"}
+)
+
+
+def _mod_leaf_pattern(
+    x_pat: str = _MOD_PATTERN_HEADER,
+) -> str:
+    return x_pat
+
+
+def _mod_mid_pattern(
+    pat: Annotated[str, Depends(_mod_leaf_pattern)],
+) -> str:
+    return pat
+
+
+def _mod_outer_pattern(
+    mid: Annotated[str, Depends(_mod_mid_pattern)],
+) -> str:
+    return mid
+
+
+def _mod_sec_leaf(
+    scopes: SecurityScopes,
+    token: Annotated[str, Depends(_MOD_OAUTH2)],
+) -> dict[str, Any]:
+    return {"token": token, "scopes": list(scopes.scopes)}
+
+
+def _mod_branch_read(
+    s: Annotated[dict[str, Any], Security(_mod_sec_leaf, scopes=["read"])],
+) -> dict[str, Any]:
+    return s
+
+
+def _mod_branch_write(
+    s: Annotated[dict[str, Any], Security(_mod_sec_leaf, scopes=["write"])],
+) -> dict[str, Any]:
+    return s
+
+
+def _mod_diamond_sec(
+    a: Annotated[dict[str, Any], Depends(_mod_branch_read)],
+    b: Annotated[dict[str, Any], Depends(_mod_branch_write)],
+) -> dict[str, Any]:
+    return {"a": a, "b": b}
+
+
+class _ModQueryFilter(BaseModel):
+    q: str = "init"
+
+
+def _mod_dep_query_model(
+    flt: Annotated[_ModQueryFilter, Query()],
+) -> dict[str, Any]:
+    return flt.model_dump()
+
+
+def test_pr51_lock_subtree_pattern_metadata_isolation_and_descendant_invalidation() -> (
+    None
+):
+    orig_pattern = _MOD_PATTERN_HEADER.metadata[0].pattern
+    try:
+        app1 = FastAPI()
+
+        @app1.get("/p1")
+        def p1(v: Annotated[str, Depends(_mod_outer_pattern)]) -> dict[str, str]:
+            return {"v": v}
+
+        @app1.get("/p2")
+        def p2(v: Annotated[str, Depends(_mod_outer_pattern)]) -> dict[str, str]:
+            return {"v": v}
+
+        @app1.get("/p2b")
+        def p2b(v: Annotated[str, Depends(_mod_outer_pattern)]) -> dict[str, str]:
+            return {"v": v}
+
+        r1 = next(r for r in app1.routes if isinstance(r, APIRoute) and r.path == "/p1")
+        r2 = next(r for r in app1.routes if isinstance(r, APIRoute) and r.path == "/p2")
+        r2b = next(
+            r for r in app1.routes if isinstance(r, APIRoute) and r.path == "/p2b"
+        )
+        leaf1 = r1.dependant.dependencies[0].dependencies[0].dependencies[0]
+        leaf2 = r2.dependant.dependencies[0].dependencies[0].dependencies[0]
+        leaf2b = r2b.dependant.dependencies[0].dependencies[0].dependencies[0]
+
+        # Cache-hit route metadata mutation MUST NOT leak into other routes or cached prototype
+        assert leaf1.header_params[0].field_info.metadata
+        assert leaf2.header_params[0].field_info.metadata
+        assert leaf2b.header_params[0].field_info.metadata
+        assert (
+            leaf2.header_params[0].field_info.metadata[0]
+            is not leaf2b.header_params[0].field_info.metadata[0]
+        )
+        assert (
+            leaf2.header_params[0].field_info.metadata[0]
+            is not _MOD_PATTERN_HEADER.metadata[0]
+        )
+        leaf2.header_params[0].field_info.metadata[0].pattern = r"^[0-9]+$"
+        assert leaf2b.header_params[0].field_info.metadata[0].pattern == r"^[a-z]+$"
+        assert _MOD_PATTERN_HEADER.metadata[0].pattern == r"^[a-z]+$"
+
+        # In-place mutation of the leaf dependency's _PydanticGeneralMetadata MUST
+        # invalidate the outer 3-level cached subtree plan on the next route.
+        _MOD_PATTERN_HEADER.metadata[0].pattern = r"^[0-9]+$"
+
+        @app1.get("/p3")
+        def p3(v: Annotated[str, Depends(_mod_outer_pattern)]) -> dict[str, str]:
+            return {"v": v}
+
+        client = TestClient(app1)
+        assert client.get("/p2b", headers={"x-pat": "abc"}).status_code == 200
+        assert client.get("/p2b", headers={"x-pat": "123"}).status_code == 422
+        assert client.get("/p3", headers={"x-pat": "123"}).status_code == 200
+        assert client.get("/p3", headers={"x-pat": "abc"}).status_code == 422
+    finally:
+        _MOD_PATTERN_HEADER.metadata[0].pattern = orig_pattern
+
+
+def test_pr51_lock_cached_subtree_diamond_security_scopes() -> None:
+    app = FastAPI()
+
+    @app.get("/d1")
+    def d1(d: Annotated[dict[str, Any], Depends(_mod_diamond_sec)]) -> dict[str, Any]:
+        return d
+
+    @app.get("/d2")
+    def d2(d: Annotated[dict[str, Any], Depends(_mod_diamond_sec)]) -> dict[str, Any]:
+        return d
+
+    client = TestClient(app)
+    for path in ("/d1", "/d2"):
+        resp = client.get(path, headers={"Authorization": "Bearer tok123"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["a"]["scopes"] == ["read"]
+        assert body["b"]["scopes"] == ["write"]
+        assert body["a"]["token"] == "tok123"
+
+
+def test_pr51_lock_query_basemodel_model_rebuild_invalidation() -> None:
+    app = FastAPI()
+
+    @app.get("/qm1")
+    def qm1(
+        d: Annotated[dict[str, Any], Depends(_mod_dep_query_model)],
+    ) -> dict[str, Any]:
+        return d
+
+    @app.get("/qm2")
+    def qm2(
+        d: Annotated[dict[str, Any], Depends(_mod_dep_query_model)],
+    ) -> dict[str, Any]:
+        return d
+
+    orig_fields = dict(_ModQueryFilter.model_fields)
+    orig_ann = dict(_ModQueryFilter.__annotations__)
+    try:
+        from pydantic.fields import FieldInfo as PydanticFieldInfo
+
+        _ModQueryFilter.model_fields["extra"] = PydanticFieldInfo(
+            annotation=int, default=42
+        )
+        _ModQueryFilter.__annotations__["extra"] = int
+        _ModQueryFilter.model_rebuild(force=True)
+
+        @app.get("/qm3")
+        def qm3(
+            d: Annotated[dict[str, Any], Depends(_mod_dep_query_model)],
+        ) -> dict[str, Any]:
+            return d
+
+        client = TestClient(app)
+        assert client.get("/qm2?q=hi").json() == {"q": "hi"}
+        assert client.get("/qm3?q=hi&extra=7").json() == {"q": "hi", "extra": 7}
+    finally:
+        _ModQueryFilter.model_fields.clear()
+        _ModQueryFilter.model_fields.update(orig_fields)
+        _ModQueryFilter.__annotations__.clear()
+        _ModQueryFilter.__annotations__.update(orig_ann)
+        _ModQueryFilter.model_rebuild(force=True)
+
+
+# ---------------------------------------------------------------------------
+# 8. Multi-app same-process isolation & adversarial FieldInfo / ABA locks
+# ---------------------------------------------------------------------------
+
+
+def _mod_shared_tenant_or_path(
+    tenant_id: str = "default-tenant",
+    x_pat: str = _MOD_PATTERN_HEADER,
+) -> dict[str, str]:
+    return {"tenant_id": tenant_id, "x_pat": x_pat}
+
+
+def _mod_shared_service_layer(
+    ctx: Annotated[dict[str, str], Depends(_mod_shared_tenant_or_path)],
+    sec: Annotated[dict[str, Any], Depends(_mod_sec_leaf)],
+) -> dict[str, Any]:
+    return {"ctx": ctx, "sec": sec}
+
+
+def _mod_shared_outer_dag(
+    svc: Annotated[dict[str, Any], Depends(_mod_shared_service_layer)],
+) -> dict[str, Any]:
+    return svc
+
+
+def test_pr51_lock_multi_app_same_process_isolation() -> None:
+    """Multiple FastAPI apps alive simultaneously in the same process sharing the
+    exact same 3-level module-level DI DAG MUST remain 100% isolated across:
+    - colliding path vs query parameters
+    - distinct Security scopes & router parameterless dependencies
+    - distinct app.dependency_overrides
+    - post-registration mutation of app_a's Dependant / FieldInfo / metadata
+    """
+    app_a = FastAPI(title="App A")
+    app_b = FastAPI(title="App B")
+    app_c = FastAPI(title="App C")
+
+    # App A: path parameter `{tenant_id}` collides with leaf dep's `tenant_id`
+    # AND attaches `Security(..., scopes=["read"])` plus its own override.
+    @app_a.get(
+        "/tenants/{tenant_id}",
+        dependencies=[Security(_mod_sec_leaf, scopes=["read"])],
+    )
+    def ep_a(
+        data: Annotated[
+            dict[str, Any], Security(_mod_shared_outer_dag, scopes=["read"])
+        ],
+    ) -> dict[str, Any]:
+        return {"app": "a", "data": data}
+
+    # App B: NO path parameter (so `tenant_id` stays a query param), router-level
+    # parameterless dependency with `scopes=["write"]`, and a different override.
+    router_b = APIRouter(
+        prefix="/b",
+        dependencies=[Security(_mod_sec_leaf, scopes=["write"])],
+    )
+
+    @router_b.get("/items")
+    def ep_b(
+        data: Annotated[
+            dict[str, Any], Security(_mod_shared_outer_dag, scopes=["write"])
+        ],
+    ) -> dict[str, Any]:
+        return {"app": "b", "data": data}
+
+    app_b.include_router(router_b)
+
+    # App C: shares the exact same cached 3-level DAG with NO overrides and NO scopes.
+    @app_c.get("/clean")
+    def ep_c(
+        data: Annotated[dict[str, Any], Depends(_mod_shared_outer_dag)],
+    ) -> dict[str, Any]:
+        return {"app": "c", "data": data}
+
+    # Verify structural / OpenAPI isolation across all 3 apps
+    schema_a = app_a.openapi()
+    schema_b = app_b.openapi()
+    schema_c = app_c.openapi()
+
+    params_a = {
+        (p["name"], p["in"])
+        for p in schema_a["paths"]["/tenants/{tenant_id}"]["get"]["parameters"]
+    }
+    params_b = {
+        (p["name"], p["in"]) for p in schema_b["paths"]["/b/items"]["get"]["parameters"]
+    }
+    params_c = {
+        (p["name"], p["in"]) for p in schema_c["paths"]["/clean"]["get"]["parameters"]
+    }
+    assert ("tenant_id", "path") in params_a
+    assert ("tenant_id", "query") in params_b
+    assert ("tenant_id", "query") in params_c
+    assert ("x-pat", "header") in params_a
+    assert ("x-pat", "header") in params_b
+    assert ("x-pat", "header") in params_c
+
+    # Distinct per-app dependency_overrides MUST NOT bleed across apps
+    app_a.dependency_overrides[_mod_shared_tenant_or_path] = lambda: {
+        "tenant_id": "override-a",
+        "x_pat": "aaa",
+    }
+    app_b.dependency_overrides[_mod_shared_tenant_or_path] = lambda: {
+        "tenant_id": "override-b",
+        "x_pat": "bbb",
+    }
+
+    # Mutate App A's Dependant & FieldInfo & metadata in place after registration
+    route_a = next(
+        r
+        for r in app_a.routes
+        if isinstance(r, APIRoute) and r.path == "/tenants/{tenant_id}"
+    )
+    route_b = next(
+        r for r in router_b.routes if isinstance(r, APIRoute) and r.path == "/b/items"
+    )
+    route_c = next(
+        r for r in app_c.routes if isinstance(r, APIRoute) and r.path == "/clean"
+    )
+
+    leaf_a = route_a.dependant.dependencies[-1].dependencies[0].dependencies[0]
+    leaf_b = route_b.dependant.dependencies[-1].dependencies[0].dependencies[0]
+    leaf_c = route_c.dependant.dependencies[0].dependencies[0].dependencies[0]
+
+    assert leaf_a is not leaf_b and leaf_b is not leaf_c and leaf_a is not leaf_c
+    assert leaf_a.header_params[0] is not leaf_b.header_params[0]
+    assert leaf_b.header_params[0] is not leaf_c.header_params[0]
+
+    leaf_a.header_params[0].field_info.description = "APP_A_ONLY_MUTATED"
+    leaf_a.header_params[0].field_info.metadata = []
+    route_a.dependant.dependencies.append(route_a.dependant.dependencies[0])
+
+    # Also mutate App C's cache-hit Dependant / FieldInfo / _PydanticGeneralMetadata
+    # and register a 4th App D afterward to prove cached prototypes stay pristine.
+    assert (
+        leaf_c.header_params[0].field_info.metadata[0]
+        is not _MOD_PATTERN_HEADER.metadata[0]
+    )
+    leaf_c.header_params[0].field_info.description = "APP_C_ONLY_MUTATED"
+    leaf_c.header_params[0].field_info.metadata[0].pattern = r"^[0-9]+$"
+
+    app_d = FastAPI(title="App D")
+
+    @app_d.get("/after")
+    def ep_d(
+        data: Annotated[dict[str, Any], Depends(_mod_shared_outer_dag)],
+    ) -> dict[str, Any]:
+        return {"app": "d", "data": data}
+
+    route_d = next(
+        r for r in app_d.routes if isinstance(r, APIRoute) and r.path == "/after"
+    )
+    leaf_d = route_d.dependant.dependencies[0].dependencies[0].dependencies[0]
+
+    assert leaf_b.header_params[0].field_info.description == "Tenant pattern"
+    assert leaf_d.header_params[0].field_info.description == "Tenant pattern"
+    assert leaf_b.header_params[0].field_info.metadata[0].pattern == r"^[a-z]+$"
+    assert leaf_d.header_params[0].field_info.metadata[0].pattern == r"^[a-z]+$"
+    assert _MOD_PATTERN_HEADER.metadata[0].pattern == r"^[a-z]+$"
+
+    # Live runtime checks across all 4 apps simultaneously
+    client_a = TestClient(app_a)
+    client_b = TestClient(app_b)
+    client_c = TestClient(app_c)
+    client_d = TestClient(app_d)
+
+    ra = client_a.get(
+        "/tenants/acme",
+        headers={"Authorization": "Bearer tok-a", "x-pat": "abc"},
+    )
+    assert ra.status_code == 200
+    assert ra.json()["data"]["ctx"] == {"tenant_id": "override-a", "x_pat": "aaa"}
+    assert ra.json()["data"]["sec"] == {"token": "tok-a", "scopes": ["read"]}
+
+    rb = client_b.get(
+        "/b/items?tenant_id=beta",
+        headers={"Authorization": "Bearer tok-b", "x-pat": "abc"},
+    )
+    assert rb.status_code == 200
+    assert rb.json()["data"]["ctx"] == {"tenant_id": "override-b", "x_pat": "bbb"}
+    assert rb.json()["data"]["sec"] == {"token": "tok-b", "scopes": ["write"]}
+
+    rc = client_c.get(
+        "/clean?tenant_id=gamma",
+        headers={"Authorization": "Bearer tok-c", "x-pat": "xyz"},
+    )
+    assert rc.status_code == 200
+    assert rc.json()["data"]["ctx"] == {"tenant_id": "gamma", "x_pat": "xyz"}
+    assert rc.json()["data"]["sec"] == {"token": "tok-c", "scopes": []}
+
+    rd = client_d.get(
+        "/after?tenant_id=delta",
+        headers={"Authorization": "Bearer tok-d", "x-pat": "xyz"},
+    )
+    assert rd.status_code == 200
+    assert rd.json()["data"]["ctx"] == {"tenant_id": "delta", "x_pat": "xyz"}
+    assert rd.json()["data"]["sec"] == {"token": "tok-d", "scopes": []}
+    # App D MUST still enforce the original ^[a-z]+$ pattern despite App A & C mutations
+    assert (
+        client_d.get(
+            "/after",
+            headers={"Authorization": "Bearer tok-d", "x-pat": "999"},
+        ).status_code
+        == 422
+    )
+
+
+def test_pr51_lock_field_info_adversarial_mutations() -> None:
+    import warnings
+
+    # 1a. Param.example live mutation invalidation
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FastAPIDeprecationWarning)
+        q_ex = Query(default="a", example="v1")
+        q_ex_dict = Query(default="a", example={"k": "v1"})
+
+    def dep_ex(x: str = q_ex) -> str:
+        return x
+
+    def dep_ex_dict(x: str = q_ex_dict) -> str:
+        return x
+
+    app = FastAPI()
+
+    @app.get("/e1")
+    def e1(v: Annotated[str, Depends(dep_ex)]) -> dict[str, str]:
+        return {"v": v}
+
+    q_ex.example = "v2"
+
+    @app.get("/e2")
+    def e2(v: Annotated[str, Depends(dep_ex)]) -> dict[str, str]:
+        return {"v": v}
+
+    schema_e = app.openapi()
+    assert schema_e["paths"]["/e1"]["get"]["parameters"][0]["example"] == "v1"
+    assert schema_e["paths"]["/e2"]["get"]["parameters"][0]["example"] == "v2"
+
+    # 1b. Mutable Param.example dict MUST NOT be shared across routes via cache
+    @app.get("/ed1")
+    def ed1(v: Annotated[str, Depends(dep_ex_dict)]) -> dict[str, str]:
+        return {"v": v}
+
+    @app.get("/ed2")
+    def ed2(v: Annotated[str, Depends(dep_ex_dict)]) -> dict[str, str]:
+        return {"v": v}
+
+    q_ex_dict.example["k"] = "v2"
+
+    @app.get("/ed3")
+    def ed3(v: Annotated[str, Depends(dep_ex_dict)]) -> dict[str, str]:
+        return {"v": v}
+
+    schema_ed = app.openapi()
+    assert schema_ed["paths"]["/ed3"]["get"]["parameters"][0]["example"] == {"k": "v2"}
+    assert id(dep_ex_dict) not in dep_utils._FUNC_DEP_ANALYSIS_CACHE._cache
+
+    # 2. Standalone _PydanticGeneralMetadata in Annotated[...] MUST NOT serve stale pattern
+    pat_meta = Header(pattern=r"^[a-z]+$").metadata[0]
+
+    def dep_pgm(x: Annotated[str, pat_meta] = "abc") -> str:
+        return x
+
+    @app.get("/g1")
+    def g1(v: Annotated[str, Depends(dep_pgm)]) -> dict[str, str]:
+        return {"v": v}
+
+    assert id(dep_pgm) not in dep_utils._FUNC_DEP_ANALYSIS_CACHE._cache
+    pat_meta.pattern = r"^[0-9]+$"
+
+    @app.get("/g2")
+    def g2(v: Annotated[str, Depends(dep_pgm)]) -> dict[str, str]:
+        return {"v": v}
+
+    # 3. Mutable FieldInfo.default assigned post-init MUST NOT enter cache or leak across routes
+    q_ml = Query()
+    q_ml.default = ["a"]
+
+    def dep_ml(tags: list[str] = q_ml) -> list[str]:
+        return tags
+
+    @app.get("/ml1")
+    def ml1(v: Annotated[list[str], Depends(dep_ml)]) -> dict[str, list[str]]:
+        return {"v": v}
+
+    assert id(dep_ml) not in dep_utils._FUNC_DEP_ANALYSIS_CACHE._cache
+    q_ml.default.append("b")
+
+    @app.get("/ml2")
+    def ml2(v: Annotated[list[str], Depends(dep_ml)]) -> dict[str, list[str]]:
+        return {"v": v}
+
+    # 4. FieldInfo.validate_default slot mutation MUST invalidate cache
+    q_vd = Query(default="not_an_int")
+
+    def dep_vd(x: int = q_vd) -> int:
+        return x
+
+    @app.get("/v1")
+    def v1(v: Annotated[int, Depends(dep_vd)]) -> dict[str, int]:
+        return {"v": v}
+
+    q_vd.validate_default = True
+
+    @app.get("/v2")
+    def v2(v: Annotated[int, Depends(dep_vd)]) -> dict[str, int]:
+        return {"v": v}
+
+    client = TestClient(app)
+    assert client.get("/g1?x=abc").status_code == 200
+    assert client.get("/g2?x=123").status_code == 200
+    assert client.get("/g2?x=abc").status_code == 422
+
+    r_v1 = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/v1")
+    r_v2 = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/v2")
+    assert (
+        r_v1.dependant.dependencies[0].query_params[0].field_info.validate_default
+        is None
+    )
+    assert (
+        r_v2.dependant.dependencies[0].query_params[0].field_info.validate_default
+        is True
+    )
+    assert client.get("/v2").status_code == 422
+
+    # 5. Snapshot ABA default / kwdefault / code guard unit verification
+    def aba_fn(a: int = 1, *, b: str = "x") -> tuple[int, str]:
+        return a, b
+
+    snap = dep_utils._prepare_sig_snapshot(aba_fn)
+    assert snap is not None
+    sig_orig = dep_utils.get_typed_signature(aba_fn)
+    assert dep_utils._signature_params_match_snapshot(
+        sig_orig.parameters.values(), snap[0], snap[1], snap[2]
+    )
+    # Simulate an ABA signature captured when __defaults__ was (2,) or __kwdefaults__ was {"b": "y"}
+    aba_fn.__defaults__ = (2,)
+    sig_mut_pos = dep_utils.inspect.signature(aba_fn)
+    assert not dep_utils._signature_params_match_snapshot(
+        sig_mut_pos.parameters.values(), snap[0], snap[1], snap[2]
+    )
+    aba_fn.__defaults__ = (1,)
+    assert aba_fn.__kwdefaults__ is not None
+    aba_fn.__kwdefaults__["b"] = "y"
+    sig_mut_kw = dep_utils.inspect.signature(aba_fn)
+    assert not dep_utils._signature_params_match_snapshot(
+        sig_mut_kw.parameters.values(), snap[0], snap[1], snap[2]
     )
