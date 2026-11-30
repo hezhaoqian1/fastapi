@@ -23,24 +23,37 @@ Locks:
 import cProfile
 import json
 import pstats
-from collections.abc import MutableMapping
+from collections.abc import AsyncIterator, MutableMapping
 from typing import Annotated, Any
 
 import anyio
 import pytest
-from fastapi import Depends, FastAPI, Header, Query, Request, Security, WebSocket
+from fastapi import (
+    Cookie,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Security,
+    WebSocket,
+)
 from fastapi._compat import ModelField
 from fastapi.dependencies import utils as dep_utils
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import (
     APIKeyHeader,
+    APIKeyQuery,
     OAuth2PasswordBearer,
     SecurityScopes,
 )
 from fastapi.testclient import TestClient
 from pydantic import AfterValidator, BaseModel, TypeAdapter
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.requests import HTTPConnection
+from starlette.websockets import WebSocketDisconnect
 
 
 class _ItemIn(BaseModel):
@@ -571,3 +584,285 @@ def test_pr44_semantic_parity_invalidation_bailouts_and_monkeypatches(
     r_final = client.post("/order?q=6", json={"id": 5, "name": "e", "price": 6.0})
     assert r_final.status_code == 200
     assert json.loads(r_final.content) == {"q": 6, "id": 5}
+
+
+# ---------------------------------------------------------------------------
+# 3. Direct-Dispatch Exception Paths, Error Ordering & WS/Mid-Request Overrides
+# ---------------------------------------------------------------------------
+
+
+def test_pr44_direct_dispatch_exception_paths_and_ws_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oauth2 = OAuth2PasswordBearer(tokenUrl="/token")
+    api_key_h = APIKeyHeader(name="X-API-Key")
+    api_key_q = APIKeyQuery(name="api_key", auto_error=False)
+    app = FastAPI()
+
+    custom_401_seen: list[int] = []
+
+    @app.exception_handler(HTTPException)
+    async def _http_exc_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        custom_401_seen.append(exc.status_code)
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"handled": True, "detail": exc.detail},
+            headers=exc.headers,
+        )
+
+    @app.get("/sync-sec")
+    async def sync_sec(token: Annotated[str, Depends(oauth2)]) -> dict[str, str]:
+        return {"token": token}
+
+    @app.post("/multi-err/{item_id}")
+    async def multi_err(
+        item_id: int,
+        q: int,
+        x_num: Annotated[int, Header()],
+        c_num: Annotated[int, Cookie()],
+        payload: _ItemIn,
+    ) -> dict[str, Any]:
+        return {"id": item_id, "q": q, "x": x_num, "c": c_num, "p": payload.id}
+
+    # Async direct-dispatch yield + mid-request override mutation & whole-dict rebind
+    yield_events: list[str] = []
+
+    async def dep_yield_a() -> AsyncIterator[str]:
+        yield_events.append("enter")
+        try:
+            yield "res"
+        except ValueError:
+            yield_events.append("caught-value-error")
+            raise
+        finally:
+            yield_events.append("exit")
+
+    async def dep_step1() -> str:
+        return "orig-step1"
+
+    async def dep_mutator(
+        mode: str = "none",
+    ) -> str:
+        if mode == "mutate":
+            app.dependency_overrides[dep_step1] = lambda: "mutated-step1"
+        elif mode == "rebind":
+            app.dependency_overrides = {dep_step1: lambda: "rebound-step1"}
+        return mode
+
+    @app.get("/mid-override")
+    async def mid_override(
+        _m: Annotated[str, Depends(dep_mutator)],
+        s1: Annotated[str, Depends(dep_step1)],
+    ) -> dict[str, str]:
+        return {"s1": s1}
+
+    @app.get("/yield-err")
+    async def yield_err(
+        res: Annotated[str, Depends(dep_yield_a)],
+        q: int,
+        boom: bool = False,
+    ) -> dict[str, Any]:
+        if boom:
+            raise ValueError("endpoint-boom")
+        return {"res": res, "q": q}
+
+    # WebSocket direct-dispatch: dynamic dependency_overrides + 422 + yield cleanup
+    ws_events: list[str] = []
+
+    async def ws_dep() -> AsyncIterator[str]:
+        ws_events.append("ws-enter")
+        try:
+            yield "ws-orig"
+        finally:
+            ws_events.append("ws-exit")
+
+    @app.websocket("/ws-hard/{room}")
+    async def ws_hard(
+        websocket: WebSocket,
+        room: int,
+        val: Annotated[str, Depends(ws_dep)],
+    ) -> None:
+        await websocket.accept()
+        await websocket.send_json({"room": room, "val": val})
+        await websocket.close()
+
+    # Mid-bailout override mutation on sync-only compiled plan
+    @app.get("/sync-bailout-ovr")
+    async def sync_bailout_ovr(
+        qk: Annotated[str | None, Depends(api_key_q)],
+        hk: Annotated[str, Depends(api_key_h)],
+    ) -> dict[str, Any]:
+        return {"qk": qk, "hk": hk}
+
+    client = TestClient(app, raise_server_exceptions=False)
+
+    # (a) Sync compiled plan raising 401 HTTPException (custom exception handler invoked)
+    assert client.get("/sync-sec", headers={"Authorization": "Bearer ok"}).json() == {
+        "token": "ok"
+    }
+    r_401 = client.get("/sync-sec")
+    assert r_401.status_code == 401
+    assert r_401.json() == {"handled": True, "detail": "Not authenticated"}
+    assert custom_401_seen == [401]
+
+    # (b) Sync compiled plan exact 422 error ordering: path -> query -> header -> cookie -> body
+    assert (
+        client.post(
+            "/multi-err/1?q=2",
+            headers={"x-num": "3", "cookie": "c_num=4"},
+            json={"id": 5, "name": "ok", "price": 1.0},
+        ).status_code
+        == 200
+    )
+    r_422 = client.post(
+        "/multi-err/bad?q=bad",
+        headers={"x-num": "bad", "cookie": "c_num=bad"},
+        json={"id": "bad", "name": "ok", "price": 1.0},
+    )
+    assert r_422.status_code == 422
+    locs = [e["loc"] for e in r_422.json()["detail"]]
+    assert locs == [
+        ["path", "item_id"],
+        ["query", "q"],
+        ["header", "x-num"],
+        ["cookie", "c_num"],
+        ["body", "id"],
+    ]
+
+    # (c1) Mid-request dependency_overrides in-place mutation & whole-dict rebind
+    assert client.get("/mid-override?mode=none").json() == {"s1": "orig-step1"}
+    try:
+        assert client.get("/mid-override?mode=mutate").json() == {"s1": "mutated-step1"}
+    finally:
+        app.dependency_overrides.clear()
+
+    orig_ovr_dict = app.dependency_overrides
+    try:
+        assert client.get("/mid-override?mode=rebind").json() == {"s1": "rebound-step1"}
+    finally:
+        app.dependency_overrides = orig_ovr_dict
+        app.dependency_overrides.clear()
+
+    # (c2) Yield dependency LIFO cleanup on 422 & exception propagation on endpoint error
+    yield_events.clear()
+    assert client.get("/yield-err?q=1").status_code == 200
+    assert yield_events == ["enter", "exit"]
+
+    yield_events.clear()
+    assert client.get("/yield-err?q=not-int").status_code == 422
+    assert yield_events == ["enter", "exit"]
+
+    yield_events.clear()
+    assert client.get("/yield-err?q=1&boom=true").status_code == 500
+    assert yield_events == ["enter", "caught-value-error", "exit"]
+
+    # (d) WebSocket direct dispatch: warmed happy path -> override -> clear -> 422
+    ws_events.clear()
+    with client.websocket_connect("/ws-hard/7") as ws:
+        assert ws.receive_json() == {"room": 7, "val": "ws-orig"}
+    assert ws_events == ["ws-enter", "ws-exit"]
+
+    app.dependency_overrides[ws_dep] = lambda: "ws-overridden"
+    try:
+        ws_events.clear()
+        with client.websocket_connect("/ws-hard/8") as ws:
+            assert ws.receive_json() == {"room": 8, "val": "ws-overridden"}
+        assert ws_events == []
+    finally:
+        app.dependency_overrides.clear()
+
+    ws_events.clear()
+    with client.websocket_connect("/ws-hard/9") as ws:
+        assert ws.receive_json() == {"room": 9, "val": "ws-orig"}
+    assert ws_events == ["ws-enter", "ws-exit"]
+
+    ws_events.clear()
+    with pytest.raises(WebSocketDisconnect) as ws_exc:
+        with client.websocket_connect("/ws-hard/not-an-int"):
+            pass  # pragma: no cover
+    assert ws_exc.value.code == 1008
+    assert ws_events == ["ws-enter", "ws-exit"]
+
+    # (e) Sync-plan bailout with patched HTTPConnection.query_params must bail
+    # cleanly BEFORE executing step 0 (strictly 1x getter call) and honor
+    # step-0-induced override mutation on step 1 identically to _solve_dependant.
+    assert client.get(
+        "/sync-bailout-ovr?api_key=q1", headers={"X-API-Key": "h1"}
+    ).json() == {"qk": "q1", "hk": "h1"}
+
+    orig_qp_prop = HTTPConnection.query_params
+    qp_calls = 0
+
+    def _mutating_qp(self: HTTPConnection) -> QueryParams:
+        nonlocal qp_calls
+        qp_calls += 1
+        app.dependency_overrides[api_key_h] = lambda: "h-from-step0-ovr"
+        assert orig_qp_prop.fget is not None
+        return orig_qp_prop.fget(self)
+
+    monkeypatch.setattr(HTTPConnection, "query_params", property(_mutating_qp))
+    monkeypatch.setattr(api_key_h, "check_api_key", lambda k: f"patched-{k}")
+    try:
+        r_bail = client.get("/sync-bailout-ovr?api_key=q1", headers={"X-API-Key": "h1"})
+        assert r_bail.status_code == 200
+        assert r_bail.json() == {"qk": "q1", "hk": "h-from-step0-ovr"}
+        assert qp_calls == 1
+    finally:
+        monkeypatch.undo()
+        app.dependency_overrides.clear()
+
+    # (f) Warm sync-plan bailout in direct solve_dependencies when overrides
+    # mutate must fall straight through to _solve_dependant (0 recompiles, 1 sync call).
+    bail_route = next(
+        r
+        for r in app.routes
+        if isinstance(r, APIRoute) and r.path == "/sync-bailout-ovr"
+    )
+    compile_calls = 0
+    orig_compile = dep_utils._compile_solve_plan
+
+    def _counting_compile(*args: Any, **kwargs: Any) -> Any:
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_compile(*args, **kwargs)
+
+    sync_calls = 0
+
+    def _mutating_sync(**kwargs: Any) -> Any:
+        nonlocal sync_calls
+        sync_calls += 1
+        app.dependency_overrides[api_key_q] = lambda: "from-direct-ovr"
+        return None
+
+    monkeypatch.setattr(dep_utils, "_compile_solve_plan", _counting_compile)
+    monkeypatch.setattr(dep_utils, "_execute_compiled_plan_sync", _mutating_sync)
+    try:
+
+        async def _call_direct_solve() -> Any:
+            from contextlib import AsyncExitStack
+
+            async with AsyncExitStack() as req_stack, AsyncExitStack() as fn_stack:
+                scope = _make_http_scope(
+                    "GET",
+                    "/sync-bailout-ovr",
+                    query_string=b"api_key=q1",
+                    headers=[(b"host", b"testserver"), (b"x-api-key", b"h1")],
+                )
+                scope["fastapi_inner_astack"] = req_stack
+                scope["fastapi_function_astack"] = fn_stack
+                return await dep_utils.solve_dependencies(
+                    request=Request(scope),
+                    dependant=bail_route.dependant,
+                    dependency_overrides_provider=app,
+                    async_exit_stack=req_stack,
+                    embed_body_fields=False,
+                )
+
+        solved = anyio.run(_call_direct_solve)
+        assert solved.errors == []
+        assert solved.values == {"qk": "from-direct-ovr", "hk": "h1"}
+        assert compile_calls == 0
+        assert sync_calls == 1
+    finally:
+        monkeypatch.undo()
+        app.dependency_overrides.clear()

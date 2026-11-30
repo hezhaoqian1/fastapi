@@ -112,12 +112,15 @@ from fastapi.security.oauth2 import (
 )
 from fastapi.security.open_id_connect_url import OpenIdConnect
 from fastapi.security.utils import (
+    _CAN_FAST_COOKIES,
     _CAN_FAST_HEADERS,
     _CAN_FAST_QUERY_PARAMS,
     _DEFAULT_HEADERS,
     _DEFAULT_HEADERS_GET,
     _DEFAULT_HEADERS_GETITEM,
     _DEFAULT_HEADERS_GETLIST,
+    _DEFAULT_HTTP_CONN_COOKIES,
+    _DEFAULT_HTTP_CONN_QUERY_PARAMS,
     _DEFAULT_QUERY_PARAMS,
     _DEFAULT_QUERY_PARAMS_GET,
     _DEFAULT_QUERY_PARAMS_GETITEM,
@@ -4315,6 +4318,21 @@ def _execute_compiled_plan_sync(
                     fast_sec, request, cached_raw_h
                 )
             else:
+                if (
+                    fast_sec.expected_cls is APIKeyCookie
+                    and (
+                        not _CAN_FAST_COOKIES
+                        or type(request).cookies is not _DEFAULT_HTTP_CONN_COOKIES
+                    )
+                ) or (
+                    fast_sec.expected_cls is APIKeyQuery
+                    and (
+                        not _CAN_FAST_QUERY_PARAMS
+                        or type(request).query_params
+                        is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+                    )
+                ):
+                    return None
                 handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
             if not handled_sec:
                 return None
@@ -4509,70 +4527,103 @@ async def solve_dependencies(
                 )
                 if sync_solved is not None:
                     return sync_solved
-            return await _execute_compiled_plan(
-                plan=cached_plan,
-                request=request,
-                body=body,
-                background_tasks=background_tasks,
-                response=response,
-                overrides=overrides,
-                dependency_overrides_provider=dependency_overrides_provider,
-                request_astack=request_astack,
-                function_astack=function_astack,
-                embed_body_fields=embed_body_fields,
-                uses_scopes_cache=_uses_scopes_cache,
-            )
-        pre_version = _dep_models._DEPENDANT_PLAN_VERSION
-        if not (
-            isinstance(cached_plan, tuple)
-            and len(cached_plan) == 2
-            and cached_plan[0] is _UNCOMPILABLE_PLAN
-            and cached_plan[1] == pre_version
-        ):
-            compiled = _compile_solve_plan(dependant, _uses_scopes_cache)
-            if compiled is not None:
-                if _dep_models._DEPENDANT_PLAN_VERSION == compiled.plan_version:
-                    object.__setattr__(root_rt, "solve_plan", compiled)
-                    if compiled.is_empty:
-                        return SolvedDependency(
-                            values={},
-                            errors=[],
-                            background_tasks=background_tasks,
-                            response=response,
-                            dependency_cache={},
-                        )
-                    if compiled.is_sync_only:
-                        sync_solved = _execute_compiled_plan_sync(
-                            plan=compiled,
-                            request=request,
-                            body=body,
-                            background_tasks=background_tasks,
-                            response=response,
-                            overrides=overrides,
-                            dependency_overrides_provider=dependency_overrides_provider,
-                            embed_body_fields=embed_body_fields,
-                        )
-                        if sync_solved is not None:
-                            return sync_solved
-                    return await _execute_compiled_plan(
-                        plan=compiled,
-                        request=request,
-                        body=body,
-                        background_tasks=background_tasks,
-                        response=response,
-                        overrides=overrides,
-                        dependency_overrides_provider=dependency_overrides_provider,
-                        request_astack=request_astack,
-                        function_astack=function_astack,
-                        embed_body_fields=embed_body_fields,
-                        uses_scopes_cache=_uses_scopes_cache,
-                    )
-            elif _dep_models._DEPENDANT_PLAN_VERSION == pre_version:
-                object.__setattr__(
-                    root_rt,
-                    "solve_plan",
-                    (_UNCOMPILABLE_PLAN, pre_version),
+                overrides = (
+                    dependency_overrides_provider.dependency_overrides
+                    if dependency_overrides_provider and dependant.dependencies
+                    else None
                 )
+                if not (
+                    (overrides is None or (type(overrides) is dict and not overrides))
+                    and cached_plan.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
+                    and (not cached_plan.untracked_lists or _plan_is_valid(cached_plan))
+                ):
+                    cached_plan = None
+            if isinstance(cached_plan, _CompiledSolvePlan):
+                return await _execute_compiled_plan(
+                    plan=cached_plan,
+                    request=request,
+                    body=body,
+                    background_tasks=background_tasks,
+                    response=response,
+                    overrides=overrides,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    request_astack=request_astack,
+                    function_astack=function_astack,
+                    embed_body_fields=embed_body_fields,
+                    uses_scopes_cache=_uses_scopes_cache,
+                )
+        else:
+            pre_version = _dep_models._DEPENDANT_PLAN_VERSION
+            if not (
+                isinstance(cached_plan, tuple)
+                and len(cached_plan) == 2
+                and cached_plan[0] is _UNCOMPILABLE_PLAN
+                and cached_plan[1] == pre_version
+            ):
+                compiled = _compile_solve_plan(dependant, _uses_scopes_cache)
+                if compiled is not None:
+                    if _dep_models._DEPENDANT_PLAN_VERSION == compiled.plan_version:
+                        object.__setattr__(root_rt, "solve_plan", compiled)
+                        if compiled.is_empty:
+                            return SolvedDependency(
+                                values={},
+                                errors=[],
+                                background_tasks=background_tasks,
+                                response=response,
+                                dependency_cache={},
+                            )
+                        if compiled.is_sync_only:
+                            sync_solved = _execute_compiled_plan_sync(
+                                plan=compiled,
+                                request=request,
+                                body=body,
+                                background_tasks=background_tasks,
+                                response=response,
+                                overrides=overrides,
+                                dependency_overrides_provider=dependency_overrides_provider,
+                                embed_body_fields=embed_body_fields,
+                            )
+                            if sync_solved is not None:
+                                return sync_solved
+                            overrides = (
+                                dependency_overrides_provider.dependency_overrides
+                                if dependency_overrides_provider
+                                and dependant.dependencies
+                                else None
+                            )
+                            if not (
+                                (
+                                    overrides is None
+                                    or (type(overrides) is dict and not overrides)
+                                )
+                                and compiled.plan_version
+                                == _dep_models._DEPENDANT_PLAN_VERSION
+                                and (
+                                    not compiled.untracked_lists
+                                    or _plan_is_valid(compiled)
+                                )
+                            ):
+                                compiled = None
+                        if compiled is not None:
+                            return await _execute_compiled_plan(
+                                plan=compiled,
+                                request=request,
+                                body=body,
+                                background_tasks=background_tasks,
+                                response=response,
+                                overrides=overrides,
+                                dependency_overrides_provider=dependency_overrides_provider,
+                                request_astack=request_astack,
+                                function_astack=function_astack,
+                                embed_body_fields=embed_body_fields,
+                                uses_scopes_cache=_uses_scopes_cache,
+                            )
+                elif _dep_models._DEPENDANT_PLAN_VERSION == pre_version:
+                    object.__setattr__(
+                        root_rt,
+                        "solve_plan",
+                        (_UNCOMPILABLE_PLAN, pre_version),
+                    )
     if (
         not dependant.dependencies
         and not dependant.path_params

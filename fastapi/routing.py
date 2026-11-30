@@ -2836,7 +2836,48 @@ def get_request_handler(
                                 dependency_overrides_provider=dependency_overrides_provider,
                                 embed_body_fields=embed_body_fields,
                             )
-                        if solved_result is None:
+                            if solved_result is None:
+                                overrides = (
+                                    dependency_overrides_provider.dependency_overrides
+                                    if dependency_overrides_provider
+                                    and cached_plan.steps
+                                    else None
+                                )
+                                if (
+                                    (
+                                        overrides is None
+                                        or (type(overrides) is dict and not overrides)
+                                    )
+                                    and cached_plan.plan_version
+                                    == _dep_models._DEPENDANT_PLAN_VERSION
+                                    and (
+                                        not cached_plan.untracked_lists
+                                        or _plan_is_valid(cached_plan)
+                                    )
+                                ):
+                                    solved_result = await _execute_compiled_plan(
+                                        plan=cached_plan,
+                                        request=request,
+                                        body=body,
+                                        background_tasks=None,
+                                        response=None,
+                                        overrides=overrides,
+                                        dependency_overrides_provider=dependency_overrides_provider,
+                                        request_astack=async_exit_stack,
+                                        function_astack=function_astack,
+                                        embed_body_fields=embed_body_fields,
+                                        uses_scopes_cache=None,
+                                    )
+                                else:
+                                    solved_result = await solve_dependencies(
+                                        request=request,
+                                        dependant=dependant,
+                                        body=body,
+                                        dependency_overrides_provider=dependency_overrides_provider,
+                                        async_exit_stack=async_exit_stack,
+                                        embed_body_fields=embed_body_fields,
+                                    )
+                        else:
                             solved_result = await _execute_compiled_plan(
                                 plan=cached_plan,
                                 request=request,
@@ -3826,7 +3867,47 @@ def get_websocket_app(
                                 dependency_overrides_provider=dependency_overrides_provider,
                                 embed_body_fields=embed_body_fields,
                             )
-                        if solved_result is None:
+                            if solved_result is None:
+                                overrides = (
+                                    dependency_overrides_provider.dependency_overrides
+                                    if dependency_overrides_provider
+                                    and cached_plan.steps
+                                    else None
+                                )
+                                if (
+                                    (
+                                        overrides is None
+                                        or (type(overrides) is dict and not overrides)
+                                    )
+                                    and cached_plan.plan_version
+                                    == _dep_models._DEPENDANT_PLAN_VERSION
+                                    and (
+                                        not cached_plan.untracked_lists
+                                        or _plan_is_valid(cached_plan)
+                                    )
+                                ):
+                                    solved_result = await _execute_compiled_plan(
+                                        plan=cached_plan,
+                                        request=websocket,
+                                        body=Undefined,
+                                        background_tasks=None,
+                                        response=None,
+                                        overrides=overrides,
+                                        dependency_overrides_provider=dependency_overrides_provider,
+                                        request_astack=async_exit_stack,
+                                        function_astack=function_astack,
+                                        embed_body_fields=embed_body_fields,
+                                        uses_scopes_cache=None,
+                                    )
+                                else:
+                                    solved_result = await solve_dependencies(
+                                        request=websocket,
+                                        dependant=dependant,
+                                        dependency_overrides_provider=dependency_overrides_provider,
+                                        async_exit_stack=async_exit_stack,
+                                        embed_body_fields=embed_body_fields,
+                                    )
+                        else:
                             solved_result = await _execute_compiled_plan(
                                 plan=cached_plan,
                                 request=websocket,
