@@ -3,6 +3,7 @@ import dataclasses
 import inspect
 import operator
 import sys
+import threading
 import types
 from base64 import b64decode as _DEFAULT_B64DECODE
 from collections.abc import (
@@ -81,6 +82,7 @@ from fastapi.dependencies.models import (
     _impartial,
     _is_async_gen_callable,
     _is_gen_callable,
+    _KeyedWeakRef,
     _ScopeTrackedList,
     _unwrapped_call,
     _UsesScopesCache,
@@ -96,6 +98,7 @@ from fastapi.security.api_key import (
     APIKeyQuery,
     _get_api_key_header_value,
 )
+from fastapi.security.base import SecurityBase
 from fastapi.security.http import (
     HTTPAuthorizationCredentials,
     HTTPBase,
@@ -418,6 +421,322 @@ def get_flat_params(dependant: Dependant) -> list[ModelField]:
     return path_params + query_params + header_params + cookie_params
 
 
+_SIG_CACHE_MISSING: Any = object()
+_SIG_CACHE_MAXSIZE = 2048
+_SIG_SAFE_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset(
+    {int, str, float, bool, bytes, complex}
+)
+_DEFAULT_INSPECT_SIGNATURE: Any = inspect.signature
+
+
+def _is_safe_sig_cache_obj(
+    obj: Any,
+    target_fn: types.FunctionType,
+    depth: int = 0,
+) -> bool:
+    if depth > 6:
+        return False
+    if obj is target_fn:
+        return False
+    if (
+        obj is None
+        or obj is _SIG_CACHE_MISSING
+        or obj is inspect.Parameter.empty
+        or type(obj) in _SIG_SAFE_PRIMITIVE_TYPES
+    ):
+        return True
+    if isinstance(obj, Enum) or isinstance(obj, types.ModuleType):
+        return True
+    if isinstance(obj, type):
+        return "<locals>" not in getattr(obj, "__qualname__", "<locals>")
+    if type(obj) is types.FunctionType:
+        return obj.__closure__ is None and "<locals>" not in obj.__qualname__
+    if isinstance(obj, params.Depends):
+        return obj.dependency is None or _is_safe_sig_cache_obj(
+            obj.dependency, target_fn, depth + 1
+        )
+    if isinstance(obj, FieldInfo):
+        return (
+            obj.default_factory is None
+            and _is_safe_sig_cache_obj(obj.default, target_fn, depth + 1)
+            and all(
+                _is_safe_sig_cache_obj(m, target_fn, depth + 1) for m in obj.metadata
+            )
+        )
+    if isinstance(obj, SecurityBase):
+        return "<locals>" not in getattr(type(obj), "__qualname__", "<locals>")
+    if isinstance(obj, (tuple, list)):
+        return len(obj) <= 32 and all(
+            _is_safe_sig_cache_obj(x, target_fn, depth + 1) for x in obj
+        )
+    obj_cls = type(obj)
+    obj_mod = getattr(obj_cls, "__module__", "")
+    if obj_mod in ("typing", "typing_extensions"):
+        origin = get_origin(obj)
+        if origin is not None:
+            return (
+                _is_safe_sig_cache_obj(origin, target_fn, depth + 1)
+                and all(
+                    _is_safe_sig_cache_obj(a, target_fn, depth + 1)
+                    for a in get_args(obj)
+                )
+                and all(
+                    _is_safe_sig_cache_obj(m, target_fn, depth + 1)
+                    for m in getattr(obj, "__metadata__", ())
+                )
+            )
+        return True
+    origin = get_origin(obj)
+    if origin is not None:
+        return (
+            _is_safe_sig_cache_obj(origin, target_fn, depth + 1)
+            and all(
+                _is_safe_sig_cache_obj(a, target_fn, depth + 1) for a in get_args(obj)
+            )
+            and all(
+                _is_safe_sig_cache_obj(m, target_fn, depth + 1)
+                for m in getattr(obj, "__metadata__", ())
+            )
+        )
+    if obj_mod.startswith(("annotated_types", "pydantic", "fastapi.")) and (
+        "<locals>" not in getattr(obj_cls, "__qualname__", "<locals>")
+    ):
+        return True
+    return False
+
+
+_TypedSigCacheEntry = tuple[
+    _KeyedWeakRef,
+    inspect.Signature,
+    types.CodeType,
+    tuple[Any, ...] | None,
+    tuple[tuple[str, Any], ...] | None,
+    tuple[tuple[str, Any], ...] | None,
+    tuple[tuple[str, Any], ...],
+]
+
+
+class _TypedSignatureCache:
+    __slots__ = (
+        "_cache",
+        "_seen",
+        "_lock",
+        "_evict_ref",
+        "_maxsize",
+        "_admit_on_second",
+    )
+
+    def __init__(
+        self,
+        maxsize: int = _SIG_CACHE_MAXSIZE,
+        *,
+        admit_on_second: bool = False,
+    ) -> None:
+        cache: dict[int, _TypedSigCacheEntry] = {}
+        lock = threading.RLock()
+        self._cache = cache
+        self._seen: dict[int, None] = {}
+        self._lock = lock
+        self._maxsize = maxsize
+        self._admit_on_second = admit_on_second
+
+        def _evict_ref(dead_ref: _KeyedWeakRef) -> None:
+            key = dead_ref.key
+            with lock:
+                entry = cache.get(key)
+                if entry is not None and entry[0] is dead_ref:
+                    cache.pop(key, None)
+
+        self._evict_ref = _evict_ref
+
+    def get(self, target_fn: types.FunctionType) -> inspect.Signature | None:
+        key = id(target_fn)
+        cache = self._cache
+        with self._lock:
+            entry = cache.get(key)
+            if entry is None:
+                return None
+            (
+                ref,
+                sig,
+                snap_code,
+                snap_defaults,
+                snap_kwdefaults,
+                snap_ann,
+                snap_globals,
+            ) = entry
+            if ref() is not target_fn or target_fn.__code__ is not snap_code:
+                return None
+            if target_fn.__defaults__ is not snap_defaults:
+                return None
+            kw = target_fn.__kwdefaults__
+            if snap_kwdefaults is None:
+                if kw is not None:
+                    return None
+            elif (
+                kw is None
+                or len(kw) != len(snap_kwdefaults)
+                or any(
+                    kw.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_kwdefaults
+                )
+            ):
+                return None
+            ann = target_fn.__annotations__
+            if type(ann) is not dict:
+                return None
+            if snap_ann is None:
+                if ann:
+                    return None
+            elif len(ann) != len(snap_ann) or any(
+                ann.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_ann
+            ):
+                return None
+            if snap_globals:
+                g = target_fn.__globals__
+                if type(g) is not dict or any(
+                    g.get(k, _SIG_CACHE_MISSING) is not v for k, v in snap_globals
+                ):
+                    return None
+            del cache[key]
+            cache[key] = entry
+            return sig
+
+    def put(
+        self,
+        target_fn: types.FunctionType,
+        sig: inspect.Signature,
+    ) -> None:
+        key = id(target_fn)
+        if self._admit_on_second:
+            seen = self._seen
+            with self._lock:
+                if key not in seen and key not in self._cache:
+                    seen[key] = None
+                    if len(seen) > 512:
+                        seen.pop(next(iter(seen)), None)
+                    return
+                seen.pop(key, None)
+        ann = target_fn.__annotations__
+        if type(ann) is not dict:
+            return
+        g = target_fn.__globals__
+        if type(g) is not dict:
+            return
+        str_names: set[str] = set()
+        for k, v in ann.items():
+            if k == "return":
+                continue
+            if type(v) is str:
+                if "." in v:
+                    return
+                try:
+                    code_obj = compile(v, "<annotation>", "eval")
+                except SyntaxError:
+                    return
+                str_names.update(code_obj.co_names)
+        snap_globals: tuple[tuple[str, Any], ...] = (
+            tuple((name, g.get(name, _SIG_CACHE_MISSING)) for name in sorted(str_names))
+            if str_names
+            else ()
+        )
+        snap_defaults = target_fn.__defaults__
+        kw = target_fn.__kwdefaults__
+        snap_kwdefaults = tuple(kw.items()) if kw is not None else None
+        snap_ann = tuple(ann.items()) if ann else None
+        # Verify zero strong reference paths back to target_fn or ephemeral locals
+        for _, gv in snap_globals:
+            if not _is_safe_sig_cache_obj(gv, target_fn):
+                return
+        if snap_defaults is not None and not _is_safe_sig_cache_obj(
+            snap_defaults, target_fn
+        ):
+            return
+        if snap_kwdefaults is not None and any(
+            not _is_safe_sig_cache_obj(v, target_fn) for _, v in snap_kwdefaults
+        ):
+            return
+        if snap_ann is not None and any(
+            not _is_safe_sig_cache_obj(v, target_fn) for _, v in snap_ann
+        ):
+            return
+        for p in sig.parameters.values():
+            if not _is_safe_sig_cache_obj(
+                p.default, target_fn
+            ) or not _is_safe_sig_cache_obj(p.annotation, target_fn):
+                return
+        try:
+            ref = _KeyedWeakRef(target_fn, key, self._evict_ref)
+        except TypeError:
+            return
+        entry: _TypedSigCacheEntry = (
+            ref,
+            sig,
+            target_fn.__code__,
+            snap_defaults,
+            snap_kwdefaults,
+            snap_ann,
+            snap_globals,
+        )
+        cache = self._cache
+        with self._lock:
+            if key in cache:
+                del cache[key]
+            cache[key] = entry
+            if len(cache) > self._maxsize:
+                cache.pop(next(iter(cache)), None)
+
+
+_FUNC_TYPED_SIG_CACHE = _TypedSignatureCache(admit_on_second=True)
+_BOUND_CALL_TYPED_SIG_CACHE = _TypedSignatureCache(maxsize=512)
+
+
+def _resolve_cacheable_sig_target(
+    call: Callable[..., Any],
+) -> tuple[types.FunctionType | None, _TypedSignatureCache | None]:
+    if type(call) is types.FunctionType:
+        fn_dict = call.__dict__
+        if (
+            "__signature__" not in fn_dict
+            and "__wrapped__" not in fn_dict
+            and getattr(call, "__annotate__", None) is None
+        ):
+            return call, _FUNC_TYPED_SIG_CACHE
+        return None, None
+    if not isinstance(call, type) and not isinstance(call, partial):
+        inst_dict = getattr(call, "__dict__", None)
+        if inst_dict is None or (
+            "__call__" not in inst_dict
+            and "__signature__" not in inst_dict
+            and "__wrapped__" not in inst_dict
+        ):
+            cls = type(call)
+            dunder_call: Any = None
+            has_sig_or_wrapped = False
+            for base in cls.__mro__:
+                base_dict = base.__dict__
+                if "__signature__" in base_dict or "__wrapped__" in base_dict:
+                    has_sig_or_wrapped = True
+                    break
+                if dunder_call is None and "__call__" in base_dict:
+                    dunder_call = base_dict["__call__"]
+            if (
+                not has_sig_or_wrapped
+                and type(dunder_call) is types.FunctionType
+                and "__signature__" not in dunder_call.__dict__
+                and "__wrapped__" not in dunder_call.__dict__
+                and getattr(dunder_call, "__annotate__", None) is None
+            ):
+                call_any: Any = call
+                bound = call_any.__call__
+                if (
+                    isinstance(bound, types.MethodType)
+                    and bound.__func__ is dunder_call
+                    and bound.__self__ is call
+                ):
+                    return dunder_call, _BOUND_CALL_TYPED_SIG_CACHE
+    return None, None
+
+
 def _get_signature(call: Callable[..., Any]) -> inspect.Signature:
     try:
         signature = inspect.signature(call, eval_str=True)
@@ -433,20 +752,66 @@ def _get_signature(call: Callable[..., Any]) -> inspect.Signature:
     return signature
 
 
+_DEFAULT_GET_SIGNATURE: Any = _get_signature
+
+
 def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
-    signature = _get_signature(call)
-    unwrapped = _unwrapped_call(call)
-    globalns = getattr(unwrapped, "__globals__", {})
-    typed_params = [
-        inspect.Parameter(
-            name=param.name,
-            kind=param.kind,
-            default=param.default,
-            annotation=get_typed_annotation(param.annotation, globalns),
-        )
-        for param in signature.parameters.values()
-    ]
-    typed_signature = inspect.Signature(typed_params)
+    can_cache = (
+        _get_signature is _DEFAULT_GET_SIGNATURE
+        and get_typed_annotation is _DEFAULT_GET_TYPED_ANNOTATION
+        and inspect.signature is _DEFAULT_INSPECT_SIGNATURE
+    )
+    target_fn: types.FunctionType | None = None
+    sig_cache: _TypedSignatureCache | None = None
+    if can_cache:
+        target_fn, sig_cache = _resolve_cacheable_sig_target(call)
+        if target_fn is not None and sig_cache is not None:
+            cached = sig_cache.get(target_fn)
+            if cached is not None:
+                return cached
+    eval_succeeded = True
+    if can_cache and target_fn is not None:
+        try:
+            signature = inspect.signature(call, eval_str=True)
+        except NameError:
+            eval_succeeded = False
+            if sys.version_info >= (3, 14):
+                from annotationlib import Format
+
+                signature = inspect.signature(call, annotation_format=Format.FORWARDREF)
+            else:
+                signature = inspect.signature(call)
+    else:
+        signature = _get_signature(call)
+    params_vals = signature.parameters.values()
+    if (
+        can_cache
+        and eval_succeeded
+        and signature.return_annotation is inspect.Signature.empty
+        and not any(isinstance(p.annotation, str) for p in params_vals)
+    ):
+        typed_signature = signature
+    elif (
+        can_cache
+        and eval_succeeded
+        and not any(isinstance(p.annotation, str) for p in params_vals)
+    ):
+        typed_signature = inspect.Signature(list(params_vals))
+    else:
+        unwrapped = _unwrapped_call(call)
+        globalns = getattr(unwrapped, "__globals__", {})
+        typed_params = [
+            inspect.Parameter(
+                name=param.name,
+                kind=param.kind,
+                default=param.default,
+                annotation=get_typed_annotation(param.annotation, globalns),
+            )
+            for param in params_vals
+        ]
+        typed_signature = inspect.Signature(typed_params)
+    if can_cache and eval_succeeded and target_fn is not None and sig_cache is not None:
+        sig_cache.put(target_fn, typed_signature)
     return typed_signature
 
 
@@ -457,6 +822,9 @@ def get_typed_annotation(annotation: Any, globalns: dict[str, Any]) -> Any:
         if annotation is type(None):
             return None
     return annotation
+
+
+_DEFAULT_GET_TYPED_ANNOTATION: Any = get_typed_annotation
 
 
 def get_typed_return_annotation(call: Callable[..., Any]) -> Any:

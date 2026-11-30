@@ -1,8 +1,8 @@
 import inspect
 import sys
 import threading
+import types
 import weakref
-from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextlib import asynccontextmanager as asynccontextmanager
 from contextlib import contextmanager as contextmanager
@@ -28,6 +28,8 @@ else:  # pragma: no cover
 def _unwrapped_call(call: Callable[..., Any] | None) -> Any:
     if call is None:
         return call  # pragma: no cover
+    if type(call) is types.FunctionType and "__wrapped__" not in call.__dict__:
+        return call
     unwrapped = inspect.unwrap(_impartial(call))
     return unwrapped
 
@@ -437,8 +439,43 @@ class _CacheInfo(NamedTuple):
     currsize: int
 
 
+_CO_GENERATOR = inspect.CO_GENERATOR
+_CO_ASYNC_GENERATOR = inspect.CO_ASYNC_GENERATOR
+_CO_COROUTINE = inspect.CO_COROUTINE
+_CO_ITERABLE_COROUTINE = inspect.CO_ITERABLE_COROUTINE
+
+
+class _KeyedWeakRef(weakref.ref[Any]):
+    __slots__ = ("key",)
+    key: int
+
+    def __new__(
+        cls,
+        obj: Any,
+        key: int,
+        callback: Callable[[Any], Any],
+    ) -> Self:
+        return super().__new__(cls, obj, callback)
+
+    def __init__(
+        self,
+        obj: Any,
+        key: int,
+        callback: Callable[[Any], Any],
+    ) -> None:
+        self.key = key
+
+
 class _WeakCallableClassificationCache:
-    __slots__ = ("_func", "_maxsize", "_cache", "_lock", "_hits", "_misses")
+    __slots__ = (
+        "_func",
+        "_maxsize",
+        "_cache",
+        "_lock",
+        "_evict_ref",
+        "_hits",
+        "_misses",
+    )
 
     def __init__(
         self,
@@ -448,10 +485,21 @@ class _WeakCallableClassificationCache:
     ) -> None:
         self._func = func
         self._maxsize = maxsize
-        self._cache: OrderedDict[int, tuple[weakref.ref[Any], bool]] = OrderedDict()
-        self._lock = threading.RLock()
+        cache: dict[int, tuple[weakref.ref[Any], bool]] = {}
+        lock = threading.RLock()
+        self._cache = cache
+        self._lock = lock
         self._hits = 0
         self._misses = 0
+
+        def _evict_ref(dead_ref: _KeyedWeakRef) -> None:
+            key = dead_ref.key
+            with lock:
+                entry = cache.get(key)
+                if entry is not None and entry[0] is dead_ref:
+                    cache.pop(key, None)
+
+        self._evict_ref = _evict_ref
 
     def _make_evict(self, key: int) -> Callable[[weakref.ref[Any]], None]:
         cache = self._cache
@@ -467,17 +515,21 @@ class _WeakCallableClassificationCache:
 
     def __call__(self, call: Callable[..., Any]) -> bool:
         call_id = id(call)
+        cache = self._cache
         with self._lock:
-            entry = self._cache.get(call_id)
+            entry = cache.get(call_id)
             if entry is not None and entry[0]() is call:
                 self._hits += 1
-                self._cache.move_to_end(call_id)
+                del cache[call_id]
+                cache[call_id] = entry
                 return entry[1]
         result = self._func(call)
         new_entry: tuple[weakref.ref[Any], bool] | None = None
         if self._maxsize > 0:
             try:
-                ref = weakref.ref(call, self._make_evict(call_id))
+                ref: weakref.ref[Any] | None = _KeyedWeakRef(
+                    call, call_id, self._evict_ref
+                )
             except TypeError:
                 ref = None
             if ref is not None:
@@ -485,14 +537,16 @@ class _WeakCallableClassificationCache:
         with self._lock:
             self._misses += 1
             if new_entry is not None:
-                existing = self._cache.get(call_id)
+                existing = cache.get(call_id)
                 if existing is not None and existing[0]() is call:
-                    self._cache.move_to_end(call_id)
+                    del cache[call_id]
+                    cache[call_id] = existing
                 else:
-                    self._cache[call_id] = new_entry
-                    self._cache.move_to_end(call_id)
-                    if len(self._cache) > self._maxsize:
-                        self._cache.popitem(last=False)
+                    if call_id in cache:
+                        del cache[call_id]
+                    cache[call_id] = new_entry
+                    if len(cache) > self._maxsize:
+                        cache.pop(next(iter(cache)), None)
         return result
 
     def cache_clear(self) -> None:
@@ -578,6 +632,12 @@ def _get_security_scheme(*, dependant: Dependant) -> SecurityBase:
 
 
 def _is_gen_callable_uncached(call: Callable[..., Any]) -> bool:
+    if type(call) is types.FunctionType:
+        if call.__code__.co_flags & _CO_GENERATOR:
+            return True
+        d = call.__dict__
+        if not d or ("__wrapped__" not in d and "__call__" not in d):
+            return False
     if inspect.isgeneratorfunction(_impartial(call)) or inspect.isgeneratorfunction(
         _unwrapped_call(call)
     ):
@@ -609,6 +669,12 @@ def _is_gen_callable(call: Callable[..., Any] | None) -> bool:
 
 
 def _is_async_gen_callable_uncached(call: Callable[..., Any]) -> bool:
+    if type(call) is types.FunctionType:
+        if call.__code__.co_flags & _CO_ASYNC_GENERATOR:
+            return True
+        d = call.__dict__
+        if not d or ("__wrapped__" not in d and "__call__" not in d):
+            return False
     if inspect.isasyncgenfunction(_impartial(call)) or inspect.isasyncgenfunction(
         _unwrapped_call(call)
     ):
@@ -642,6 +708,19 @@ def _is_async_gen_callable(call: Callable[..., Any] | None) -> bool:
 
 
 def _is_coroutine_callable_uncached(call: Callable[..., Any]) -> bool:
+    if type(call) is types.FunctionType:
+        flags = call.__code__.co_flags
+        if flags & _CO_COROUTINE:
+            return True
+        if not (flags & _CO_ITERABLE_COROUTINE):
+            d = call.__dict__
+            if not d or (
+                "__wrapped__" not in d
+                and "__call__" not in d
+                and "_is_coroutine_marker" not in d
+                and "_is_coroutine" not in d
+            ):
+                return False
     if (
         inspect.isroutine(_impartial(call)) and iscoroutinefunction(_impartial(call))  # ty: ignore[deprecated]
     ):
