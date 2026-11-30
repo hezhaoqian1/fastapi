@@ -992,6 +992,7 @@ def request_response(
                         await send(message)
 
                     await exc_response(scope, receive, _exc_sender)
+                exc.__traceback__ = None
             return
 
         async def inner_app(scope: Scope, receive: Receive, send: Send) -> None:
@@ -1703,6 +1704,9 @@ def _get_sync_bridge_loop(
         return None
 
 
+_SYNC_BRIDGE_IDLE_RELEASE_TIMEOUT = 0.01
+
+
 class _SyncStreamAsyncBridge:
     """Single-worker bounded-ring bridge for sync streaming on asyncio.
 
@@ -1710,10 +1714,12 @@ class _SyncStreamAsyncBridge:
     ``anyio.to_thread.run_sync`` on every yielded item) with a single worker
     thread per stream feeding a bounded ring buffer. Preserves lazy worker
     launch (pre-start disconnect never starts the generator body), 0 ms TTFB
-    on chunk 0, bounded backpressure, optional SSE keepalive pings without
-    cancelling the worker thread, PR #11 F3 raw ``asyncio.Task.cancel()``
-    ownership handoff, and ``gen_closed``-before-``dep_closed`` teardown on
-    structured disconnects and AnyIO ``CancelScope`` cancellations.
+    on chunk 0, bounded backpressure (releasing the worker thread and AnyIO
+    default threadpool token when consumer backpressure stalls), optional SSE
+    keepalive pings without cancelling the worker thread, PR #11 F3 raw
+    ``asyncio.Task.cancel()`` ownership handoff, and
+    ``gen_closed``-before-``dep_closed`` teardown on structured disconnects
+    and AnyIO ``CancelScope`` cancellations.
     """
 
     __slots__ = (
@@ -1734,7 +1740,8 @@ class _SyncStreamAsyncBridge:
         "_steady",
         "_producer_waiting",
         "_in_next",
-        "_worker_started",
+        "_started",
+        "_worker_active",
         "_done",
         "_close_requested",
         "_closed",
@@ -1768,7 +1775,8 @@ class _SyncStreamAsyncBridge:
         self._steady = False
         self._producer_waiting = False
         self._in_next = False
-        self._worker_started = False
+        self._started = False
+        self._worker_active = False
         self._done = False
         self._close_requested = False
         self._closed = False
@@ -1800,6 +1808,60 @@ class _SyncStreamAsyncBridge:
             except RuntimeError:
                 pass
 
+    def _on_worker_task_done(self, task: asyncio.Task[None]) -> None:
+        exc: BaseException | None
+        if task.cancelled():
+            exc = asyncio.CancelledError()
+        else:
+            exc = task.exception()
+        waiter_to_wake: asyncio.Future[Any] | None = None
+        with self._lock:
+            if task is not self._worker_task or not self._worker_active:
+                return
+            self._worker_active = False
+            self._producer_waiting = False
+            self._done = True
+            if (
+                exc is not None
+                and not (self._close_requested and self._raw_cancelled)
+                and self._exc is None
+            ):
+                self._exc = exc
+            waiter_to_wake = self._waiter
+            self._waiter = None
+        if waiter_to_wake is not None and not waiter_to_wake.done():
+            waiter_to_wake.set_result(None)
+        exc = None
+
+    def _start_worker_task(self) -> None:
+        old_task = self._worker_task
+        if old_task is not None:
+            if old_task.done():
+                _consume_task_result(old_task)
+            else:
+                old_task.add_done_callback(_consume_task_result)
+        try:
+            coro = to_thread.run_sync(self._run_worker, abandon_on_cancel=False)
+            task = self._loop.create_task(coro)
+        except BaseException as exc:
+            waiter_to_wake: asyncio.Future[Any] | None = None
+            with self._lock:
+                self._worker_active = False
+                self._producer_waiting = False
+                self._done = True
+                if (
+                    not (self._close_requested and self._raw_cancelled)
+                    and self._exc is None
+                ):
+                    self._exc = exc
+                waiter_to_wake = self._waiter
+                self._waiter = None
+            if waiter_to_wake is not None and not waiter_to_wake.done():
+                waiter_to_wake.set_result(None)
+            return
+        self._worker_task = task
+        task.add_done_callback(self._on_worker_task_done)
+
     def _run_worker(self) -> None:
         lock = self._lock
         buf = self._buf
@@ -1808,21 +1870,23 @@ class _SyncStreamAsyncBridge:
         transform = self._transform
         pending_exc: BaseException | None = None
         close_exc: BaseException | None = None
+        paused_exit = False
         try:
-            with lock:
-                self._worker_started = True
-                if self._close_requested or self._closed:
-                    return
-                self._in_next = True
-            try:
-                it = iter(self._gen)
-                self._iter = it
-            except BaseException as exc:
-                pending_exc = exc
-                return
-            finally:
+            it = self._iter
+            if it is None:
                 with lock:
-                    self._in_next = False
+                    if self._close_requested or self._closed:
+                        return
+                    self._in_next = True
+                try:
+                    it = iter(self._gen)
+                    self._iter = it
+                except BaseException as exc:
+                    pending_exc = exc
+                    return
+                finally:
+                    with lock:
+                        self._in_next = False
 
             it_next = it.__next__
             while True:
@@ -1858,28 +1922,42 @@ class _SyncStreamAsyncBridge:
                         need_wait = True
                 self._wake_consumer_from_worker(waiter_to_wake)
                 if need_wait:
-                    space_ev.wait()
+                    if not space_ev.wait(timeout=_SYNC_BRIDGE_IDLE_RELEASE_TIMEOUT):
+                        with lock:
+                            if self._close_requested or self._closed:
+                                break
+                            if not self._steady or len(buf) >= max_buf:
+                                paused_exit = True
+                                self._producer_waiting = False
+                                self._worker_active = False
+                                break
         finally:
-            should_close = False
-            with lock:
-                self._in_next = False
-                if not self._closed:
-                    self._closed = True
-                    should_close = True
-            if should_close:
-                try:
-                    self._close_sync()
-                except BaseException as exc:
-                    close_exc = exc
-            with lock:
-                if pending_exc is not None and self._exc is None:
-                    self._exc = pending_exc
-                if close_exc is not None and self._close_exc is None:
-                    self._close_exc = close_exc
-                self._done = True
-                waiter_to_wake = self._waiter
-                self._waiter = None
-            self._wake_consumer_from_worker(waiter_to_wake)
+            if not paused_exit:
+                should_close = False
+                with lock:
+                    self._in_next = False
+                    self._producer_waiting = False
+                    if not self._closed:
+                        self._closed = True
+                        should_close = True
+                if should_close:
+                    try:
+                        self._close_sync()
+                    except BaseException as exc:
+                        close_exc = exc
+                with lock:
+                    self._worker_active = False
+                    if not (self._close_requested and self._raw_cancelled):
+                        if pending_exc is not None and self._exc is None:
+                            self._exc = pending_exc
+                        if close_exc is not None and self._close_exc is None:
+                            self._close_exc = close_exc
+                    self._done = True
+                    waiter_to_wake = self._waiter
+                    self._waiter = None
+                pending_exc = None
+                close_exc = None
+                self._wake_consumer_from_worker(waiter_to_wake)
 
     def __aiter__(self) -> Self:
         return self
@@ -1902,17 +1980,27 @@ class _SyncStreamAsyncBridge:
 
         lock = self._lock
         buf = self._buf
-        if self._worker_task is None and not self._worker_started:
-            self._worker_task = self._loop.create_task(
-                to_thread.run_sync(self._run_worker, abandon_on_cancel=False)
-            )
-        elif not self._steady:
-            with lock:
-                if not self._steady:
-                    self._steady = True
-                    if self._producer_waiting:
-                        self._producer_waiting = False
-                        self._space_ev.set()
+        need_spawn = False
+        with lock:
+            if not self._started:
+                self._started = True
+                if not self._done and not self._close_requested:
+                    self._worker_active = True
+                    need_spawn = True
+            elif not self._steady:
+                self._steady = True
+                if self._producer_waiting:
+                    self._producer_waiting = False
+                    self._space_ev.set()
+                elif (
+                    not self._worker_active
+                    and not self._done
+                    and not self._close_requested
+                ):
+                    self._worker_active = True
+                    need_spawn = True
+        if need_spawn:
+            self._start_worker_task()
 
         if buf:
             # Yield once to the asyncio loop so disconnect listeners, timers,
@@ -1935,22 +2023,44 @@ class _SyncStreamAsyncBridge:
 
         exc_to_raise: BaseException | None = None
         while True:
+            need_spawn = False
+            got_item = False
+            item: Any = None
+            waiter: asyncio.Future[Any] | None = None
             with lock:
                 if buf:
                     item = buf.popleft()
-                    if self._producer_waiting and len(buf) <= self._low_water:
-                        self._producer_waiting = False
-                        self._space_ev.set()
-                    return item
-                if self._done:
+                    got_item = True
+                    if len(buf) <= self._low_water:
+                        if self._producer_waiting:
+                            self._producer_waiting = False
+                            self._space_ev.set()
+                        elif (
+                            self._steady
+                            and not self._worker_active
+                            and not self._done
+                            and not self._close_requested
+                        ):
+                            self._worker_active = True
+                            need_spawn = True
+                elif self._done:
                     exc_to_raise = self._exc
                     self._exc = None
                     if exc_to_raise is None:
                         exc_to_raise = self._close_exc
                         self._close_exc = None
                     break
-                waiter: asyncio.Future[Any] = self._loop.create_future()
-                self._waiter = waiter
+                else:
+                    if not self._worker_active and not self._close_requested:
+                        self._worker_active = True
+                        need_spawn = True
+                    waiter = self._loop.create_future()
+                    self._waiter = waiter
+            if need_spawn:
+                self._start_worker_task()
+            if got_item:
+                return item
+            assert waiter is not None
 
             timer: asyncio.TimerHandle | None = None
             if self._keepalive:
@@ -2006,14 +2116,15 @@ class _SyncStreamAsyncBridge:
             self._close_requested = True
             self._consumer_task_ref = None
             self._buf.clear()
+            self._exc = None
             waiter = self._waiter
             self._waiter = None
             self._producer_waiting = False
             self._space_ev.set()
             in_next = self._in_next
-            worker_started = self._worker_started
+            worker_active = self._worker_active
             already_closed = self._closed
-            if not worker_started and self._worker_task is None and not already_closed:
+            if not worker_active and not already_closed:
                 self._closed = True
                 need_direct_close = True
             else:
@@ -2023,35 +2134,16 @@ class _SyncStreamAsyncBridge:
             waiter.set_result(None)
 
         worker_task = self._worker_task
-        if worker_task is not None:
-            if worker_task.done():
-                self._worker_task = None
-                _consume_task_result(worker_task)
-            elif is_raw_cancel and in_next:
-                self._worker_task = None
-                worker_task.add_done_callback(_consume_task_result)
-                return
-            else:
-                with anyio.CancelScope(shield=True):
-                    try:
-                        await asyncio.shield(worker_task)
-                    except asyncio.CancelledError:
-                        if not worker_task.done():
-                            self._worker_task = None
-                            worker_task.add_done_callback(_consume_task_result)
-                        raise
-                    finally:
-                        if worker_task.done():
-                            self._worker_task = None
-                            _consume_task_result(worker_task)
-            with self._lock:
-                close_exc = self._close_exc
-                self._close_exc = None
-            if close_exc is not None and not is_raw_cancel:
-                raise close_exc
-            return
-
         if need_direct_close:
+            if worker_task is not None:
+                self._worker_task = None
+                if worker_task.done():
+                    _consume_task_result(worker_task)
+                else:
+                    worker_task.add_done_callback(_consume_task_result)
+            with self._lock:
+                self._exc = None
+                self._close_exc = None
             it = self._iter
             gen = self._gen
             has_iter_close = (
@@ -2070,12 +2162,54 @@ class _SyncStreamAsyncBridge:
                 self._gen = None
                 self._transform = None
                 return
+            if (
+                it is None
+                and isinstance(gen, types.GeneratorType)
+                and gen.gi_frame is not None
+                and not getattr(gen, "gi_suspended", True)
+                and not getattr(gen, "gi_running", True)
+            ):
+                self._close_sync()
+                return
             with anyio.CancelScope(shield=True):
                 await to_thread.run_sync(
                     self._close_sync,
                     abandon_on_cancel=False,
                     limiter=anyio.CapacityLimiter(1),
                 )
+            return
+
+        if worker_task is not None:
+            if worker_task.done():
+                self._worker_task = None
+                _consume_task_result(worker_task)
+            elif is_raw_cancel and in_next:
+                self._worker_task = None
+                worker_task.add_done_callback(_consume_task_result)
+                return
+            else:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await asyncio.shield(worker_task)
+                    except asyncio.CancelledError:
+                        with self._lock:
+                            self._raw_cancelled = True
+                            self._exc = None
+                            self._close_exc = None
+                        if not worker_task.done():
+                            self._worker_task = None
+                            worker_task.add_done_callback(_consume_task_result)
+                        raise
+                    finally:
+                        if worker_task.done():
+                            self._worker_task = None
+                            _consume_task_result(worker_task)
+        with self._lock:
+            close_exc = self._close_exc
+            self._close_exc = None
+            self._exc = None
+        if close_exc is not None and not is_raw_cancel:
+            raise close_exc
 
 
 class _AsyncGeneratorStreamRunner:

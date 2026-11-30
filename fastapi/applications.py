@@ -1,4 +1,6 @@
+import inspect
 import os
+import sys
 import types
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
@@ -158,6 +160,13 @@ _CAN_FAST_DEFAULT_MIDDLEWARE: bool = (
 )
 
 
+def _ns_get(ns: dict[str, Any], name: str) -> Any:
+    try:
+        return ns[name]
+    except KeyError:
+        raise NameError(f"name '{name}' is not defined") from None
+
+
 class _StartedSend:
     __slots__ = ("_send", "started")
 
@@ -169,6 +178,10 @@ class _StartedSend:
         if message["type"] == "http.response.start":
             self.started = True
         return self._send(message)
+
+
+if sys.version_info >= (3, 12):
+    inspect.markcoroutinefunction(_StartedSend.__call__)
 
 
 async def _handle_default_middleware_exception(
@@ -185,11 +198,11 @@ async def _handle_default_middleware_exception(
 ) -> None:
     try:
         handler: Any = None
-        http_exc_cls = _STARLETTE_EXC_HANDLER_NS["HTTPException"]
+        http_exc_cls = _ns_get(_STARLETTE_EXC_HANDLER_NS, "HTTPException")
         if isinstance(exc, http_exc_cls):
             handler = status_handlers.get(exc.status_code)
         if handler is None:
-            handler = _STARLETTE_EXC_HANDLER_NS["_lookup_exception_handler"](
+            handler = _ns_get(_STARLETTE_EXC_HANDLER_NS, "_lookup_exception_handler")(
                 exc_handlers, exc
             )
         if handler is None:
@@ -200,36 +213,37 @@ async def _handle_default_middleware_exception(
             ) from exc
         conn: Any
         if scope_type == "http":
-            conn = _STARLETTE_EXC_MW_NS["Request"](scope, receive, sender)
+            conn = _ns_get(_STARLETTE_EXC_MW_NS, "Request")(scope, receive, sender)
         else:
-            conn = _STARLETTE_EXC_MW_NS["WebSocket"](scope, receive, sender)
-        if _STARLETTE_EXC_HANDLER_NS["is_async_callable"](handler):
+            conn = _ns_get(_STARLETTE_EXC_MW_NS, "WebSocket")(scope, receive, sender)
+        if _ns_get(_STARLETTE_EXC_HANDLER_NS, "is_async_callable")(handler):
             response = await handler(conn, exc)
         else:
-            response = await _STARLETTE_EXC_HANDLER_NS["run_in_threadpool"](
+            response = await _ns_get(_STARLETTE_EXC_HANDLER_NS, "run_in_threadpool")(
                 handler, conn, exc
             )
         if response is not None:
             await response(scope, receive, sender)
+        exc.__traceback__ = None
         return
     except Exception as server_exc:
         _telemetry_asgi._exception(scope=scope, exc=server_exc)
         if scope_type == "http":
-            request = _STARLETTE_ERR_MW_NS["Request"](scope)
+            request = _ns_get(_STARLETTE_ERR_MW_NS, "Request")(scope)
             if server_error_mw.debug:
-                err_response = await _STARLETTE_ERR_MW_NS["run_in_threadpool"](
+                err_response = await _ns_get(_STARLETTE_ERR_MW_NS, "run_in_threadpool")(
                     server_error_mw.debug_response, request, server_exc
                 )
             elif server_error_mw.handler is None:
                 err_response = server_error_mw.error_response(request, server_exc)
             else:
                 server_handler: Any = server_error_mw.handler
-                if _STARLETTE_ERR_MW_NS["is_async_callable"](server_handler):
+                if _ns_get(_STARLETTE_ERR_MW_NS, "is_async_callable")(server_handler):
                     err_response = await server_handler(request, server_exc)
                 else:
-                    err_response = await _STARLETTE_ERR_MW_NS["run_in_threadpool"](
-                        server_handler, request, server_exc
-                    )
+                    err_response = await _ns_get(
+                        _STARLETTE_ERR_MW_NS, "run_in_threadpool"
+                    )(server_handler, request, server_exc)
             if not sender.started:
                 await err_response(scope, receive, send)
         raise server_exc
@@ -1488,6 +1502,8 @@ class FastAPI(Starlette):
                         and body_limit_mw.app is exc_mw
                         and exc_mw.app is astack_mw
                         and astack_mw.app is router
+                        and exc_mw._exception_handlers is exc_handlers_tuple[0]
+                        and exc_mw._status_handlers is exc_handlers_tuple[1]
                         and _DEFAULT_SERVER_ERROR_MW.__call__
                         is _DEFAULT_SERVER_ERROR_MW_CALL
                         and _DEFAULT_EXC_TELEMETRY_MW.__call__
