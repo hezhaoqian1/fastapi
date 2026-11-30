@@ -128,6 +128,8 @@ def generate_encoders_by_class_tuples(
 encoders_by_class_tuples = generate_encoders_by_class_tuples(ENCODERS_BY_TYPE)
 
 _PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool, type(None)})
+_NON_NONE_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool})
+_CLEAN_COW_BAILOUT: Any = object()
 _DIRECT_EXACT_ENCODER_TYPES: frozenset[type[Any]] = frozenset(
     {
         bytes,
@@ -489,6 +491,100 @@ def _is_clean_json_dict(
     return True
 
 
+def _clean_json_list_exclude_none(
+    obj: list[Any], sqlalchemy_safe: bool, depth: int = 0
+) -> Any:
+    if depth >= 32:
+        return _CLEAN_COW_BAILOUT
+    next_depth = depth + 1
+    copied: list[Any] | None = None
+    for idx, item in enumerate(obj):
+        item_type = type(item)
+        if item_type in _PRIMITIVE_TYPES:
+            if copied is not None:
+                copied.append(item)
+            continue
+        if item_type is dict:
+            cleaned = _clean_json_dict_exclude_none(item, sqlalchemy_safe, next_depth)
+            if cleaned is _CLEAN_COW_BAILOUT:
+                return _CLEAN_COW_BAILOUT
+            if copied is not None:
+                copied.append(cleaned)
+            elif cleaned is not item:
+                copied = obj[:idx]
+                copied.append(cleaned)
+            continue
+        if item_type is list:
+            cleaned = _clean_json_list_exclude_none(item, sqlalchemy_safe, next_depth)
+            if cleaned is _CLEAN_COW_BAILOUT:
+                return _CLEAN_COW_BAILOUT
+            if copied is not None:
+                copied.append(cleaned)
+            elif cleaned is not item:
+                copied = obj[:idx]
+                copied.append(cleaned)
+            continue
+        return _CLEAN_COW_BAILOUT
+    return copied if copied is not None else obj
+
+
+def _clean_json_dict_exclude_none(
+    obj: dict[Any, Any], sqlalchemy_safe: bool, depth: int = 0
+) -> Any:
+    if depth >= 32:
+        return _CLEAN_COW_BAILOUT
+    next_depth = depth + 1
+    copied: dict[Any, Any] | None = None
+    for key, value in obj.items():
+        if type(key) is not str:
+            return _CLEAN_COW_BAILOUT
+        if value is None or (
+            sqlalchemy_safe and key and key[0] == "_" and key.startswith("_sa")
+        ):
+            if copied is None:
+                copied = {}
+                for prev_k, prev_v in obj.items():
+                    if prev_k is key:
+                        break
+                    copied[prev_k] = prev_v
+            continue
+        val_type = type(value)
+        if val_type in _NON_NONE_PRIMITIVE_TYPES:
+            if copied is not None:
+                copied[key] = value
+            continue
+        if val_type is dict:
+            cleaned = _clean_json_dict_exclude_none(value, sqlalchemy_safe, next_depth)
+            if cleaned is _CLEAN_COW_BAILOUT:
+                return _CLEAN_COW_BAILOUT
+            if copied is not None:
+                copied[key] = cleaned
+            elif cleaned is not value:
+                copied = {}
+                for prev_k, prev_v in obj.items():
+                    if prev_k is key:
+                        break
+                    copied[prev_k] = prev_v
+                copied[key] = cleaned
+            continue
+        if val_type is list:
+            cleaned = _clean_json_list_exclude_none(value, sqlalchemy_safe, next_depth)
+            if cleaned is _CLEAN_COW_BAILOUT:
+                return _CLEAN_COW_BAILOUT
+            if copied is not None:
+                copied[key] = cleaned
+            elif cleaned is not value:
+                copied = {}
+                for prev_k, prev_v in obj.items():
+                    if prev_k is key:
+                        break
+                    copied[prev_k] = prev_v
+                copied[key] = cleaned
+            continue
+        return _CLEAN_COW_BAILOUT
+    return copied if copied is not None else obj
+
+
 def _encode_sequence(
     obj: Any,
     include: Any,
@@ -545,7 +641,6 @@ def _encode_sequence(
         elif (
             include is None
             and exclude is None
-            and not exclude_none
             and (type(obj) is list or type(obj) is tuple)
             and obj
             and isinstance(obj[0], BaseModel)
@@ -557,27 +652,34 @@ def _encode_sequence(
                         mode="json",
                         by_alias=by_alias,
                         exclude_unset=exclude_unset,
-                        exclude_none=False,
+                        exclude_none=exclude_none,
                         exclude_defaults=exclude_defaults,
                     )
-                    if type(dumped) is dict and _is_clean_json_dict(
-                        dumped, sqlalchemy_safe
-                    ):
-                        out_models.append(dumped)
-                    else:
-                        out_models.append(
-                            _jsonable_encoder(
-                                dumped,
-                                None,
-                                None,
-                                True,
-                                False,
-                                exclude_defaults,
-                                False,
-                                None,
-                                sqlalchemy_safe,
+                    if type(dumped) is dict:
+                        if not exclude_none:
+                            if _is_clean_json_dict(dumped, sqlalchemy_safe):
+                                out_models.append(dumped)
+                                continue
+                        else:
+                            cleaned = _clean_json_dict_exclude_none(
+                                dumped, sqlalchemy_safe
                             )
+                            if cleaned is not _CLEAN_COW_BAILOUT:
+                                out_models.append(cleaned)
+                                continue
+                    out_models.append(
+                        _jsonable_encoder(
+                            dumped,
+                            None,
+                            None,
+                            True,
+                            False,
+                            exclude_defaults,
+                            exclude_none,
+                            None,
+                            sqlalchemy_safe,
                         )
+                    )
                 else:
                     out_models.append(
                         _jsonable_encoder(
@@ -587,7 +689,7 @@ def _encode_sequence(
                             by_alias,
                             exclude_unset,
                             exclude_defaults,
-                            False,
+                            exclude_none,
                             None,
                             sqlalchemy_safe,
                         )
@@ -705,12 +807,14 @@ def _jsonable_encoder(
             exclude_none=exclude_none,
             exclude_defaults=exclude_defaults,
         )
-        if (
-            not exclude_none
-            and type(obj_dict) is dict
-            and _is_clean_json_dict(obj_dict, sqlalchemy_safe)
-        ):
-            return obj_dict
+        if type(obj_dict) is dict:
+            if not exclude_none:
+                if _is_clean_json_dict(obj_dict, sqlalchemy_safe):
+                    return obj_dict
+            else:
+                cleaned = _clean_json_dict_exclude_none(obj_dict, sqlalchemy_safe)
+                if cleaned is not _CLEAN_COW_BAILOUT:
+                    return cleaned
         return _jsonable_encoder(
             obj_dict,
             None,

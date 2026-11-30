@@ -76,19 +76,23 @@ except ImportError:  # pragma: no cover
             return with_info_plain_validator_function(cls._validate)
 
 
-class Contact(BaseModelWithConfig):
+class _DeferredOpenAPIModel(BaseModelWithConfig):
+    model_config = {"extra": "allow", "defer_build": True}
+
+
+class Contact(_DeferredOpenAPIModel):
     name: str | None = None
     url: AnyUrl | None = None
     email: EmailStr | None = None
 
 
-class License(BaseModelWithConfig):
+class License(_DeferredOpenAPIModel):
     name: str
     identifier: str | None = None
     url: AnyUrl | None = None
 
 
-class Info(BaseModelWithConfig):
+class Info(_DeferredOpenAPIModel):
     title: str
     summary: str | None = None
     description: str | None = None
@@ -98,28 +102,32 @@ class Info(BaseModelWithConfig):
     version: str
 
 
-class ServerVariable(BaseModelWithConfig):
+class ServerVariable(_DeferredOpenAPIModel):
     enum: Annotated[list[str] | None, Field(min_length=1)] = None
     default: str
     description: str | None = None
 
 
-class Server(BaseModelWithConfig):
+class Server(_DeferredOpenAPIModel):
     url: AnyUrl | str
     description: str | None = None
     variables: dict[str, ServerVariable] | None = None
 
 
 class Reference(BaseModel):
+    model_config = {"defer_build": True}
+
     ref: str = Field(alias="$ref")
 
 
 class Discriminator(BaseModel):
+    model_config = {"defer_build": True}
+
     propertyName: str
     mapping: dict[str, str] | None = None
 
 
-class XML(BaseModelWithConfig):
+class XML(_DeferredOpenAPIModel):
     name: str | None = None
     namespace: str | None = None
     prefix: str | None = None
@@ -127,7 +135,7 @@ class XML(BaseModelWithConfig):
     wrapped: bool | None = None
 
 
-class ExternalDocumentation(BaseModelWithConfig):
+class ExternalDocumentation(_DeferredOpenAPIModel):
     description: str | None = None
     url: AnyUrl
 
@@ -138,7 +146,7 @@ SchemaType = Literal[
 ]
 
 
-class Schema(BaseModelWithConfig):
+class Schema(_DeferredOpenAPIModel):
     # Ref: JSON Schema 2020-12: https://json-schema.org/draft/2020-12/json-schema-core.html#name-the-json-schema-core-vocabu
     # Core Vocabulary
     schema_: str | None = Field(default=None, alias="$schema")
@@ -234,7 +242,7 @@ class ParameterInType(Enum):
     cookie = "cookie"
 
 
-class Encoding(BaseModelWithConfig):
+class Encoding(_DeferredOpenAPIModel):
     contentType: str | None = None
     headers: dict[str, Union["Header", Reference]] | None = None
     style: str | None = None
@@ -242,14 +250,14 @@ class Encoding(BaseModelWithConfig):
     allowReserved: bool | None = None
 
 
-class MediaType(BaseModelWithConfig):
+class MediaType(_DeferredOpenAPIModel):
     schema_: Schema | Reference | None = Field(default=None, alias="schema")
     example: Any | None = None
     examples: dict[str, Example | Reference] | None = None
     encoding: dict[str, Encoding] | None = None
 
 
-class ParameterBase(BaseModelWithConfig):
+class ParameterBase(_DeferredOpenAPIModel):
     description: str | None = None
     required: bool | None = None
     deprecated: bool | None = None
@@ -273,13 +281,13 @@ class Header(ParameterBase):
     pass
 
 
-class RequestBody(BaseModelWithConfig):
+class RequestBody(_DeferredOpenAPIModel):
     description: str | None = None
     content: dict[str, MediaType]
     required: bool | None = None
 
 
-class Link(BaseModelWithConfig):
+class Link(_DeferredOpenAPIModel):
     operationRef: str | None = None
     operationId: str | None = None
     parameters: dict[str, Any | str] | None = None
@@ -288,14 +296,14 @@ class Link(BaseModelWithConfig):
     server: Server | None = None
 
 
-class Response(BaseModelWithConfig):
+class Response(_DeferredOpenAPIModel):
     description: str
     headers: dict[str, Header | Reference] | None = None
     content: dict[str, MediaType] | None = None
     links: dict[str, Link | Reference] | None = None
 
 
-class Operation(BaseModelWithConfig):
+class Operation(_DeferredOpenAPIModel):
     tags: list[str] | None = None
     summary: str | None = None
     description: str | None = None
@@ -311,7 +319,7 @@ class Operation(BaseModelWithConfig):
     servers: list[Server] | None = None
 
 
-class PathItem(BaseModelWithConfig):
+class PathItem(_DeferredOpenAPIModel):
     ref: str | None = Field(default=None, alias="$ref")
     summary: str | None = None
     description: str | None = None
@@ -327,7 +335,7 @@ class PathItem(BaseModelWithConfig):
     parameters: list[Parameter | Reference] | None = None
 
 
-class Components(BaseModelWithConfig):
+class Components(_DeferredOpenAPIModel):
     schemas: dict[str, Schema | Reference] | None = None
     responses: dict[str, Response | Reference] | None = None
     parameters: dict[str, Parameter | Reference] | None = None
@@ -341,13 +349,13 @@ class Components(BaseModelWithConfig):
     pathItems: dict[str, PathItem | Reference] | None = None
 
 
-class Tag(BaseModelWithConfig):
+class Tag(_DeferredOpenAPIModel):
     name: str
     description: str | None = None
     externalDocs: ExternalDocumentation | None = None
 
 
-class OpenAPI(BaseModelWithConfig):
+class OpenAPI(_DeferredOpenAPIModel):
     openapi: str
     info: Info
     jsonSchemaDialect: str | None = None
@@ -359,8 +367,3 @@ class OpenAPI(BaseModelWithConfig):
     security: list[dict[str, list[str]]] | None = None
     tags: list[Tag] | None = None
     externalDocs: ExternalDocumentation | None = None
-
-
-Schema.model_rebuild()
-Operation.model_rebuild()
-Encoding.model_rebuild()

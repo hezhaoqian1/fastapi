@@ -2079,13 +2079,51 @@ def get_model_name_map(unique_models: TypeModelSet) -> dict[TypeModelOrEnum, str
     return {v: k for k, v in name_model_map.items()}
 
 
+_DEFAULT_GET_MODEL_FIELDS: Any = get_model_fields
+_FLAT_MODEL_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset(
+    {int, str, float, bool, bytes, type(None)}
+)
+
+
+def _walk_flat_models_from_type(
+    field_type: Any, known_models: TypeModelSet
+) -> TypeModelSet:
+    if type(field_type) is type and field_type in _FLAT_MODEL_PRIMITIVE_TYPES:
+        return known_models
+    if lenient_issubclass(field_type, BaseModel):
+        if field_type in known_models:
+            return known_models
+        known_models.add(field_type)
+        get_flat_models_from_model(field_type, known_models=known_models)
+    elif lenient_issubclass(field_type, Enum):
+        known_models.add(field_type)
+    else:
+        get_flat_models_from_annotation(field_type, known_models=known_models)
+    return known_models
+
+
 def get_flat_models_from_model(
     model: type["BaseModel"], known_models: TypeModelSet | None = None
 ) -> TypeModelSet:
     if known_models is None:
         known_models = set()
-    fields = get_model_fields(model)
-    get_flat_models_from_fields(fields, known_models=known_models)
+    if get_model_fields is not _DEFAULT_GET_MODEL_FIELDS:
+        fields = get_model_fields(model)
+        get_flat_models_from_fields(fields, known_models=known_models)
+        return known_models
+    for name, field_info in model.model_fields.items():
+        field_type = field_info.annotation
+        if field_info.metadata and any(
+            hasattr(m, "__get_pydantic_core_schema__") for m in field_info.metadata
+        ):
+            if lenient_issubclass(field_type, (BaseModel, dict)) or is_dataclass(
+                field_type
+            ):
+                model_config = None
+            else:
+                model_config = model.model_config
+            ModelField(field_info=field_info, name=name, config=model_config)
+        _walk_flat_models_from_type(field_type, known_models)
     return known_models
 
 
@@ -2095,6 +2133,8 @@ def get_flat_models_from_annotation(
     origin = get_origin(annotation)
     if origin is not None:
         for arg in get_args(annotation):
+            if type(arg) is type and arg in _FLAT_MODEL_PRIMITIVE_TYPES:
+                continue
             if lenient_issubclass(arg, (BaseModel, Enum)):
                 if arg not in known_models:
                     known_models.add(arg)  # type: ignore[arg-type]
@@ -2108,17 +2148,7 @@ def get_flat_models_from_annotation(
 def get_flat_models_from_field(
     field: ModelField, known_models: TypeModelSet
 ) -> TypeModelSet:
-    field_type = field.field_info.annotation
-    if lenient_issubclass(field_type, BaseModel):
-        if field_type in known_models:
-            return known_models
-        known_models.add(field_type)
-        get_flat_models_from_model(field_type, known_models=known_models)
-    elif lenient_issubclass(field_type, Enum):
-        known_models.add(field_type)
-    else:
-        get_flat_models_from_annotation(field_type, known_models=known_models)
-    return known_models
+    return _walk_flat_models_from_type(field.field_info.annotation, known_models)
 
 
 def get_flat_models_from_fields(
