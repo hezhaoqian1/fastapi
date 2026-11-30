@@ -37,6 +37,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import (
+    TYPE_CHECKING,
     Annotated,
     Any,
     Literal,
@@ -2660,6 +2661,78 @@ def _build_response_args(
     return response_args
 
 
+def _serialize_stream_data_item(
+    data: Any,
+    request: Request,
+    stream_item_field: ModelField | None,
+    dependant: Dependant,
+    response_model_include: IncEx | None,
+    response_model_exclude: IncEx | None,
+    response_model_by_alias: bool,
+    response_model_exclude_unset: bool,
+    response_model_exclude_defaults: bool,
+    response_model_exclude_none: bool,
+) -> bytes:
+    if stream_item_field:
+        if (
+            _CAN_FAST_STREAM_ITEM_FIELD
+            and type(stream_item_field) is ModelField
+            and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+            and ModelField.serialize_json is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
+            and "validate" not in stream_item_field.__dict__
+            and "serialize_json" not in stream_item_field.__dict__
+        ):
+            ta = stream_item_field._type_adapter
+            if (
+                type(ta) is TypeAdapter
+                and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                and TypeAdapter.dump_json is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
+                and "validate_python" not in ta.__dict__
+                and "dump_json" not in ta.__dict__
+            ):
+                stream_errors: list[dict[str, Any]] | None = None
+                try:
+                    value = ta.validator.validate_python(data, from_attributes=True)
+                except ValidationError as exc:
+                    stream_errors = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=_RESPONSE_LOC,
+                    )
+                if stream_errors is not None:
+                    raise ResponseValidationError(
+                        errors=stream_errors,
+                        body=data,
+                        endpoint_ctx=_get_request_endpoint_context(dependant, request),
+                    )
+                return ta.serializer.to_json(
+                    value,
+                    include=response_model_include,
+                    exclude=response_model_exclude,
+                    by_alias=response_model_by_alias,
+                    exclude_unset=response_model_exclude_unset,
+                    exclude_defaults=response_model_exclude_defaults,
+                    exclude_none=response_model_exclude_none,
+                )
+        value, errors_ = stream_item_field.validate(data, {}, loc=_RESPONSE_LOC)
+        if errors_:
+            raise ResponseValidationError(
+                errors=errors_,
+                body=data,
+                endpoint_ctx=_get_request_endpoint_context(dependant, request),
+            )
+        return stream_item_field.serialize_json(
+            value,
+            include=response_model_include,
+            exclude=response_model_exclude,
+            by_alias=response_model_by_alias,
+            exclude_unset=response_model_exclude_unset,
+            exclude_defaults=response_model_exclude_defaults,
+            exclude_none=response_model_exclude_none,
+        )
+    data = jsonable_encoder(data)
+    return _dumps_json_str(data).encode("utf-8")
+
+
 def get_request_handler(
     dependant: Dependant,
     body_field: ModelField | None = None,
@@ -2711,72 +2784,6 @@ def get_request_handler(
     ) and is_body_allowed_for_status_code(
         default_status_code if default_status_code is not None else 200
     )
-
-    # Shared serializer for stream items (JSONL and SSE).
-    # Validates against stream_item_field when set, then serializes to JSON bytes.
-    def _serialize_stream_data(data: Any, request: Request) -> bytes:
-        if stream_item_field:
-            if (
-                _CAN_FAST_STREAM_ITEM_FIELD
-                and type(stream_item_field) is ModelField
-                and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
-                and ModelField.serialize_json is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
-                and "validate" not in stream_item_field.__dict__
-                and "serialize_json" not in stream_item_field.__dict__
-            ):
-                ta = stream_item_field._type_adapter
-                if (
-                    type(ta) is TypeAdapter
-                    and TypeAdapter.validate_python
-                    is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
-                    and TypeAdapter.dump_json is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
-                    and "validate_python" not in ta.__dict__
-                    and "dump_json" not in ta.__dict__
-                ):
-                    stream_errors: list[dict[str, Any]] | None = None
-                    try:
-                        value = ta.validator.validate_python(data, from_attributes=True)
-                    except ValidationError as exc:
-                        stream_errors = _regenerate_error_with_loc(
-                            errors=exc.errors(include_url=False),
-                            loc_prefix=_RESPONSE_LOC,
-                        )
-                    if stream_errors is not None:
-                        raise ResponseValidationError(
-                            errors=stream_errors,
-                            body=data,
-                            endpoint_ctx=_get_request_endpoint_context(
-                                dependant, request
-                            ),
-                        )
-                    return ta.serializer.to_json(
-                        value,
-                        include=response_model_include,
-                        exclude=response_model_exclude,
-                        by_alias=response_model_by_alias,
-                        exclude_unset=response_model_exclude_unset,
-                        exclude_defaults=response_model_exclude_defaults,
-                        exclude_none=response_model_exclude_none,
-                    )
-            value, errors_ = stream_item_field.validate(data, {}, loc=_RESPONSE_LOC)
-            if errors_:
-                raise ResponseValidationError(
-                    errors=errors_,
-                    body=data,
-                    endpoint_ctx=_get_request_endpoint_context(dependant, request),
-                )
-            return stream_item_field.serialize_json(
-                value,
-                include=response_model_include,
-                exclude=response_model_exclude,
-                by_alias=response_model_by_alias,
-                exclude_unset=response_model_exclude_unset,
-                exclude_defaults=response_model_exclude_defaults,
-                exclude_none=response_model_exclude_none,
-            )
-        else:
-            data = jsonable_encoder(data)
-            return _dumps_json_str(data).encode("utf-8")
 
     async def app(request: Request) -> Response:
         if _telemetry_api._active_telemetry_count:
@@ -3168,7 +3175,18 @@ def get_request_handler(
                     else:
                         # Plain object: validate + serialize via
                         # stream_item_field (if set) and wrap in data field
-                        data_bytes = _serialize_stream_data(item, request)
+                        data_bytes = _serialize_stream_data_item(
+                            item,
+                            request,
+                            stream_item_field,
+                            dependant,
+                            response_model_include,
+                            response_model_exclude,
+                            response_model_by_alias,
+                            response_model_exclude_unset,
+                            response_model_exclude_defaults,
+                            response_model_exclude_none,
+                        )
                         if (
                             _CAN_FAST_FORMAT_SSE_EVENT
                             and format_sse_event is _DEFAULT_FORMAT_SSE_EVENT
@@ -3495,7 +3513,21 @@ def get_request_handler(
                     jsonl_gen = dependant.call(**solved_values)
 
                 def _serialize_item(item: Any) -> bytes:
-                    return _serialize_stream_data(item, request) + b"\n"
+                    return (
+                        _serialize_stream_data_item(
+                            item,
+                            request,
+                            stream_item_field,
+                            dependant,
+                            response_model_include,
+                            response_model_exclude,
+                            response_model_by_alias,
+                            response_model_exclude_unset,
+                            response_model_exclude_defaults,
+                            response_model_exclude_none,
+                        )
+                        + b"\n"
+                    )
 
                 if is_async_gen:
                     jsonl_stream_content: AsyncIterator[bytes] | Iterator[bytes] = (
@@ -4208,6 +4240,7 @@ def _build_dependant_with_parameterless_dependencies(
     path: str,
     call: Callable[..., Any],
     dependencies: Sequence[params.Depends],
+    _out_return_annotation: list[Any] | None = None,
 ) -> tuple[Dependant, list[ModelField], bool]:
     build_cache = (
         _DependantBuildCache(get_path_param_names(path) if "{" in path else set())
@@ -4219,6 +4252,7 @@ def _build_dependant_with_parameterless_dependencies(
         call=call,
         scope="function",
         _build_cache=build_cache,
+        _out_return_annotation=_out_return_annotation,
     )
     for depends in dependencies[::-1]:
         dependant.dependencies.insert(
@@ -4391,99 +4425,158 @@ def _populate_api_route_state(
     stream_item_type: Any | None = None,
     max_body_size: int | None = None,
 ) -> None:
-    route.path = path
-    route.endpoint = endpoint
-    route.stream_item_type = stream_item_type
-    route.summary = summary
-    route.response_description = response_description
-    route.deprecated = deprecated
-    route.operation_id = operation_id
-    route.response_model_include = response_model_include
-    route.response_model_exclude = response_model_exclude
-    route.response_model_by_alias = response_model_by_alias
-    route.response_model_exclude_unset = response_model_exclude_unset
-    route.response_model_exclude_defaults = response_model_exclude_defaults
-    route.response_model_exclude_none = response_model_exclude_none
-    route.include_in_schema = include_in_schema
-    route.response_class = response_class
-    route.dependency_overrides_provider = dependency_overrides_provider
-    route.callbacks = callbacks
-    route.openapi_extra = openapi_extra
-    route.generate_unique_id_function = generate_unique_id_function
-    route.strict_content_type = strict_content_type
     validate_max_body_size(max_body_size)
-    route.max_body_size = max_body_size
-    route.tags = tags or []
-    route.responses = responses or {}
-    route.name = get_name(endpoint) if name is None else name
-    route.path_regex, route.path_format, route.param_convertors = compile_path(path)
+    route_name = get_name(endpoint) if name is None else name
+    path_regex, path_format, param_convertors = compile_path(path)
     if methods is None:
         methods = ["GET"]
-    route.methods = {method.upper() for method in methods}
-    if isinstance(generate_unique_id_function, DefaultPlaceholder):
-        current_generate_unique_id: Callable[[Any], str] = (
-            generate_unique_id_function.value
-        )
-    else:
-        current_generate_unique_id = generate_unique_id_function
-    route.unique_id = route.operation_id or current_generate_unique_id(route)
-    # normalize enums e.g. http.HTTPStatus
+    route_methods = {method.upper() for method in methods}
     if isinstance(status_code, IntEnum):
         status_code = int(status_code)
-    route.status_code = status_code
-    route.dependencies = list(dependencies or [])
-    route.description = description or inspect.cleandoc(route.endpoint.__doc__ or "")
-    # if a "form feed" character (page break) is found in the description text,
-    # truncate description text to the content preceding the first "form feed"
-    route.description = route.description.split("\f")[0].strip()
-    response_fields = {}
-    for additional_status_code, response in route.responses.items():
-        assert isinstance(response, dict), "An additional response must be a dict"
-        model = response.get("model")
-        if model:
-            assert is_body_allowed_for_status_code(additional_status_code), (
-                f"Status code {additional_status_code} must not have a response body"
+    route_tags = tags or []
+    route_responses = responses or {}
+    route_dependencies = list(dependencies or [])
+    route_description = (
+        (description or inspect.cleandoc(endpoint.__doc__ or "")).split("\f")[0].strip()
+    )
+
+    route_cls: Any = type(route)
+    use_direct_dict = (
+        route_cls is APIRoute and APIRoute.__setattr__ is _DEFAULT_API_ROUTE_SETATTR
+    )
+    if use_direct_dict:
+        d = route.__dict__
+        d["path"] = path
+        d["endpoint"] = endpoint
+        d["stream_item_type"] = stream_item_type
+        d["summary"] = summary
+        d["response_description"] = response_description
+        d["deprecated"] = deprecated
+        d["operation_id"] = operation_id
+        d["response_model_include"] = response_model_include
+        d["response_model_exclude"] = response_model_exclude
+        d["response_model_by_alias"] = response_model_by_alias
+        d["response_model_exclude_unset"] = response_model_exclude_unset
+        d["response_model_exclude_defaults"] = response_model_exclude_defaults
+        d["response_model_exclude_none"] = response_model_exclude_none
+        d["include_in_schema"] = include_in_schema
+        d["response_class"] = response_class
+        d["dependency_overrides_provider"] = dependency_overrides_provider
+        d["callbacks"] = callbacks
+        d["openapi_extra"] = openapi_extra
+        d["generate_unique_id_function"] = generate_unique_id_function
+        d["strict_content_type"] = strict_content_type
+        d["max_body_size"] = max_body_size
+        d["tags"] = route_tags
+        d["responses"] = route_responses
+        d["name"] = route_name
+        d["path_regex"] = path_regex
+        d["path_format"] = path_format
+        d["param_convertors"] = param_convertors
+        d["methods"] = route_methods
+        if isinstance(generate_unique_id_function, DefaultPlaceholder):
+            current_generate_unique_id: Callable[[Any], str] = (
+                generate_unique_id_function.value
             )
-            response_name = f"Response_{additional_status_code}_{route.unique_id}"
-            response_field = create_model_field(
-                name=response_name, type_=model, mode="serialization"
-            )
-            response_fields[additional_status_code] = response_field
-    if response_fields:
-        route.response_fields = response_fields
+        else:
+            current_generate_unique_id = generate_unique_id_function
+        unique_id = operation_id or current_generate_unique_id(route)
+        d["unique_id"] = unique_id
+        d["status_code"] = status_code
+        d["dependencies"] = route_dependencies
+        d["description"] = route_description
     else:
-        route.response_fields = {}
+        route.path = path
+        route.endpoint = endpoint
+        route.stream_item_type = stream_item_type
+        route.summary = summary
+        route.response_description = response_description
+        route.deprecated = deprecated
+        route.operation_id = operation_id
+        route.response_model_include = response_model_include
+        route.response_model_exclude = response_model_exclude
+        route.response_model_by_alias = response_model_by_alias
+        route.response_model_exclude_unset = response_model_exclude_unset
+        route.response_model_exclude_defaults = response_model_exclude_defaults
+        route.response_model_exclude_none = response_model_exclude_none
+        route.include_in_schema = include_in_schema
+        route.response_class = response_class
+        route.dependency_overrides_provider = dependency_overrides_provider
+        route.callbacks = callbacks
+        route.openapi_extra = openapi_extra
+        route.generate_unique_id_function = generate_unique_id_function
+        route.strict_content_type = strict_content_type
+        route.max_body_size = max_body_size
+        route.tags = route_tags
+        route.responses = route_responses
+        route.name = route_name
+        route.path_regex = path_regex
+        route.path_format = path_format
+        route.param_convertors = param_convertors
+        route.methods = route_methods
+        if isinstance(generate_unique_id_function, DefaultPlaceholder):
+            current_generate_unique_id = generate_unique_id_function.value
+        else:
+            current_generate_unique_id = generate_unique_id_function
+        unique_id = operation_id or current_generate_unique_id(route)
+        route.unique_id = unique_id
+        route.status_code = status_code
+        route.dependencies = route_dependencies
+        route.description = route_description
+
+    response_fields: dict[int | str, ModelField] = {}
+    if route_responses:
+        for additional_status_code, response in route_responses.items():
+            assert isinstance(response, dict), "An additional response must be a dict"
+            model = response.get("model")
+            if model:
+                assert is_body_allowed_for_status_code(additional_status_code), (
+                    f"Status code {additional_status_code} must not have a response body"
+                )
+                response_name = f"Response_{additional_status_code}_{unique_id}"
+                response_field = create_model_field(
+                    name=response_name, type_=model, mode="serialization"
+                )
+                response_fields[additional_status_code] = response_field
 
     assert callable(endpoint), "An endpoint must be a callable"
+    want_return_annotation = (
+        isinstance(response_model, DefaultPlaceholder)
+        and get_typed_return_annotation is _DEFAULT_GET_TYPED_RETURN_ANNOTATION
+    )
+    out_return_annotation: list[Any] | None = [] if want_return_annotation else None
     (
-        route.dependant,
+        dependant,
         body_params,
-        route._embed_body_fields,
+        embed_body_fields,
     ) = _build_dependant_with_parameterless_dependencies(
-        path=route.path_format,
-        call=route.endpoint,
-        dependencies=route.dependencies,
+        path=path_format,
+        call=endpoint,
+        dependencies=route_dependencies,
+        _out_return_annotation=out_return_annotation,
     )
-    route.body_field = _get_body_field(
+    body_field = _get_body_field(
         body_params=body_params,
-        name=route.unique_id,
-        embed_body_fields=route._embed_body_fields,
+        name=unique_id,
+        embed_body_fields=embed_body_fields,
     )
-    route._body_field_depends_on_unique_id = route.body_field is not None and (
-        not body_params or route.body_field is not body_params[0]
+    body_field_depends_on_unique_id = body_field is not None and (
+        not body_params or body_field is not body_params[0]
     )
     # Detect generator endpoints that should stream as JSONL or SSE
-    is_generator = _is_async_gen_callable(route.dependant.call) or _is_gen_callable(
-        route.dependant.call
+    is_generator = _is_async_gen_callable(dependant.call) or _is_gen_callable(
+        dependant.call
     )
-    route.is_sse_stream = is_generator and lenient_issubclass(
+    is_sse_stream = is_generator and lenient_issubclass(
         response_class, EventSourceResponse
     )
-    route.is_json_stream = is_generator and isinstance(
-        response_class, DefaultPlaceholder
-    )
+    is_json_stream = is_generator and isinstance(response_class, DefaultPlaceholder)
+    final_stream_item_type = stream_item_type
     if isinstance(response_model, DefaultPlaceholder):
-        return_annotation = get_typed_return_annotation(endpoint)
+        if out_return_annotation:
+            return_annotation = out_return_annotation[0]
+        else:
+            return_annotation = get_typed_return_annotation(endpoint)
         if lenient_issubclass(return_annotation, Response):
             response_model = None
         else:
@@ -4499,32 +4592,57 @@ def _populate_api_route_state(
                     isinstance(response_class, DefaultPlaceholder)
                     or lenient_issubclass(response_class, EventSourceResponse)
                 ) and not lenient_issubclass(stream_item, ServerSentEvent):
-                    route.stream_item_type = stream_item
+                    final_stream_item_type = stream_item
                 response_model = None
             else:
                 response_model = return_annotation
-    route.response_model = response_model
-    if route.response_model:
+    if response_model:
         assert is_body_allowed_for_status_code(status_code), (
             f"Status code {status_code} must not have a response body"
         )
-        response_name = "Response_" + route.unique_id
-        route.response_field = create_model_field(
+        response_name = "Response_" + unique_id
+        route_response_field: ModelField | None = create_model_field(
             name=response_name,
-            type_=route.response_model,
+            type_=response_model,
             mode="serialization",
         )
     else:
-        route.response_field = None
-    if route.stream_item_type:
-        stream_item_name = "StreamItem_" + route.unique_id
-        route.stream_item_field = create_model_field(
+        route_response_field = None
+    if final_stream_item_type:
+        stream_item_name = "StreamItem_" + unique_id
+        route_stream_item_field: ModelField | None = create_model_field(
             name=stream_item_name,
-            type_=route.stream_item_type,
+            type_=final_stream_item_type,
             mode="serialization",
         )
     else:
-        route.stream_item_field = None
+        route_stream_item_field = None
+
+    if use_direct_dict:
+        d = route.__dict__
+        d["response_fields"] = response_fields
+        d["dependant"] = dependant
+        d["_embed_body_fields"] = embed_body_fields
+        d["body_field"] = body_field
+        d["_body_field_depends_on_unique_id"] = body_field_depends_on_unique_id
+        d["is_sse_stream"] = is_sse_stream
+        d["is_json_stream"] = is_json_stream
+        d["stream_item_type"] = final_stream_item_type
+        d["response_model"] = response_model
+        d["response_field"] = route_response_field
+        d["stream_item_field"] = route_stream_item_field
+    else:
+        route.response_fields = response_fields
+        route.dependant = dependant
+        route._embed_body_fields = embed_body_fields
+        route.body_field = body_field
+        route._body_field_depends_on_unique_id = body_field_depends_on_unique_id
+        route.is_sse_stream = is_sse_stream
+        route.is_json_stream = is_json_stream
+        route.stream_item_type = final_stream_item_type
+        route.response_model = response_model
+        route.response_field = route_response_field
+        route.stream_item_field = route_stream_item_field
 
 
 class APIRoute(routing.Route):
@@ -4598,7 +4716,14 @@ class APIRoute(routing.Route):
         max_body_size: int | None = None,
         form_limits: _FormLimits | None = None,
     ) -> None:
-        self.form_limits = _validate_form_limits(form_limits)
+        validated_limits = _validate_form_limits(form_limits)
+        if (
+            type(self) is APIRoute
+            and APIRoute.__setattr__ is _DEFAULT_API_ROUTE_SETATTR
+        ):
+            self.__dict__["form_limits"] = validated_limits
+        else:
+            self.form_limits = validated_limits
         _populate_api_route_state(
             cast(_APIRouteLike, self),
             path,
@@ -4630,13 +4755,32 @@ class APIRoute(routing.Route):
             strict_content_type=strict_content_type,
             max_body_size=max_body_size,
         )
-        self.app = wrap_app_with_body_limit(
-            request_response(self.get_route_handler()), max_body_size
-        )
+        if (
+            type(self) is not APIRoute
+            or APIRoute.get_route_handler is not _DEFAULT_API_ROUTE_GET_ROUTE_HANDLER
+            or get_request_handler is not _DEFAULT_GET_REQUEST_HANDLER
+            or request_response is not _DEFAULT_REQUEST_RESPONSE
+            or wrap_app_with_body_limit is not _DEFAULT_WRAP_APP_WITH_BODY_LIMIT
+        ):
+            self.app = wrap_app_with_body_limit(
+                request_response(self.get_route_handler()), max_body_size
+            )
+        self.__dict__["_route_initialized"] = True
+
+    if TYPE_CHECKING:
+        app: ASGIApp
+    else:
+
+        @functools.cached_property
+        def app(self) -> ASGIApp:
+            return wrap_app_with_body_limit(
+                request_response(self.get_route_handler()), self.max_body_size
+            )
 
     def __setattr__(self, name: str, value: Any) -> None:
+        d = self.__dict__
         should_mark = name in _ROUTE_DISPATCH_MUTATION_ATTRS and (
-            name == "matches" or name in self.__dict__ or "app" in self.__dict__
+            name == "matches" or name in d or "_route_initialized" in d or "app" in d
         )
         super().__setattr__(name, value)
         if should_mark:
@@ -4705,8 +4849,13 @@ class APIRoute(routing.Route):
 
 
 _DEFAULT_API_ROUTE_GET_ROUTE_HANDLER = APIRoute.get_route_handler
+_DEFAULT_API_ROUTE_SETATTR = APIRoute.__setattr__
 _DEFAULT_API_ROUTE_MATCHES = APIRoute.matches
 _DEFAULT_API_ROUTE_HANDLE = APIRoute.handle
+_DEFAULT_GET_REQUEST_HANDLER = get_request_handler
+_DEFAULT_REQUEST_RESPONSE = request_response
+_DEFAULT_WRAP_APP_WITH_BODY_LIMIT = wrap_app_with_body_limit
+_DEFAULT_GET_TYPED_RETURN_ANNOTATION = get_typed_return_annotation
 _DEFAULT_STARLETTE_ROUTE_MATCHES = routing.Route.matches
 _DEFAULT_STARLETTE_ROUTE_HANDLE = routing.Route.handle
 _effective_app_build_lock = threading.RLock()

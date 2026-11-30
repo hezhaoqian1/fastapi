@@ -815,6 +815,9 @@ def get_typed_signature(call: Callable[..., Any]) -> inspect.Signature:
     return typed_signature
 
 
+_DEFAULT_GET_TYPED_SIGNATURE: Any = get_typed_signature
+
+
 def get_typed_annotation(annotation: Any, globalns: dict[str, Any]) -> Any:
     if isinstance(annotation, str):
         annotation = ForwardRef(annotation)
@@ -837,6 +840,78 @@ def get_typed_return_annotation(call: Callable[..., Any]) -> Any:
 
     globalns = getattr(unwrapped, "__globals__", {})
     return get_typed_annotation(annotation, globalns)
+
+
+_DEFAULT_GET_TYPED_RETURN_ANNOTATION: Any = get_typed_return_annotation
+
+
+def _get_typed_signature_and_return(
+    call: Callable[..., Any],
+) -> tuple[inspect.Signature, Any]:
+    can_cache = (
+        _get_signature is _DEFAULT_GET_SIGNATURE
+        and get_typed_annotation is _DEFAULT_GET_TYPED_ANNOTATION
+        and inspect.signature is _DEFAULT_INSPECT_SIGNATURE
+    )
+    target_fn: types.FunctionType | None = None
+    sig_cache: _TypedSignatureCache | None = None
+    eval_succeeded = True
+    if can_cache:
+        target_fn, sig_cache = _resolve_cacheable_sig_target(call)
+    if can_cache and target_fn is not None:
+        try:
+            signature = inspect.signature(call, eval_str=True)
+        except NameError:
+            eval_succeeded = False
+            if sys.version_info >= (3, 14):
+                from annotationlib import Format
+
+                signature = inspect.signature(call, annotation_format=Format.FORWARDREF)
+            else:
+                signature = inspect.signature(call)
+    else:
+        signature = _get_signature(call)
+
+    params_vals = signature.parameters.values()
+    ret_ann = signature.return_annotation
+    custom_typed_ann = get_typed_annotation is not _DEFAULT_GET_TYPED_ANNOTATION
+    has_str_param = any(isinstance(p.annotation, str) for p in params_vals)
+    has_str_ret = isinstance(ret_ann, str)
+    globalns: dict[str, Any] = (
+        getattr(_unwrapped_call(call), "__globals__", {})
+        if (custom_typed_ann or has_str_param or has_str_ret)
+        else {}
+    )
+    if (
+        not custom_typed_ann
+        and not has_str_param
+        and ret_ann is inspect.Signature.empty
+    ):
+        typed_signature = signature
+    elif not custom_typed_ann and not has_str_param:
+        typed_signature = inspect.Signature(list(params_vals))
+    else:
+        typed_params = [
+            inspect.Parameter(
+                name=param.name,
+                kind=param.kind,
+                default=param.default,
+                annotation=get_typed_annotation(param.annotation, globalns),
+            )
+            for param in params_vals
+        ]
+        typed_signature = inspect.Signature(typed_params)
+
+    if ret_ann is inspect.Signature.empty:
+        typed_return: Any = None
+    elif custom_typed_ann or has_str_ret:
+        typed_return = get_typed_annotation(ret_ann, globalns)
+    else:
+        typed_return = ret_ann
+
+    if can_cache and eval_succeeded and target_fn is not None and sig_cache is not None:
+        sig_cache.put(target_fn, typed_signature)
+    return typed_signature, typed_return
 
 
 _STREAM_ORIGINS = {
@@ -888,6 +963,7 @@ def get_dependant(
     _call_stack: tuple[Callable[..., Any], ...] = (),
     _build_cache: _DependantBuildCache | None = None,
     _allow_cache: bool = False,
+    _out_return_annotation: list[Any] | None = None,
 ) -> Dependant:
     _check_dependency_cycle(call, _call_stack)
     call_id = 0
@@ -995,7 +1071,15 @@ def get_dependant(
         else (get_path_param_names(path) if "{" in path else set())
     )
     build_cache = _build_cache
-    endpoint_signature = get_typed_signature(call)
+    if (
+        _out_return_annotation is not None
+        and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
+        and get_typed_return_annotation is _DEFAULT_GET_TYPED_RETURN_ANNOTATION
+    ):
+        endpoint_signature, _ret_ann = _get_typed_signature_and_return(call)
+        _out_return_annotation.append(_ret_ann)
+    else:
+        endpoint_signature = get_typed_signature(call)
     signature_params = endpoint_signature.parameters
     is_gen_for_scope_check: bool | None = None
     sub_dep_specs: list[_SubDepSpec] | None = [] if _build_cache is not None else None

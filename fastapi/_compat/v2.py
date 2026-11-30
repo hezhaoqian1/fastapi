@@ -1996,8 +1996,10 @@ def copy_field_info(*, field_info: FieldInfo, annotation: Any) -> FieldInfo:
     cls = type(field_info)
     merged_field_info = cls.from_annotation(annotation)
     new_field_info = copy(field_info)
-    for name, value in asdict(merged_field_info)["attributes"].items():
-        setattr(new_field_info, name, value)
+    for attr in _Attrs:
+        value = getattr(merged_field_info, attr, Undefined)
+        if value is not Undefined:
+            setattr(new_field_info, attr, value)
     new_field_info._attributes_set = merged_field_info._attributes_set.copy()
     new_field_info.metadata = merged_field_info.metadata
     new_field_info.annotation = merged_field_info.annotation
