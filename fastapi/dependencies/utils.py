@@ -587,7 +587,14 @@ def _is_immutable_field_value(obj: Any, depth: int = 0) -> bool:
         return True
     obj_cls = type(obj)
     obj_mod = getattr(obj_cls, "__module__", "")
-    if obj_mod in ("decimal", "datetime") and _is_module_reachable_type(obj_cls):
+    if (
+        (obj_mod == "decimal" and obj_cls.__name__ == "Decimal")
+        or (
+            obj_mod == "datetime"
+            and obj_cls.__name__
+            in ("date", "datetime", "time", "timedelta", "timezone")
+        )
+    ) and _is_module_reachable_type(obj_cls):
         return True
     if (
         obj_mod == "uuid"
@@ -1011,11 +1018,17 @@ def _signature_params_match_snapshot(
     snap_defaults: tuple[Any, ...] | None,
     snap_kwdefaults: tuple[tuple[str, Any], ...] | None,
 ) -> bool:
-    total = snap_code.co_argcount + snap_code.co_kwonlyargcount
-    expected_names = list(snap_code.co_varnames[:total])
+    pos_count = snap_code.co_argcount
+    kwonly_count = snap_code.co_kwonlyargcount
+    total = pos_count + kwonly_count
+    expected_names = list(snap_code.co_varnames[:pos_count])
     if snap_code.co_flags & inspect.CO_VARARGS:
         expected_names.append(snap_code.co_varnames[total])
         total += 1
+    if kwonly_count:
+        expected_names.extend(
+            snap_code.co_varnames[pos_count : pos_count + kwonly_count]
+        )
     if snap_code.co_flags & inspect.CO_VARKEYWORDS:
         expected_names.append(snap_code.co_varnames[total])
     params_list = list(params_vals)

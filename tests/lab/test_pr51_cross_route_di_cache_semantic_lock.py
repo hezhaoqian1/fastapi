@@ -1127,3 +1127,21 @@ def test_pr51_lock_field_info_adversarial_mutations() -> None:
     assert not dep_utils._signature_params_match_snapshot(
         sig_mut_kw.parameters.values(), snap[0], snap[1], snap[2]
     )
+
+    # 6. *args + keyword-only param ordering & decimal.Context immutability narrowing
+    import datetime
+    import decimal
+
+    def varargs_kwonly(a: int, *args: Any, b: str = "k", **kwargs: Any) -> Any:
+        return a, args, b, kwargs
+
+    snap_vk = dep_utils._prepare_sig_snapshot(varargs_kwonly)
+    assert snap_vk is not None
+    sig_vk = dep_utils.inspect.signature(varargs_kwonly)
+    assert dep_utils._signature_params_match_snapshot(
+        sig_vk.parameters.values(), snap_vk[0], snap_vk[1], snap_vk[2]
+    )
+
+    assert dep_utils._is_immutable_field_value(decimal.Decimal("1.25"))
+    assert dep_utils._is_immutable_field_value(datetime.date(2026, 1, 1))
+    assert not dep_utils._is_immutable_field_value(decimal.Context())
