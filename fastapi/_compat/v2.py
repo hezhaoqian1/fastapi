@@ -6,7 +6,7 @@ import typing
 import warnings
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, is_dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
@@ -49,6 +49,7 @@ from pydantic import (
 from pydantic import PydanticSchemaGenerationError as PydanticSchemaGenerationError
 from pydantic import PydanticUndefinedAnnotation as PydanticUndefinedAnnotation
 from pydantic import ValidationError as ValidationError
+from pydantic import json_schema as _pydantic_json_schema
 from pydantic._internal import _typing_extra as _pydantic_typing_extra
 from pydantic._internal._schema_generation_shared import (  # type: ignore[attr-defined]
     GetJsonSchemaHandler as GetJsonSchemaHandler,
@@ -58,6 +59,7 @@ from pydantic.fields import FieldInfo as FieldInfo
 from pydantic.json_schema import CoreRef as CoreRef
 from pydantic.json_schema import DefsRef as DefsRef
 from pydantic.json_schema import GenerateJsonSchema as _GenerateJsonSchema
+from pydantic.json_schema import JsonRef as JsonRef
 from pydantic.json_schema import JsonSchemaKeyT as JsonSchemaKeyT
 from pydantic.json_schema import JsonSchemaMode as JsonSchemaMode
 from pydantic.json_schema import JsonSchemaValue as JsonSchemaValue
@@ -76,6 +78,12 @@ from typing_inspection.typing_objects import is_typealiastype
 
 RequiredParam = PydanticUndefined
 Undefined = PydanticUndefined
+_ENCODE_DEFAULT_EXACT_PRIMITIVES: frozenset[type[Any]] = frozenset({str, int, bool})
+_DEFINITIONS_REMAPPING_CLS: Any = getattr(
+    _pydantic_json_schema, "_DefinitionsRemapping", None
+)
+_REMAPPING_MISSING: Any = object()
+_REMAPPING_COLLISION: Any = object()
 
 
 def evaluate_forwardref(
@@ -273,6 +281,81 @@ class GenerateJsonSchema(_GenerateJsonSchema):
                 finally:
                     self._mode = prev_mode
         return ref_json_schema
+
+    def encode_default(self, dft: Any) -> Any:
+        if not self._config.config_dict.get("json_encoders"):
+            if dft is None:
+                return None
+            dft_type = type(dft)
+            if dft_type in _ENCODE_DEFAULT_EXACT_PRIMITIVES:
+                return dft
+            if dft_type is float and math.isfinite(dft):
+                return dft
+            if dft_type is list:
+                if not dft:
+                    return []
+                if len(dft) <= 64 and all(
+                    item is None
+                    or type(item) in _ENCODE_DEFAULT_EXACT_PRIMITIVES
+                    or (type(item) is float and math.isfinite(item))
+                    for item in dft
+                ):
+                    return list(dft)
+            if dft_type is dict and not dft:
+                return {}
+        return super().encode_default(dft)
+
+    def _build_definitions_remapping(self) -> Any:
+        remapping_cls = _DEFINITIONS_REMAPPING_CLS
+        prioritized_choices = getattr(self, "_prioritized_defsref_choices", None)
+        if remapping_cls is None or prioritized_choices is None:
+            return super()._build_definitions_remapping()
+        definitions = self.definitions
+        if not definitions:
+            return remapping_cls({}, {})
+        defs_to_json: dict[DefsRef, JsonRef] = {}
+        ref_template = self.ref_template
+        for defs_refs in prioritized_choices.values():
+            for defs_ref in defs_refs:
+                defs_to_json[defs_ref] = JsonRef(ref_template.format(model=defs_ref))
+        copied_definitions = deepcopy(definitions)
+        definitions_schema: dict[str, Any] = {"$defs": copied_definitions}
+        missing = _REMAPPING_MISSING
+        collision = _REMAPPING_COLLISION
+        for _iter in range(100):
+            alt_schema: dict[DefsRef, Any] = {}
+            for defs_ref, cur_schema in copied_definitions.items():
+                for alternative in prioritized_choices[defs_ref]:
+                    existing = alt_schema.get(alternative, missing)
+                    if existing is missing:
+                        alt_schema[alternative] = cur_schema
+                    elif existing is not collision and existing != cur_schema:
+                        alt_schema[alternative] = collision
+
+            defs_remapping: dict[DefsRef, DefsRef] = {}
+            json_remapping: dict[JsonRef, JsonRef] = {}
+            for original_defs_ref in definitions:
+                alternatives = prioritized_choices[original_defs_ref]
+                remapped_defs_ref = next(
+                    x for x in alternatives if alt_schema.get(x) is not collision
+                )
+                defs_remapping[original_defs_ref] = remapped_defs_ref
+                remapped_index = alternatives.index(remapped_defs_ref)
+                target_json = defs_to_json[remapped_defs_ref]
+                for alt in alternatives[remapped_index:]:
+                    json_remapping[defs_to_json[alt]] = target_json
+
+            remapping = remapping_cls(defs_remapping, json_remapping)
+            new_definitions_schema = remapping.remap_json_schema(
+                {"$defs": copied_definitions}
+            )
+            if definitions_schema == new_definitions_schema:
+                return remapping
+            definitions_schema = new_definitions_schema
+
+        raise PydanticInvalidForJsonSchema(
+            "Failed to simplify the JSON schema definitions"
+        )
 
 
 # TODO: remove when dropping support for Pydantic < v2.12.3
