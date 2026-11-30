@@ -28,6 +28,7 @@ from typing import (
 )
 from uuid import UUID
 
+from annotated_doc import Doc
 from annotated_types import Ge, Gt, Le, Lt, MaxLen, MinLen, MultipleOf
 from fastapi._compat import lenient_issubclass, shared
 from fastapi.openapi.constants import REF_TEMPLATE
@@ -475,6 +476,11 @@ _CACHEABLE_CONFIG_KEYS: frozenset[str] = (
 _ADAPTER_IGNORED_FIELD_ATTRS = frozenset(
     {"alias", "alias_priority", "validation_alias", "serialization_alias"}
 )
+_sample_pattern_meta = Field(pattern="x").metadata
+_PYDANTIC_GENERAL_META_TYPE: type[Any] | None = (
+    type(_sample_pattern_meta[0]) if _sample_pattern_meta else None
+)
+_MAX_CACHEABLE_FIELD_STR_LEN = 512
 
 
 def _canonicalize_cacheable_primitive(value: Any) -> Any:
@@ -574,6 +580,9 @@ def _canonicalize_cacheable_annotation(annotation: Any, depth: int = 0) -> Any:
 
 def _canonicalize_cacheable_default(attributes: dict[str, Any]) -> Any:
     default_key: Any = _NO_DEFAULT
+    desc_key: str | None = None
+    title_key: str | None = None
+    dep_key: bool | str | None = None
     for attr, value in attributes.items():
         if attr == "default":
             canon_default = _canonicalize_cacheable_primitive(value)
@@ -589,9 +598,35 @@ def _canonicalize_cacheable_default(attributes: dict[str, Any]) -> Any:
             if value is not None and type(value) is not str:
                 return None
             continue
+        if attr == "description":
+            if value is None:
+                continue
+            if type(value) is not str or len(value) > _MAX_CACHEABLE_FIELD_STR_LEN:
+                return None
+            desc_key = value
+            continue
+        if attr == "title":
+            if value is None:
+                continue
+            if type(value) is not str or len(value) > _MAX_CACHEABLE_FIELD_STR_LEN:
+                return None
+            title_key = value
+            continue
+        if attr == "deprecated":
+            if value is None:
+                continue
+            if type(value) is bool:
+                dep_key = value
+                continue
+            if type(value) is str and len(value) <= _MAX_CACHEABLE_FIELD_STR_LEN:
+                dep_key = value
+                continue
+            return None
         if value is not _Attrs.get(attr):
             return None
-    return default_key
+    if desc_key is None and title_key is None and dep_key is None:
+        return default_key
+    return (default_key, desc_key, title_key, dep_key)
 
 
 def _canonicalize_cacheable_metadata(
@@ -602,6 +637,8 @@ def _canonicalize_cacheable_metadata(
     canon_items: list[Any] = []
     for meta in metadata:
         meta_type = type(meta)
+        if meta_type is Doc:
+            continue
         if meta_type is Gt:
             val = _canonicalize_cacheable_primitive(meta.gt)
             if val is None:
@@ -647,6 +684,25 @@ def _canonicalize_cacheable_metadata(
             if type(meta.fail_fast) is not bool:
                 return None
             canon_items.append((FailFast, meta.fail_fast))
+        elif (
+            _PYDANTIC_GENERAL_META_TYPE is not None
+            and meta_type is _PYDANTIC_GENERAL_META_TYPE
+        ):
+            meta_dict = getattr(meta, "__dict__", None)
+            if type(meta_dict) is not dict:
+                return None
+            meta_pairs: list[tuple[str, Any]] = []
+            for mk, mv in meta_dict.items():
+                if type(mk) is not str:
+                    return None
+                if type(mv) is str and len(mv) > _MAX_CACHEABLE_FIELD_STR_LEN:
+                    return None
+                canon_mv = _canonicalize_cacheable_primitive(mv)
+                if canon_mv is None:
+                    return None
+                meta_pairs.append((mk, canon_mv))
+            meta_pairs.sort(key=lambda pair: pair[0])
+            canon_items.append((_PYDANTIC_GENERAL_META_TYPE, tuple(meta_pairs)))
         else:
             return None
     return tuple(canon_items)
@@ -819,9 +875,14 @@ class ModelField:
                     for k, v in field_dict["attributes"].items()
                     if k not in _ADAPTER_IGNORED_FIELD_ATTRS
                 }
+                adapter_metadata = (
+                    tuple(m for m in field_dict["metadata"] if type(m) is not Doc)
+                    if scalar_cache_key is not None
+                    else field_dict["metadata"]
+                )
                 annotated_args = (
                     field_dict["annotation"],
-                    *field_dict["metadata"],
+                    *adapter_metadata,
                     # this FieldInfo needs to be created again so that it doesn't include
                     # the old field info metadata and only the rest of the attributes
                     Field(**adapter_attrs),

@@ -5,6 +5,7 @@ and get_definitions() (effective_mode, id(core_schema)) deduplication.
 import datetime
 import json
 import math
+import re
 import types
 import typing
 import warnings
@@ -925,6 +926,22 @@ def test_cache_internals_hit_identity_and_uncacheable_misses() -> None:
     mf_empty_t2 = _field(_TYPING_TUPLE[()])
     assert mf_empty_t1._type_adapter is mf_empty_t2._type_adapter
 
+    # PR #50 expanded hits: short title/description/pattern cache & stay isolated from bare str
+    mf_title_1 = _field(str, field_info=Field(title="T"))
+    mf_title_2 = _field(str, field_info=Field(title="T"))
+    assert mf_title_1._type_adapter is mf_title_2._type_adapter
+    assert mf_title_1._type_adapter is not mf_none_cfg._type_adapter
+
+    mf_desc_1 = _field(str, field_info=Field(description="D"))
+    mf_desc_2 = _field(str, field_info=Field(description="D"))
+    assert mf_desc_1._type_adapter is mf_desc_2._type_adapter
+    assert mf_desc_1._type_adapter is not mf_none_cfg._type_adapter
+
+    mf_pat_1 = _field(str, field_info=Field(pattern="^a$"))
+    mf_pat_2 = _field(str, field_info=Field(pattern="^a$"))
+    assert mf_pat_1._type_adapter is mf_pat_2._type_adapter
+    assert mf_pat_1._type_adapter is not mf_none_cfg._type_adapter
+
     # Misses: must NOT grow _scalar_type_adapter_cache
     class CustomInt(int):
         @classmethod
@@ -961,9 +978,10 @@ def test_cache_internals_hit_identity_and_uncacheable_misses() -> None:
     _field(float, field_info=FieldInfo(default=float("nan")))
     _field(Decimal, field_info=FieldInfo(default=Decimal("sNaN")))
     _field(list[int], field_info=FieldInfo(default=[]))
-    _field(str, field_info=Field(title="T"))
-    _field(str, field_info=Field(description="D"))
-    _field(str, field_info=Field(pattern="^a$"))
+    _field(str, field_info=Field(examples=["x"]))
+    _field(str, field_info=Field(json_schema_extra={"x-custom": 1}))
+    _field(str, field_info=Field(description="D" * 600))
+    _field(str, field_info=Field(pattern=re.compile("^a$")))
     _field(int, config=ConfigDict(defer_build=True))
     _field(int, config=cast(ConfigDict, CustomConfig({"str_strip_whitespace": True})))
     with warnings.catch_warnings():
