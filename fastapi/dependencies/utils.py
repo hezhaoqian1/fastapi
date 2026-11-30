@@ -1802,6 +1802,8 @@ class _FastHeaderModelSpec:
     config: ConfigDict | None
     field_name: str
     type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any]
     model: type[BaseModel]
     core_schema: Any
     model_config: dict[str, Any]
@@ -1823,6 +1825,8 @@ class _FastPathSpec:
     config: ConfigDict | None
     field_name: str
     type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any] | None
     alias: str
     in_value: str
     expected_fi_alias: Any
@@ -1839,6 +1843,8 @@ class _FastEmptyQueryModelSpec:
     config: ConfigDict | None
     field_name: str
     type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any] | None
     model: type[BaseModel]
     core_schema: Any
     in_value: str
@@ -1941,12 +1947,18 @@ def _compile_fast_headers(
                 or plan.single_processed_keys is None
             ):
                 return None
+            ta0 = f0._type_adapter
+            if type(ta0) is not TypeAdapter:
+                return None
+            val0 = ta0.validator
             return _FastHeaderModelSpec(
                 field=f0,
                 field_info=fi0,
                 config=f0.config,
                 field_name=f0.name,
-                type_adapter=f0._type_adapter,
+                type_adapter=ta0,
+                validator=val0,
+                validate_python=val0.validate_python,
                 model=model,
                 core_schema=plan.core_schema,
                 model_config=plan.model_config,
@@ -2031,6 +2043,12 @@ def _compile_fast_path(
             and _is_plain_str_annotation(fi.annotation)
             and _is_strict_plain_str_schema(getattr(ta, "core_schema", None))
         )
+        if not is_plain_str and type(ta) is TypeAdapter:
+            p_validator: Any = ta.validator
+            p_validate_python: Callable[..., Any] | None = p_validator.validate_python
+        else:
+            p_validator = None
+            p_validate_python = None
         specs.append(
             _FastPathSpec(
                 field=field,
@@ -2038,6 +2056,8 @@ def _compile_fast_path(
                 config=field.config,
                 field_name=field.name,
                 type_adapter=ta,
+                validator=p_validator,
+                validate_python=p_validate_python,
                 alias=meta.aliases_default[0][1],
                 in_value=meta.in_value,
                 expected_fi_alias=fi.alias,
@@ -2067,12 +2087,23 @@ def _compile_fast_empty_query(
             core_schema = getattr(model, "__pydantic_core_schema__", None)
             if not isinstance(core_schema, dict):
                 return None
+            ta0 = f0._type_adapter
+            if type(ta0) is TypeAdapter:
+                eq_validator: Any = ta0.validator
+                eq_validate_python: Callable[..., Any] | None = (
+                    eq_validator.validate_python
+                )
+            else:
+                eq_validator = None
+                eq_validate_python = None
             return _FastEmptyQueryModelSpec(
                 field=f0,
                 field_info=fi0,
                 config=f0.config,
                 field_name=f0.name,
-                type_adapter=f0._type_adapter,
+                type_adapter=ta0,
+                validator=eq_validator,
+                validate_python=eq_validate_python,
                 model=model,
                 core_schema=core_schema,
                 in_value=meta0.in_value,
@@ -2177,8 +2208,10 @@ def _extract_fast_headers(
     specs: _FastHeadersSpec,
     request: Request | WebSocket,
     out_vals: dict[str, Any],
+    raw_h: Any = _MISSING,
 ) -> tuple[bool, list[Any] | None]:
-    raw_h = _get_raw_headers_fast(request)
+    if raw_h is _MISSING:
+        raw_h = _get_raw_headers_fast(request)
     if raw_h is None:
         return False, None
     if type(specs) is _FastHeaderModelSpec:
@@ -2205,13 +2238,14 @@ def _extract_fast_headers(
             or type(ta) is not TypeAdapter
             or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
             or "validate_python" in ta.__dict__
+            or ta.validator is not spec_m.validator
         ):
             return False, None
         params_to_process = _extract_raw_header_model_params(
             raw_h, spec_m.header_bytes_map
         )
         try:
-            out_vals[spec_m.field_name] = ta.validate_python(
+            out_vals[spec_m.field_name] = spec_m.validate_python(
                 params_to_process, from_attributes=True
             )
             return True, None
@@ -2365,12 +2399,13 @@ def _extract_fast_path(
             return True, None
         try:
             if (
-                _CAN_FAST_TYPE_ADAPTER_VALIDATE
-                and type(ta) is TypeAdapter
+                spec.validate_python is not None
+                and _CAN_FAST_TYPE_ADAPTER_VALIDATE
                 and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
                 and "validate_python" not in ta.__dict__
+                and ta.validator is spec.validator
             ):
-                out_vals[spec.field_name] = ta.validator.validate_python(
+                out_vals[spec.field_name] = spec.validate_python(
                     raw, from_attributes=True
                 )
             else:
@@ -2427,10 +2462,11 @@ def _extract_fast_path(
             try:
                 if (
                     can_direct_ta
-                    and type(ta) is TypeAdapter
+                    and spec.validate_python is not None
                     and "validate_python" not in ta.__dict__
+                    and ta.validator is spec.validator
                 ):
-                    out_vals[spec.field_name] = ta.validator.validate_python(
+                    out_vals[spec.field_name] = spec.validate_python(
                         raw, from_attributes=True
                     )
                 else:
@@ -2473,11 +2509,14 @@ def _extract_fast_empty_query(
     if type(spec) is _FastEmptyQueryModelSpec:
         f = spec.field
         fi = spec.field_info
+        ta = spec.type_adapter
         if (
-            f.field_info is not fi
+            ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+            or "validate" in f.__dict__
+            or f.field_info is not fi
             or f.config is not spec.config
             or f.name != spec.field_name
-            or f._type_adapter is not spec.type_adapter
+            or f._type_adapter is not ta
             or fi.annotation is not spec.model
             or fi.metadata
             or getattr(spec.model, "__pydantic_core_schema__", None)
@@ -2485,9 +2524,18 @@ def _extract_fast_empty_query(
         ):
             return False, None
         try:
-            out_vals[spec.field_name] = spec.type_adapter.validate_python(
-                {}, from_attributes=True
-            )
+            if (
+                spec.validate_python is not None
+                and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+                and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                and "validate_python" not in ta.__dict__
+                and ta.validator is spec.validator
+            ):
+                out_vals[spec.field_name] = spec.validate_python(
+                    {}, from_attributes=True
+                )
+            else:
+                out_vals[spec.field_name] = ta.validate_python({}, from_attributes=True)
             return True, None
         except ValidationError as exc:
             return True, _regenerate_error_with_loc(
@@ -2671,6 +2719,8 @@ class _FastSingleBodySpec:
     field_info: Any
     field_name: str
     type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any] | None
     expected_annotation: Any
     expected_embed: Any
 
@@ -2691,14 +2741,74 @@ def _compile_fast_single_body(
         return None
     if _should_embed_body_fields(body_params) or _get_form_models(field):
         return None
+    ta = field._type_adapter
+    if type(ta) is TypeAdapter:
+        validator: Any = ta.validator
+        validate_python: Callable[..., Any] | None = validator.validate_python
+    else:
+        validator = None
+        validate_python = None
     return _FastSingleBodySpec(
         field=field,
         field_info=fi,
         field_name=field.name,
-        type_adapter=field._type_adapter,
+        type_adapter=ta,
+        validator=validator,
+        validate_python=validate_python,
         expected_annotation=fi.annotation,
         expected_embed=getattr(fi, "embed", None),
     )
+
+
+def _can_extract_fast_single_body(
+    spec: _FastSingleBodySpec,
+    body: Any,
+    embed_body_fields: bool,
+) -> bool:
+    if (
+        embed_body_fields
+        or body is Undefined
+        or isinstance(body, FormData)
+        or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+        or request_body_to_args is not _DEFAULT_REQUEST_BODY_TO_ARGS
+    ):
+        return False
+    f = spec.field
+    fi = spec.field_info
+    return not (
+        f.field_info is not fi
+        or f.name != spec.field_name
+        or f._type_adapter is not spec.type_adapter
+        or fi.annotation is not spec.expected_annotation
+        or getattr(fi, "embed", None) is not spec.expected_embed
+        or "validate" in f.__dict__
+    )
+
+
+def _validate_fast_single_body_committed(
+    spec: _FastSingleBodySpec,
+    body: Any,
+    out_vals: dict[str, Any],
+) -> list[Any] | None:
+    ta = spec.type_adapter
+    try:
+        if (
+            spec.validate_python is not None
+            and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+            and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+            and "validate_python" not in ta.__dict__
+            and ta.validator is spec.validator
+        ):
+            out_vals[spec.field_name] = spec.validate_python(body, from_attributes=True)
+        else:
+            out_vals[spec.field_name] = ta.validate_python(body, from_attributes=True)
+        return None
+    except ValidationError as exc:
+        out_vals[spec.field_name] = None
+        return _regenerate_error_with_loc(
+            errors=exc.errors(include_url=False),
+            loc_prefix=("body",),
+        )
 
 
 def _extract_fast_single_body(
@@ -2707,36 +2817,9 @@ def _extract_fast_single_body(
     embed_body_fields: bool,
     out_vals: dict[str, Any],
 ) -> tuple[bool, list[Any] | None]:
-    if (
-        embed_body_fields
-        or body is Undefined
-        or isinstance(body, FormData)
-        or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
-        or request_body_to_args is not _DEFAULT_REQUEST_BODY_TO_ARGS
-    ):
+    if not _can_extract_fast_single_body(spec, body, embed_body_fields):
         return False, None
-    f = spec.field
-    fi = spec.field_info
-    if (
-        f.field_info is not fi
-        or f.name != spec.field_name
-        or f._type_adapter is not spec.type_adapter
-        or fi.annotation is not spec.expected_annotation
-        or getattr(fi, "embed", None) is not spec.expected_embed
-        or "validate" in f.__dict__
-    ):
-        return False, None
-    try:
-        out_vals[spec.field_name] = spec.type_adapter.validate_python(
-            body, from_attributes=True
-        )
-        return True, None
-    except ValidationError as exc:
-        out_vals[spec.field_name] = None
-        return True, _regenerate_error_with_loc(
-            errors=exc.errors(include_url=False),
-            loc_prefix=("body",),
-        )
+    return True, _validate_fast_single_body_committed(spec, body, out_vals)
 
 
 _AUTHORIZATION_HEADER_BYTES = b"authorization"
@@ -2746,18 +2829,54 @@ _DEFAULT_GET_AUTH_SCHEME_PARAM = get_authorization_scheme_param
 _DEFAULT_HTTP_AUTH_CREDENTIALS = HTTPAuthorizationCredentials
 _DEFAULT_HTTP_BASIC_CREDENTIALS = HTTPBasicCredentials
 _DEFAULT_API_KEY_CHECK: Any = APIKeyBase.check_api_key
+_DEFAULT_SECURITY_SCOPES = SecurityScopes
+_DEFAULT_SECURITY_SCOPES_INIT: Any = SecurityScopes.__init__
+
+
+def _make_security_scopes(
+    oauth_scopes: tuple[str, ...], oauth_scope_str: str
+) -> SecurityScopes:
+    if (
+        SecurityScopes is _DEFAULT_SECURITY_SCOPES
+        and SecurityScopes.__init__ is _DEFAULT_SECURITY_SCOPES_INIT
+        and SecurityScopes.__new__ is object.__new__
+    ):
+        sc = _DEFAULT_SECURITY_SCOPES.__new__(_DEFAULT_SECURITY_SCOPES)
+        sc.scopes = list(oauth_scopes)
+        sc.scope_str = oauth_scope_str
+        return sc
+    return SecurityScopes(scopes=list(oauth_scopes))
 
 
 @dataclass(frozen=True, slots=True)
 class _FastSecuritySpec:
-    solver: Callable[["_FastSecuritySpec", Request | WebSocket], tuple[bool, Any]]
+    solver: Callable[
+        [
+            "_FastSecuritySpec",
+            Request | WebSocket,
+            Sequence[tuple[bytes, bytes]] | None,
+        ],
+        tuple[bool, Any],
+    ]
     scheme: Any
     expected_cls: type[Any]
     expected_call: Any
+    uses_raw_headers: bool
+
+
+def _scan_raw_header_bytes(
+    raw_h: Sequence[tuple[bytes, bytes]], key_bytes: bytes
+) -> str | None:
+    for k, v in raw_h:
+        if k == key_bytes:
+            return v.decode("latin-1")
+    return None
 
 
 def _solve_fast_oauth2_bearer(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2772,9 +2891,12 @@ def _solve_fast_oauth2_bearer(
             return False, None
     except KeyError:
         return False, None
-    authorization = _get_header_value_fast(
-        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
-    )
+    if raw_h is not None:
+        authorization = _scan_raw_header_bytes(raw_h, _AUTHORIZATION_HEADER_BYTES)
+    else:
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
     if not authorization:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -2788,7 +2910,9 @@ def _solve_fast_oauth2_bearer(
 
 
 def _solve_fast_http_bearer(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2805,9 +2929,12 @@ def _solve_fast_http_bearer(
             return False, None
     except KeyError:
         return False, None
-    authorization = _get_header_value_fast(
-        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
-    )
+    if raw_h is not None:
+        authorization = _scan_raw_header_bytes(raw_h, _AUTHORIZATION_HEADER_BYTES)
+    else:
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
     if not authorization:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -2824,7 +2951,9 @@ def _solve_fast_http_bearer(
 
 
 def _solve_fast_api_key_header(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2837,7 +2966,25 @@ def _solve_fast_api_key_header(
         or cls.check_api_key is not _DEFAULT_API_KEY_CHECK
     ):
         return False, None
-    api_key = _get_api_key_header_value(scheme, request)
+    if raw_h is not None:
+        name = scheme.model.name
+        cached = s_dict.get("_header_key_cache")
+        key_bytes: bytes | None = None
+        if cached is not None and cached[0] == name:
+            key_bytes = cached[1]
+        elif type(name) is str:
+            try:
+                key_bytes = name.lower().encode("latin-1")
+            except UnicodeEncodeError:
+                key_bytes = None
+            else:
+                scheme._header_key_cache = (name, key_bytes)
+        if key_bytes is not None:
+            api_key: str | None = _scan_raw_header_bytes(raw_h, key_bytes)
+        else:
+            api_key = request.headers.get(name)
+    else:
+        api_key = _get_api_key_header_value(scheme, request)
     if not api_key:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -2846,7 +2993,9 @@ def _solve_fast_api_key_header(
 
 
 def _solve_fast_api_key_cookie(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    _raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2868,7 +3017,9 @@ def _solve_fast_api_key_cookie(
 
 
 def _solve_fast_api_key_query(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    _raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2890,7 +3041,9 @@ def _solve_fast_api_key_query(
 
 
 def _solve_fast_http_basic(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2908,9 +3061,12 @@ def _solve_fast_http_basic(
             return False, None
     except KeyError:
         return False, None
-    authorization = _get_header_value_fast(
-        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
-    )
+    if raw_h is not None:
+        authorization = _scan_raw_header_bytes(raw_h, _AUTHORIZATION_HEADER_BYTES)
+    else:
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
     if not authorization:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -2932,7 +3088,9 @@ def _solve_fast_http_basic(
 
 
 def _solve_fast_raw_auth_header(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2942,9 +3100,12 @@ def _solve_fast_raw_auth_header(
         or cls.__call__ is not spec.expected_call
     ):
         return False, None
-    authorization = _get_header_value_fast(
-        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
-    )
+    if raw_h is not None:
+        authorization = _scan_raw_header_bytes(raw_h, _AUTHORIZATION_HEADER_BYTES)
+    else:
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
     if not authorization:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -2953,7 +3114,9 @@ def _solve_fast_raw_auth_header(
 
 
 def _solve_fast_http_digest(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -2970,9 +3133,12 @@ def _solve_fast_http_digest(
             return False, None
     except KeyError:
         return False, None
-    authorization = _get_header_value_fast(
-        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
-    )
+    if raw_h is not None:
+        authorization = _scan_raw_header_bytes(raw_h, _AUTHORIZATION_HEADER_BYTES)
+    else:
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
     if not authorization:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -2989,7 +3155,9 @@ def _solve_fast_http_digest(
 
 
 def _solve_fast_http_base(
-    spec: _FastSecuritySpec, request: Request | WebSocket
+    spec: _FastSecuritySpec,
+    request: Request | WebSocket,
+    raw_h: Sequence[tuple[bytes, bytes]] | None,
 ) -> tuple[bool, Any]:
     scheme = spec.scheme
     cls = spec.expected_cls
@@ -3006,9 +3174,12 @@ def _solve_fast_http_base(
             return False, None
     except KeyError:
         return False, None
-    authorization = _get_header_value_fast(
-        request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
-    )
+    if raw_h is not None:
+        authorization = _scan_raw_header_bytes(raw_h, _AUTHORIZATION_HEADER_BYTES)
+    else:
+        authorization = _get_header_value_fast(
+            request, _AUTHORIZATION_HEADER_BYTES, "Authorization"
+        )
     if not authorization:
         if scheme.auto_error:
             raise scheme.make_not_authenticated_error()
@@ -3027,24 +3198,37 @@ def _solve_fast_http_base(
 _FAST_SECURITY_CLASS_MAP: dict[
     type[Any],
     tuple[
-        Callable[[_FastSecuritySpec, Request | WebSocket], tuple[bool, Any]],
+        Callable[
+            [
+                _FastSecuritySpec,
+                Request | WebSocket,
+                Sequence[tuple[bytes, bytes]] | None,
+            ],
+            tuple[bool, Any],
+        ],
         Any,
+        bool,
     ],
 ] = {
-    HTTPBase: (_solve_fast_http_base, HTTPBase.__call__),
-    HTTPBasic: (_solve_fast_http_basic, HTTPBasic.__call__),
-    HTTPBearer: (_solve_fast_http_bearer, HTTPBearer.__call__),
-    HTTPDigest: (_solve_fast_http_digest, HTTPDigest.__call__),
-    OAuth2: (_solve_fast_raw_auth_header, OAuth2.__call__),
-    OAuth2PasswordBearer: (_solve_fast_oauth2_bearer, OAuth2PasswordBearer.__call__),
+    HTTPBase: (_solve_fast_http_base, HTTPBase.__call__, True),
+    HTTPBasic: (_solve_fast_http_basic, HTTPBasic.__call__, True),
+    HTTPBearer: (_solve_fast_http_bearer, HTTPBearer.__call__, True),
+    HTTPDigest: (_solve_fast_http_digest, HTTPDigest.__call__, True),
+    OAuth2: (_solve_fast_raw_auth_header, OAuth2.__call__, True),
+    OAuth2PasswordBearer: (
+        _solve_fast_oauth2_bearer,
+        OAuth2PasswordBearer.__call__,
+        True,
+    ),
     OAuth2AuthorizationCodeBearer: (
         _solve_fast_oauth2_bearer,
         OAuth2AuthorizationCodeBearer.__call__,
+        True,
     ),
-    OpenIdConnect: (_solve_fast_raw_auth_header, OpenIdConnect.__call__),
-    APIKeyHeader: (_solve_fast_api_key_header, APIKeyHeader.__call__),
-    APIKeyCookie: (_solve_fast_api_key_cookie, APIKeyCookie.__call__),
-    APIKeyQuery: (_solve_fast_api_key_query, APIKeyQuery.__call__),
+    OpenIdConnect: (_solve_fast_raw_auth_header, OpenIdConnect.__call__, True),
+    APIKeyHeader: (_solve_fast_api_key_header, APIKeyHeader.__call__, True),
+    APIKeyCookie: (_solve_fast_api_key_cookie, APIKeyCookie.__call__, False),
+    APIKeyQuery: (_solve_fast_api_key_query, APIKeyQuery.__call__, False),
 }
 
 
@@ -3066,12 +3250,13 @@ def _compile_fast_security(
     entry = _FAST_SECURITY_CLASS_MAP.get(cls)
     if entry is None:
         return None
-    solver, expected_call = entry
+    solver, expected_call, uses_raw_headers = entry
     return _FastSecuritySpec(
         solver=solver,
         scheme=call,
         expected_cls=cls,
         expected_call=expected_call,
+        uses_raw_headers=uses_raw_headers,
     )
 
 
@@ -3102,6 +3287,7 @@ class _PlanNode:
     response_param_name: str | None
     security_scopes_param_name: str | None
     oauth_scopes: tuple[str, ...]
+    oauth_scope_str: str
     ancestor_path: tuple[_AncestorFrame, ...]
 
 
@@ -3126,6 +3312,7 @@ class _RootPlan:
     response_param_name: str | None
     security_scopes_param_name: str | None
     oauth_scopes: tuple[str, ...]
+    oauth_scope_str: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -3134,6 +3321,8 @@ class _CompiledSolvePlan:
     steps: tuple[_PlanNode, ...]
     root: _RootPlan
     untracked_lists: tuple[tuple[list[Any], tuple[Any, ...]], ...]
+    is_empty: bool
+    is_sync_only: bool
 
 
 _UNCOMPILABLE_PLAN = object()
@@ -3171,7 +3360,7 @@ def _arm_subtree_lists(
     untracked_lists: list[tuple[list[Any], tuple[Any, ...]]],
     seen_list_ids: set[int],
     uses_scopes_cache: _UsesScopesCache | None,
-) -> None:
+) -> bool:
     stack: list[Dependant] = [root]
     visited_dep_ids: set[int] = set()
     while stack:
@@ -3180,6 +3369,8 @@ def _arm_subtree_lists(
         if dep_id in visited_dep_ids:
             continue
         visited_dep_ids.add(dep_id)
+        if type(dep).__setattr__ is not Dependant.__setattr__:
+            return False
         if dep._runtime_cache is None:
             _get_dependant_runtime_cache(
                 dependant=dep,
@@ -3187,6 +3378,7 @@ def _arm_subtree_lists(
             )
         _arm_or_record_dependant_lists(dep, untracked_lists, seen_list_ids)
         stack.extend(dep.dependencies)
+    return True
 
 
 def _plan_is_valid(plan: _CompiledSolvePlan) -> bool:
@@ -3205,6 +3397,8 @@ def _compile_solve_plan(
     root_dependant: Dependant,
     uses_scopes_cache: _UsesScopesCache | None,
 ) -> _CompiledSolvePlan | None:
+    if type(root_dependant).__setattr__ is not Dependant.__setattr__:
+        return None
     steps: list[_PlanNode] = []
     key_to_slot: dict[DependencyCacheKey, int] = {}
     untracked_lists: list[tuple[list[Any], tuple[Any, ...]]] = []
@@ -3228,6 +3422,8 @@ def _compile_solve_plan(
     ) -> tuple[tuple[str, int], ...] | None:
         named_deps: list[tuple[str, int]] = []
         for idx, sub_dep in enumerate(parent_dep.dependencies):
+            if type(sub_dep).__setattr__ is not Dependant.__setattr__:
+                return None
             sub_rt = _get_dependant_runtime_cache(
                 dependant=sub_dep,
                 uses_scopes_cache=uses_scopes_cache,
@@ -3246,10 +3442,10 @@ def _compile_solve_plan(
             except TypeError:
                 return None
             if existing_slot is not None:
-                if sub_dep.dependencies:
-                    _arm_subtree_lists(
-                        sub_dep, untracked_lists, seen_list_ids, uses_scopes_cache
-                    )
+                if sub_dep.dependencies and not _arm_subtree_lists(
+                    sub_dep, untracked_lists, seen_list_ids, uses_scopes_cache
+                ):
+                    return None
                 if sub_dep.name is not None:
                     named_deps.append((sub_dep.name, existing_slot))
                 continue
@@ -3297,6 +3493,7 @@ def _compile_solve_plan(
                 has_other_params=has_other_params,
                 http_connection_param_name=http_nm,
             )
+            step_scopes = sub_rt.oauth_scopes if sec_nm else ()
             steps.append(
                 _PlanNode(
                     dep=sub_dep,
@@ -3323,7 +3520,8 @@ def _compile_solve_plan(
                     background_tasks_param_name=bg_nm,
                     response_param_name=resp_nm,
                     security_scopes_param_name=sec_nm,
-                    oauth_scopes=sub_rt.oauth_scopes if sec_nm else (),
+                    oauth_scopes=step_scopes,
+                    oauth_scope_str=" ".join(step_scopes) if step_scopes else "",
                     ancestor_path=child_ancestors,
                 )
             )
@@ -3358,38 +3556,29 @@ def _compile_solve_plan(
     r_fast_query = _compile_fast_query(r_query)
     r_fast_headers = _compile_fast_headers(r_header)
     r_fast_single_body = _compile_fast_single_body(r_body)
-    if (
-        not steps
-        and r_fast_path is None
-        and r_fast_empty_query is None
-        and r_fast_query is None
-        and r_fast_headers is None
-        and r_fast_single_body is None
-        and r_cookie is None
-        and r_http is None
-        and r_req is None
-        and r_ws is None
-        and r_bg is None
-        and r_resp is None
-    ):
-        return None
     if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
         return None
+    root_has_non_dep_input = bool(
+        r_path
+        or r_query
+        or r_header
+        or r_cookie
+        or r_body
+        or r_http
+        or r_req
+        or r_ws
+        or r_bg
+        or r_resp
+        or root_sec_nm
+    )
+    steps_tuple = tuple(steps)
+    is_empty = not steps_tuple and not root_has_non_dep_input
+    is_sync_only = all(step.fast_security is not None for step in steps_tuple) and (
+        r_body is None or r_fast_single_body is not None
+    )
     root_plan = _RootPlan(
         named_deps=root_named,
-        is_pure_dep_only=not (
-            r_path
-            or r_query
-            or r_header
-            or r_cookie
-            or r_body
-            or r_http
-            or r_req
-            or r_ws
-            or r_bg
-            or r_resp
-            or root_sec_nm
-        ),
+        is_pure_dep_only=not root_has_non_dep_input,
         path_params=r_path,
         query_params=r_query,
         header_params=r_header,
@@ -3407,12 +3596,15 @@ def _compile_solve_plan(
         response_param_name=r_resp,
         security_scopes_param_name=root_sec_nm,
         oauth_scopes=root_oauth_scopes,
+        oauth_scope_str=" ".join(root_oauth_scopes) if root_oauth_scopes else "",
     )
     return _CompiledSolvePlan(
         plan_version=start_version,
-        steps=tuple(steps),
+        steps=steps_tuple,
         root=root_plan,
         untracked_lists=tuple(untracked_lists),
+        is_empty=is_empty,
+        is_sync_only=is_sync_only,
     )
 
 
@@ -3604,6 +3796,7 @@ async def _execute_compiled_plan(
 ) -> SolvedDependency:
     steps = plan.steps
     dependency_cache: dict[DependencyCacheKey, Any] = {}
+    cached_raw_h: Any = _MISSING
     if steps:
         plan_version = plan.plan_version
         has_untracked = bool(plan.untracked_lists)
@@ -3618,7 +3811,14 @@ async def _execute_compiled_plan(
     for idx, step in enumerate(steps):
         fast_sec = step.fast_security
         if fast_sec is not None:
-            handled_sec, solved_sec = fast_sec.solver(fast_sec, request)
+            if fast_sec.uses_raw_headers:
+                if cached_raw_h is _MISSING:
+                    cached_raw_h = _get_raw_headers_fast(request)
+                handled_sec, solved_sec = fast_sec.solver(
+                    fast_sec, request, cached_raw_h
+                )
+            else:
+                handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
             if handled_sec:
                 slots[idx] = solved_sec
                 dependency_cache[step.cache_key] = solved_sec
@@ -3719,8 +3919,10 @@ async def _execute_compiled_plan(
                             errs.extend(qe)
             if step.header_params is not None:
                 if step.fast_headers is not None:
+                    if cached_raw_h is _MISSING:
+                        cached_raw_h = _get_raw_headers_fast(request)
                     handled, fhe = _extract_fast_headers(
-                        step.fast_headers, request, step_vals
+                        step.fast_headers, request, step_vals, cached_raw_h
                     )
                     if handled:
                         if fhe:
@@ -3813,8 +4015,8 @@ async def _execute_compiled_plan(
                     response = _create_empty_response()
                 step_vals[step.response_param_name] = response
             if step.security_scopes_param_name is not None:
-                step_vals[step.security_scopes_param_name] = SecurityScopes(
-                    scopes=list(step.oauth_scopes)
+                step_vals[step.security_scopes_param_name] = _make_security_scopes(
+                    step.oauth_scopes, step.oauth_scope_str
                 )
             if errs is not None:
                 return await _resume_from_plan_bailout(
@@ -3895,6 +4097,8 @@ async def _execute_compiled_plan(
                 if vals
                 else await run_in_threadpool(call)
             )
+        # User dependency code may mutate request.scope["headers"] or request._headers.
+        cached_raw_h = _MISSING
 
         slots[idx] = solved
         dependency_cache[step.cache_key] = solved
@@ -3981,7 +4185,11 @@ async def _execute_compiled_plan(
                 root_errs.extend(qe)
     if root.header_params is not None:
         if root.fast_headers is not None:
-            handled, fhe = _extract_fast_headers(root.fast_headers, request, root_vals)
+            if cached_raw_h is _MISSING:
+                cached_raw_h = _get_raw_headers_fast(request)
+            handled, fhe = _extract_fast_headers(
+                root.fast_headers, request, root_vals, cached_raw_h
+            )
             if handled:
                 if fhe:
                     root_errs.extend(fhe)
@@ -4046,8 +4254,186 @@ async def _execute_compiled_plan(
             response = _create_empty_response()
         root_vals[root.response_param_name] = response
     if root.security_scopes_param_name is not None:
-        root_vals[root.security_scopes_param_name] = SecurityScopes(
-            scopes=list(root.oauth_scopes)
+        root_vals[root.security_scopes_param_name] = _make_security_scopes(
+            root.oauth_scopes, root.oauth_scope_str
+        )
+    return SolvedDependency(
+        values=root_vals,
+        errors=root_errs,
+        background_tasks=background_tasks,
+        response=response,
+        dependency_cache=dependency_cache,
+    )
+
+
+def _execute_compiled_plan_sync(
+    *,
+    plan: _CompiledSolvePlan,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    embed_body_fields: bool,
+) -> SolvedDependency | None:
+    if plan.is_empty:
+        return SolvedDependency(
+            values={},
+            errors=[],
+            background_tasks=background_tasks,
+            response=response,
+            dependency_cache={},
+        )
+    steps = plan.steps
+    root = plan.root
+    if steps and type(request) not in (Request, WebSocket):
+        return None
+    root_fast_body = root.fast_single_body
+    if root.body_params is not None:
+        if root_fast_body is None or not _can_extract_fast_single_body(
+            root_fast_body, body, embed_body_fields
+        ):
+            return None
+
+    cached_raw_h: Any = _MISSING
+    dependency_cache: dict[DependencyCacheKey, Any] = {}
+    if steps:
+        plan_version = plan.plan_version
+        has_untracked = bool(plan.untracked_lists)
+        slots: list[Any] = [None] * len(steps)
+        for idx, step in enumerate(steps):
+            fast_sec = step.fast_security
+            if fast_sec is None:
+                return None
+            if fast_sec.uses_raw_headers:
+                if cached_raw_h is _MISSING:
+                    cached_raw_h = _get_raw_headers_fast(request)
+                if cached_raw_h is None:
+                    return None
+                handled_sec, solved_sec = fast_sec.solver(
+                    fast_sec, request, cached_raw_h
+                )
+            else:
+                handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
+            if not handled_sec:
+                return None
+            slots[idx] = solved_sec
+            dependency_cache[step.cache_key] = solved_sec
+            if (
+                overrides
+                or (
+                    dependency_overrides_provider
+                    and dependency_overrides_provider.dependency_overrides
+                    is not overrides
+                )
+                or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
+                or (has_untracked and not _plan_is_valid(plan))
+            ):
+                return None
+        root_named = root.named_deps
+        if root.is_pure_dep_only:
+            return SolvedDependency(
+                values={k: slots[s] for k, s in root_named},
+                errors=[],
+                background_tasks=background_tasks,
+                response=response,
+                dependency_cache=dependency_cache,
+            )
+        root_vals: dict[str, Any] = (
+            {k: slots[s] for k, s in root_named} if root_named else {}
+        )
+    else:
+        root_vals = {}
+
+    root_errs: list[Any] = []
+    if root.path_params is not None:
+        if root.fast_path is not None:
+            handled, fpe = _extract_fast_path(root.fast_path, request, root_vals)
+            if handled:
+                if fpe:
+                    root_errs.extend(fpe)
+            else:
+                pv, pe = request_params_to_args(root.path_params, request.path_params)
+                if pv:
+                    root_vals.update(pv)
+                if pe:
+                    root_errs.extend(pe)
+        else:
+            pv, pe = request_params_to_args(root.path_params, request.path_params)
+            if pv:
+                root_vals.update(pv)
+            if pe:
+                root_errs.extend(pe)
+    if root.query_params is not None:
+        handled = False
+        fqe: list[Any] | None = None
+        if root.fast_empty_query is not None:
+            handled, fqe = _extract_fast_empty_query(
+                root.fast_empty_query, request, root_vals
+            )
+        if not handled and root.fast_query is not None:
+            handled, fqe = _extract_fast_query(root.fast_query, request, root_vals)
+        if handled:
+            if fqe:
+                root_errs.extend(fqe)
+        else:
+            qv, qe = request_params_to_args(
+                root.query_params, _get_query_params_fast(request)
+            )
+            if qv:
+                root_vals.update(qv)
+            if qe:
+                root_errs.extend(qe)
+    if root.header_params is not None:
+        if root.fast_headers is not None:
+            if cached_raw_h is _MISSING:
+                cached_raw_h = _get_raw_headers_fast(request)
+            handled, fhe = _extract_fast_headers(
+                root.fast_headers, request, root_vals, cached_raw_h
+            )
+            if handled:
+                if fhe:
+                    root_errs.extend(fhe)
+            else:
+                hv, he = request_params_to_args(root.header_params, request.headers)
+                if hv:
+                    root_vals.update(hv)
+                if he:
+                    root_errs.extend(he)
+        else:
+            hv, he = request_params_to_args(root.header_params, request.headers)
+            if hv:
+                root_vals.update(hv)
+            if he:
+                root_errs.extend(he)
+    if root.cookie_params is not None:
+        cv, ce = request_params_to_args(root.cookie_params, _get_cookies_fast(request))
+        if cv:
+            root_vals.update(cv)
+        if ce:
+            root_errs.extend(ce)
+    if root_fast_body is not None:
+        fbe = _validate_fast_single_body_committed(root_fast_body, body, root_vals)
+        if fbe:
+            root_errs.extend(fbe)
+    if root.http_connection_param_name is not None:
+        root_vals[root.http_connection_param_name] = request
+    if root.request_param_name is not None and isinstance(request, Request):
+        root_vals[root.request_param_name] = request
+    elif root.websocket_param_name is not None and isinstance(request, WebSocket):
+        root_vals[root.websocket_param_name] = request
+    if root.background_tasks_param_name is not None:
+        if background_tasks is None:
+            background_tasks = BackgroundTasks()
+        root_vals[root.background_tasks_param_name] = background_tasks
+    if root.response_param_name is not None:
+        if response is None:
+            response = _create_empty_response()
+        root_vals[root.response_param_name] = response
+    if root.security_scopes_param_name is not None:
+        root_vals[root.security_scopes_param_name] = _make_security_scopes(
+            root.oauth_scopes, root.oauth_scope_str
         )
     return SolvedDependency(
         values=root_vals,
@@ -4082,27 +4468,6 @@ async def solve_dependencies(
     assert isinstance(function_astack, AsyncExitStack), (
         "fastapi_function_astack not found in request scope"
     )
-    if (
-        not dependant.dependencies
-        and not dependant.path_params
-        and not dependant.query_params
-        and not dependant.header_params
-        and not dependant.cookie_params
-        and not dependant.body_params
-        and not dependant.http_connection_param_name
-        and not dependant.request_param_name
-        and not dependant.websocket_param_name
-        and not dependant.background_tasks_param_name
-        and not dependant.response_param_name
-        and not dependant.security_scopes_param_name
-    ):
-        return SolvedDependency(
-            values={},
-            errors=[],
-            background_tasks=background_tasks,
-            response=response,
-            dependency_cache={} if dependency_cache is None else dependency_cache,
-        )
     overrides = (
         dependency_overrides_provider.dependency_overrides
         if dependency_overrides_provider and dependant.dependencies
@@ -4111,19 +4476,6 @@ async def solve_dependencies(
     if (
         dependency_cache is None
         and not _call_stack
-        and (
-            dependant.dependencies
-            or dependant.path_params
-            or dependant.query_params
-            or dependant.header_params
-            or dependant.cookie_params
-            or dependant.body_params
-            or dependant.http_connection_param_name
-            or dependant.request_param_name
-            or dependant.websocket_param_name
-            or dependant.background_tasks_param_name
-            or dependant.response_param_name
-        )
         and (overrides is None or (type(overrides) is dict and not overrides))
     ):
         root_rt = _get_dependant_runtime_cache(
@@ -4136,6 +4488,27 @@ async def solve_dependencies(
             and cached_plan.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
             and (not cached_plan.untracked_lists or _plan_is_valid(cached_plan))
         ):
+            if cached_plan.is_empty:
+                return SolvedDependency(
+                    values={},
+                    errors=[],
+                    background_tasks=background_tasks,
+                    response=response,
+                    dependency_cache={},
+                )
+            if cached_plan.is_sync_only:
+                sync_solved = _execute_compiled_plan_sync(
+                    plan=cached_plan,
+                    request=request,
+                    body=body,
+                    background_tasks=background_tasks,
+                    response=response,
+                    overrides=overrides,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    embed_body_fields=embed_body_fields,
+                )
+                if sync_solved is not None:
+                    return sync_solved
             return await _execute_compiled_plan(
                 plan=cached_plan,
                 request=request,
@@ -4160,6 +4533,27 @@ async def solve_dependencies(
             if compiled is not None:
                 if _dep_models._DEPENDANT_PLAN_VERSION == compiled.plan_version:
                     object.__setattr__(root_rt, "solve_plan", compiled)
+                    if compiled.is_empty:
+                        return SolvedDependency(
+                            values={},
+                            errors=[],
+                            background_tasks=background_tasks,
+                            response=response,
+                            dependency_cache={},
+                        )
+                    if compiled.is_sync_only:
+                        sync_solved = _execute_compiled_plan_sync(
+                            plan=compiled,
+                            request=request,
+                            body=body,
+                            background_tasks=background_tasks,
+                            response=response,
+                            overrides=overrides,
+                            dependency_overrides_provider=dependency_overrides_provider,
+                            embed_body_fields=embed_body_fields,
+                        )
+                        if sync_solved is not None:
+                            return sync_solved
                     return await _execute_compiled_plan(
                         plan=compiled,
                         request=request,
@@ -4179,6 +4573,27 @@ async def solve_dependencies(
                     "solve_plan",
                     (_UNCOMPILABLE_PLAN, pre_version),
                 )
+    if (
+        not dependant.dependencies
+        and not dependant.path_params
+        and not dependant.query_params
+        and not dependant.header_params
+        and not dependant.cookie_params
+        and not dependant.body_params
+        and not dependant.http_connection_param_name
+        and not dependant.request_param_name
+        and not dependant.websocket_param_name
+        and not dependant.background_tasks_param_name
+        and not dependant.response_param_name
+        and not dependant.security_scopes_param_name
+    ):
+        return SolvedDependency(
+            values={},
+            errors=[],
+            background_tasks=background_tasks,
+            response=response,
+            dependency_cache={} if dependency_cache is None else dependency_cache,
+        )
     if dependency_cache is None:
         dependency_cache = {}
     solve_state: list[Any] = [

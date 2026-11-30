@@ -68,6 +68,7 @@ from fastapi._compat.v2 import _regenerate_error_with_loc
 from fastapi._form_limits import _FormLimits, _validate_form_limits
 from fastapi.concurrency import _asyncio_checkpoint_is_noop
 from fastapi.datastructures import Default, DefaultPlaceholder
+from fastapi.dependencies import models as _dep_models
 from fastapi.dependencies.models import (
     Dependant,
     _impartial,
@@ -78,9 +79,13 @@ from fastapi.dependencies.models import (
 )
 from fastapi.dependencies.utils import (
     SolvedDependency,
+    _CompiledSolvePlan,
     _DependantBuildCache,
+    _execute_compiled_plan,
+    _execute_compiled_plan_sync,
     _get_body_field,
     _get_flat_body_params,
+    _plan_is_valid,
     _should_embed_body_fields,
     get_dependant,
     get_parameterless_sub_dependant,
@@ -2496,6 +2501,7 @@ async def run_endpoint_function(
 
 
 _DEFAULT_RUN_ENDPOINT_FUNCTION = run_endpoint_function
+_DEFAULT_SOLVE_DEPENDENCIES = solve_dependencies
 
 
 def _invoke_with_kwargs(call: Callable[..., Any], kwargs: dict[str, Any], /) -> Any:
@@ -2779,6 +2785,10 @@ def get_request_handler(
 
         # Solve dependencies and run path operation function, auto-closing dependencies
         errors: list[Any] = []
+        solved_values: dict[str, Any] = {}
+        solved_bg: Any = None
+        dep_response: Response | None = None
+        solved_result: SolvedDependency | None = None
         async_exit_stack = request.scope.get("fastapi_inner_astack")
         assert isinstance(async_exit_stack, AsyncExitStack), (
             "fastapi_inner_astack not found in request scope"
@@ -2796,6 +2806,68 @@ def get_request_handler(
                 if telemetry_data is not None:
                     telemetry_data.values = solved_result.values
                     telemetry_data.errors = solved_result.errors
+        elif solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES:
+            root_rt = dependant._runtime_cache
+            if (
+                root_rt is not None
+                and type(cached_plan := root_rt.solve_plan) is _CompiledSolvePlan
+                and cached_plan.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
+                and (not cached_plan.untracked_lists or _plan_is_valid(cached_plan))
+            ):
+                function_astack = request.scope.get("fastapi_function_astack")
+                assert isinstance(function_astack, AsyncExitStack), (
+                    "fastapi_function_astack not found in request scope"
+                )
+                if not cached_plan.is_empty:
+                    overrides = (
+                        dependency_overrides_provider.dependency_overrides
+                        if dependency_overrides_provider and cached_plan.steps
+                        else None
+                    )
+                    if overrides is None or (type(overrides) is dict and not overrides):
+                        if cached_plan.is_sync_only:
+                            solved_result = _execute_compiled_plan_sync(
+                                plan=cached_plan,
+                                request=request,
+                                body=body,
+                                background_tasks=None,
+                                response=None,
+                                overrides=overrides,
+                                dependency_overrides_provider=dependency_overrides_provider,
+                                embed_body_fields=embed_body_fields,
+                            )
+                        if solved_result is None:
+                            solved_result = await _execute_compiled_plan(
+                                plan=cached_plan,
+                                request=request,
+                                body=body,
+                                background_tasks=None,
+                                response=None,
+                                overrides=overrides,
+                                dependency_overrides_provider=dependency_overrides_provider,
+                                request_astack=async_exit_stack,
+                                function_astack=function_astack,
+                                embed_body_fields=embed_body_fields,
+                                uses_scopes_cache=None,
+                            )
+                    else:
+                        solved_result = await solve_dependencies(
+                            request=request,
+                            dependant=dependant,
+                            body=body,
+                            dependency_overrides_provider=dependency_overrides_provider,
+                            async_exit_stack=async_exit_stack,
+                            embed_body_fields=embed_body_fields,
+                        )
+            else:
+                solved_result = await solve_dependencies(
+                    request=request,
+                    dependant=dependant,
+                    body=body,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    async_exit_stack=async_exit_stack,
+                    embed_body_fields=embed_body_fields,
+                )
         else:
             solved_result = await solve_dependencies(
                 request=request,
@@ -2805,17 +2877,21 @@ def get_request_handler(
                 async_exit_stack=async_exit_stack,
                 embed_body_fields=embed_body_fields,
             )
-        errors = solved_result.errors
+        if solved_result is not None:
+            solved_values = solved_result.values
+            errors = solved_result.errors
+            solved_bg = solved_result.background_tasks
+            dep_response = solved_result._response
         assert dependant.call  # For types
         if not errors:
             if is_sse_stream:
                 # Generator endpoint: stream as Server-Sent Events
                 if sync_stream_needs_threadpool_call:
                     sse_gen = await run_in_threadpool(
-                        _invoke_with_kwargs, dependant.call, solved_result.values
+                        _invoke_with_kwargs, dependant.call, solved_values
                     )
                 else:
-                    sse_gen = dependant.call(**solved_result.values)
+                    sse_gen = dependant.call(**solved_values)
 
                 def _serialize_sse_item(item: Any) -> bytes:
                     if isinstance(item, ServerSentEvent):
@@ -3211,9 +3287,17 @@ def get_request_handler(
 
                     sse_stream_content = _sse_with_keepalive(sse_receive_stream)
 
-                response_args = _build_response_args(
-                    status_code=status_code, solved_result=solved_result
-                )
+                response_args: dict[str, Any]
+                if solved_result is not None:
+                    response_args = _build_response_args(
+                        status_code=status_code, solved_result=solved_result
+                    )
+                else:
+                    response_args = (
+                        {"background": None, "status_code": status_code}
+                        if status_code
+                        else {"background": None}
+                    )
                 response = StreamingResponse(
                     sse_stream_content,
                     media_type="text/event-stream",
@@ -3222,16 +3306,16 @@ def get_request_handler(
                 response.headers["Cache-Control"] = "no-cache"
                 # For Nginx proxies to not buffer server sent events
                 response.headers["X-Accel-Buffering"] = "no"
-                if solved_result._response is not None:
-                    response.headers.raw.extend(solved_result._response.headers.raw)
+                if dep_response is not None:
+                    response.headers.raw.extend(dep_response.headers.raw)
             elif is_json_stream:
                 # Generator endpoint: stream as JSONL
                 if sync_stream_needs_threadpool_call:
                     jsonl_gen = await run_in_threadpool(
-                        _invoke_with_kwargs, dependant.call, solved_result.values
+                        _invoke_with_kwargs, dependant.call, solved_values
                     )
                 else:
-                    jsonl_gen = dependant.call(**solved_result.values)
+                    jsonl_gen = dependant.call(**solved_values)
 
                 def _serialize_item(item: Any) -> bytes:
                     return _serialize_stream_data(item, request) + b"\n"
@@ -3261,24 +3345,32 @@ def get_request_handler(
                         async_exit_stack.push_async_callback(sync_jsonl_guard.aclose)
                         jsonl_stream_content = sync_jsonl_guard
 
-                response_args = _build_response_args(
-                    status_code=status_code, solved_result=solved_result
-                )
+                jsonl_response_args: dict[str, Any]
+                if solved_result is not None:
+                    jsonl_response_args = _build_response_args(
+                        status_code=status_code, solved_result=solved_result
+                    )
+                else:
+                    jsonl_response_args = (
+                        {"background": None, "status_code": status_code}
+                        if status_code
+                        else {"background": None}
+                    )
                 response = StreamingResponse(
                     jsonl_stream_content,
                     media_type="application/jsonl",
-                    **response_args,
+                    **jsonl_response_args,
                 )
-                if solved_result._response is not None:
-                    response.headers.raw.extend(solved_result._response.headers.raw)
+                if dep_response is not None:
+                    response.headers.raw.extend(dep_response.headers.raw)
             elif is_async_gen or is_gen:
                 # Raw streaming with explicit response_class (e.g. StreamingResponse)
                 if sync_stream_needs_threadpool_call:
                     raw_gen = await run_in_threadpool(
-                        _invoke_with_kwargs, dependant.call, solved_result.values
+                        _invoke_with_kwargs, dependant.call, solved_values
                     )
                 else:
-                    raw_gen = dependant.call(**solved_result.values)
+                    raw_gen = dependant.call(**solved_values)
                 raw_stream_content: Any
                 if is_async_gen:
                     raw_stream_content = _create_async_stream_content(
@@ -3297,38 +3389,44 @@ def get_request_handler(
                         sync_raw_guard = _SyncGeneratorStreamGuard(raw_gen)
                         async_exit_stack.push_async_callback(sync_raw_guard.aclose)
                         raw_stream_content = sync_raw_guard
-                response_args = _build_response_args(
-                    status_code=status_code, solved_result=solved_result
-                )
+                raw_response_args: dict[str, Any]
+                if solved_result is not None:
+                    raw_response_args = _build_response_args(
+                        status_code=status_code, solved_result=solved_result
+                    )
+                else:
+                    raw_response_args = (
+                        {"background": None, "status_code": status_code}
+                        if status_code
+                        else {"background": None}
+                    )
                 response = actual_response_class(
-                    content=raw_stream_content, **response_args
+                    content=raw_stream_content, **raw_response_args
                 )
-                if solved_result._response is not None:
-                    response.headers.raw.extend(solved_result._response.headers.raw)
+                if dep_response is not None:
+                    response.headers.raw.extend(dep_response.headers.raw)
             else:
                 if (
                     is_coroutine
                     and not _telemetry_api._active_telemetry_count
                     and run_endpoint_function is _DEFAULT_RUN_ENDPOINT_FUNCTION
                 ):
-                    endpoint_values = solved_result.values
                     raw_response = (
-                        await dependant.call(**endpoint_values)
-                        if endpoint_values
+                        await dependant.call(**solved_values)
+                        if solved_values
                         else await dependant.call()
                     )
                 else:
                     raw_response = await run_endpoint_function(
                         dependant=dependant,
-                        values=solved_result.values,
+                        values=solved_values,
                         is_coroutine=is_coroutine,
                     )
                 if isinstance(raw_response, Response):
                     if raw_response.background is None:
-                        raw_response.background = solved_result.background_tasks
+                        raw_response.background = solved_bg
                     response = raw_response
                 else:
-                    dep_response = solved_result._response
                     dep_raw_headers: list[tuple[bytes, bytes]] | None = None
                     dep_fast_status: int = (
                         default_status_code if default_status_code is not None else 200
@@ -3558,7 +3656,7 @@ def get_request_handler(
                             _DEFAULT_JSON_RESPONSE
                         )
                         fast_resp.status_code = dep_fast_status
-                        fast_resp.background = solved_result.background_tasks
+                        fast_resp.background = solved_bg
                         fast_resp.body = fast_json_bytes
                         fast_resp_headers: list[tuple[bytes, bytes]] = [
                             (
@@ -3587,7 +3685,7 @@ def get_request_handler(
                         )
                         fast_plain.status_code = dep_fast_status
                         fast_plain.media_type = "application/json"
-                        fast_plain.background = solved_result.background_tasks
+                        fast_plain.background = solved_bg
                         fast_plain.body = content
                         fast_plain_headers: list[tuple[bytes, bytes]] = [
                             (
@@ -3607,25 +3705,25 @@ def get_request_handler(
                                     content=content,
                                     media_type="application/json",
                                     status_code=default_status_code,
-                                    background=solved_result.background_tasks,
+                                    background=solved_bg,
                                 )
                             else:
                                 response = Response(
                                     content=content,
                                     media_type="application/json",
-                                    background=solved_result.background_tasks,
+                                    background=solved_bg,
                                 )
                         else:
                             if default_status_code is not None:
                                 response = actual_response_class(
                                     content,
                                     status_code=default_status_code,
-                                    background=solved_result.background_tasks,
+                                    background=solved_bg,
                                 )
                             else:
                                 response = actual_response_class(
                                     content,
-                                    background=solved_result.background_tasks,
+                                    background=solved_bg,
                                 )
                         if (
                             not skip_static_body_allowed_check
@@ -3635,6 +3733,7 @@ def get_request_handler(
                         ):
                             response.body = b""
                     else:
+                        assert solved_result is not None
                         response_args = _build_response_args(
                             status_code=status_code, solved_result=solved_result
                         )
@@ -3681,6 +3780,10 @@ def get_websocket_app(
         assert isinstance(async_exit_stack, AsyncExitStack), (
             "fastapi_inner_astack not found in request scope"
         )
+        ws_values: dict[str, Any] = {}
+        ws_errors: list[Any] = []
+        ws_bg: Any = None
+        solved_result: SolvedDependency | None = None
         if _telemetry_api._active_telemetry_count:
             with _operation(name="dependencies", function=dependant.call):
                 solved_result = await solve_dependencies(
@@ -3693,6 +3796,66 @@ def get_websocket_app(
                 if telemetry_data is not None:
                     telemetry_data.values = solved_result.values
                     telemetry_data.errors = solved_result.errors
+        elif solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES:
+            root_rt = dependant._runtime_cache
+            if (
+                root_rt is not None
+                and type(cached_plan := root_rt.solve_plan) is _CompiledSolvePlan
+                and cached_plan.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
+                and (not cached_plan.untracked_lists or _plan_is_valid(cached_plan))
+            ):
+                function_astack = websocket.scope.get("fastapi_function_astack")
+                assert isinstance(function_astack, AsyncExitStack), (
+                    "fastapi_function_astack not found in request scope"
+                )
+                if not cached_plan.is_empty:
+                    overrides = (
+                        dependency_overrides_provider.dependency_overrides
+                        if dependency_overrides_provider and cached_plan.steps
+                        else None
+                    )
+                    if overrides is None or (type(overrides) is dict and not overrides):
+                        if cached_plan.is_sync_only:
+                            solved_result = _execute_compiled_plan_sync(
+                                plan=cached_plan,
+                                request=websocket,
+                                body=Undefined,
+                                background_tasks=None,
+                                response=None,
+                                overrides=overrides,
+                                dependency_overrides_provider=dependency_overrides_provider,
+                                embed_body_fields=embed_body_fields,
+                            )
+                        if solved_result is None:
+                            solved_result = await _execute_compiled_plan(
+                                plan=cached_plan,
+                                request=websocket,
+                                body=Undefined,
+                                background_tasks=None,
+                                response=None,
+                                overrides=overrides,
+                                dependency_overrides_provider=dependency_overrides_provider,
+                                request_astack=async_exit_stack,
+                                function_astack=function_astack,
+                                embed_body_fields=embed_body_fields,
+                                uses_scopes_cache=None,
+                            )
+                    else:
+                        solved_result = await solve_dependencies(
+                            request=websocket,
+                            dependant=dependant,
+                            dependency_overrides_provider=dependency_overrides_provider,
+                            async_exit_stack=async_exit_stack,
+                            embed_body_fields=embed_body_fields,
+                        )
+            else:
+                solved_result = await solve_dependencies(
+                    request=websocket,
+                    dependant=dependant,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    async_exit_stack=async_exit_stack,
+                    embed_body_fields=embed_body_fields,
+                )
         else:
             solved_result = await solve_dependencies(
                 request=websocket,
@@ -3701,9 +3864,13 @@ def get_websocket_app(
                 async_exit_stack=async_exit_stack,
                 embed_body_fields=embed_body_fields,
             )
-        if solved_result.errors:
+        if solved_result is not None:
+            ws_values = solved_result.values
+            ws_errors = solved_result.errors
+            ws_bg = solved_result.background_tasks
+        if ws_errors:
             validation_error = WebSocketRequestValidationError(
-                solved_result.errors,
+                ws_errors,
                 endpoint_ctx=_get_websocket_endpoint_context(dependant, websocket),
             )
             _validation_failed(validation_error)
@@ -3711,15 +3878,15 @@ def get_websocket_app(
         assert dependant.call is not None, "dependant.call must be a function"
         if _telemetry_api._active_telemetry_count:
             with _operation(name="endpoint", function=dependant.call):
-                await dependant.call(**solved_result.values)
+                await dependant.call(**ws_values)
         else:
-            await dependant.call(**solved_result.values)
-        if solved_result.background_tasks is not None:
+            await dependant.call(**ws_values)
+        if ws_bg is not None:
             function_stack = websocket.scope.get("fastapi_function_astack")
             if isinstance(function_stack, AsyncExitStack):
                 await function_stack.aclose()
-            if solved_result.background_tasks.tasks:
-                await solved_result.background_tasks()
+            if ws_bg.tasks:
+                await ws_bg()
 
     return app
 
