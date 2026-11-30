@@ -20,6 +20,7 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from enum import Enum
 from functools import partial, reduce
 from typing import (
     Annotated,
@@ -122,6 +123,7 @@ from fastapi.security.utils import (
     _DEFAULT_QUERY_PARAMS_GETITEM,
     _get_cookies_fast,
     _get_header_value_fast,
+    _get_query_dict_fast,
     _get_query_param_value_fast,
     _get_query_params_fast,
     _get_raw_headers_fast,
@@ -1856,6 +1858,25 @@ class _FastEmptyQueryDefaultSpec:
 _FastEmptyQuerySpec = _FastEmptyQueryModelSpec | tuple[_FastEmptyQueryDefaultSpec, ...]
 
 
+_FastQueryFieldTuple = tuple[
+    ModelField,  # field
+    FieldInfo,  # field_info
+    ConfigDict | None,  # config
+    str,  # field_name
+    Any,  # type_adapter
+    Any,  # validator
+    Callable[..., Any],  # validator.validate_python
+    str,  # alias
+    tuple[str, str],  # loc
+    Any,  # expected_fi_alias
+    Any,  # expected_fi_validation_alias
+    Any,  # expected_annotation
+    Any,  # expected_default
+    Any,  # immutable_default
+    bool,  # is_plain_str
+]
+
+
 def _is_plain_str_annotation(ann: Any) -> bool:
     if ann is str:
         return True
@@ -1958,7 +1979,7 @@ def _compile_fast_headers(
         is_required = fi.is_required()
         if not is_required:
             default = fi.default
-            if default is not None and type(default) not in _IMMUTABLE_DEFAULT_TYPES:
+            if not _is_immutable_default(default):
                 return None
         alias = meta.aliases_default[0][1]
         try:
@@ -2065,7 +2086,7 @@ def _compile_fast_empty_query(
         if fi.is_required() or fi.default_factory is not None or fi.validate_default:
             return None
         default = fi.default
-        if default is not None and type(default) not in _IMMUTABLE_DEFAULT_TYPES:
+        if not _is_immutable_default(default):
             return None
         specs.append(
             _FastEmptyQueryDefaultSpec(
@@ -2076,6 +2097,56 @@ def _compile_fast_empty_query(
                 type_adapter=field._type_adapter,
                 expected_annotation=fi.annotation,
                 default=default,
+            )
+        )
+    return tuple(specs)
+
+
+def _compile_fast_query(
+    fields: list[ModelField] | None,
+) -> tuple[_FastQueryFieldTuple, ...] | None:
+    if not fields:
+        return None
+    specs: list[_FastQueryFieldTuple] = []
+    for field in fields:
+        if type(field) is not ModelField:
+            return None
+        ta = field._type_adapter
+        if type(ta) is not TypeAdapter:
+            return None
+        meta = _get_param_field_meta(field)
+        if (
+            meta.param_model is not None
+            or meta.is_json
+            or meta.is_sequence
+            or meta.single_request_alias is None
+            or meta.single_loc is None
+        ):
+            return None
+        fi = field.field_info
+        if fi.default_factory is not None or fi.validate_default:
+            return None
+        is_required = fi.is_required()
+        if not is_required and meta.immutable_default is _MISSING:
+            return None
+        validator = ta.validator
+        specs.append(
+            (
+                field,
+                fi,
+                field.config,
+                field.name,
+                ta,
+                validator,
+                validator.validate_python,
+                meta.single_request_alias,
+                meta.single_loc,
+                fi.alias,
+                fi.validation_alias,
+                fi.annotation,
+                fi.default,
+                meta.immutable_default,
+                meta.is_plain_str,
             )
         )
     return tuple(specs)
@@ -2268,11 +2339,15 @@ def _extract_fast_path(
         spec = specs[0]
         f = spec.field
         fi = spec.field_info
+        ta = spec.type_adapter
         if (
-            f.field_info is not fi
+            ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+            or type(f) is not ModelField
+            or "validate" in f.__dict__
+            or f.field_info is not fi
             or f.config is not spec.config
             or f.name != spec.field_name
-            or f._type_adapter is not spec.type_adapter
+            or f._type_adapter is not ta
             or fi.default_factory is not None
             or fi.alias != spec.expected_fi_alias
             or fi.validation_alias != spec.expected_fi_validation_alias
@@ -2289,15 +2364,27 @@ def _extract_fast_path(
             out_vals[spec.field_name] = raw
             return True, None
         try:
-            out_vals[spec.field_name] = spec.type_adapter.validate_python(
-                raw, from_attributes=True
-            )
+            if (
+                _CAN_FAST_TYPE_ADAPTER_VALIDATE
+                and type(ta) is TypeAdapter
+                and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                and "validate_python" not in ta.__dict__
+            ):
+                out_vals[spec.field_name] = ta.validator.validate_python(
+                    raw, from_attributes=True
+                )
+            else:
+                out_vals[spec.field_name] = ta.validate_python(
+                    raw, from_attributes=True
+                )
             return True, None
         except ValidationError as exc:
             return True, _regenerate_error_with_loc(
                 errors=exc.errors(include_url=False),
                 loc_prefix=(spec.in_value, spec.alias),
             )
+    if ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE:
+        return False, None
     # Pass 1: run ALL pre-checks before executing any validator so a bailout
     # never triggers duplicate validator invocations in request_params_to_args.
     raw_values: list[Any] = []
@@ -2305,7 +2392,9 @@ def _extract_fast_path(
         f = spec.field
         fi = spec.field_info
         if (
-            f.field_info is not fi
+            type(f) is not ModelField
+            or "validate" in f.__dict__
+            or f.field_info is not fi
             or f.config is not spec.config
             or f.name != spec.field_name
             or f._type_adapter is not spec.type_adapter
@@ -2325,15 +2414,29 @@ def _extract_fast_path(
             return False, None
         raw_values.append(raw)
     # Pass 2: committed — validate each spec once and collect all errors directly.
+    can_direct_ta = (
+        _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+    )
     errs: list[Any] | None = None
     for spec, raw in zip(specs, raw_values, strict=True):
         if spec.is_plain_str:
             out_vals[spec.field_name] = raw
         else:
+            ta = spec.type_adapter
             try:
-                out_vals[spec.field_name] = spec.type_adapter.validate_python(
-                    raw, from_attributes=True
-                )
+                if (
+                    can_direct_ta
+                    and type(ta) is TypeAdapter
+                    and "validate_python" not in ta.__dict__
+                ):
+                    out_vals[spec.field_name] = ta.validator.validate_python(
+                        raw, from_attributes=True
+                    )
+                else:
+                    out_vals[spec.field_name] = ta.validate_python(
+                        raw, from_attributes=True
+                    )
             except ValidationError as exc:
                 err_items = _regenerate_error_with_loc(
                     errors=exc.errors(include_url=False),
@@ -2409,6 +2512,157 @@ def _extract_fast_empty_query(
     for item in spec:
         out_vals[item.field_name] = item.default
     return True, None
+
+
+def _extract_fast_query(
+    specs: tuple[_FastQueryFieldTuple, ...],
+    request: Request | WebSocket,
+    out_vals: dict[str, Any],
+) -> tuple[bool, list[Any] | None]:
+    if (
+        not _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+        or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+    ):
+        return False, None
+    qp_dict = _get_query_dict_fast(request)
+    if qp_dict is None:
+        return False, None
+    if len(specs) == 1:
+        (
+            f,
+            fi,
+            cfg,
+            field_name,
+            ta,
+            validator,
+            validate_py,
+            alias,
+            loc,
+            exp_alias,
+            exp_val_alias,
+            exp_ann,
+            exp_def,
+            imm_def,
+            is_plain_str,
+        ) = specs[0]
+        if (
+            f.field_info is not fi
+            or f._type_adapter is not ta
+            or f.config is not cfg
+            or f.name != field_name
+            or "validate" in f.__dict__
+            or "validate_python" in ta.__dict__
+            or ta.validator is not validator
+            or fi.default is not exp_def
+            or fi.annotation is not exp_ann
+            or fi.default_factory is not None
+            or fi.validate_default
+            or fi.alias != exp_alias
+            or fi.validation_alias != exp_val_alias
+            or (is_plain_str and fi.metadata)
+        ):
+            return False, None
+        raw = qp_dict.get(alias)
+        if raw is None:
+            if imm_def is not _MISSING:
+                out_vals[field_name] = imm_def
+                return True, None
+            return True, [get_missing_field_error(loc=loc)]
+        if is_plain_str and type(raw) is str:
+            out_vals[field_name] = raw
+            return True, None
+        try:
+            out_vals[field_name] = validate_py(raw, from_attributes=True)
+            return True, None
+        except ValidationError as exc:
+            return True, _regenerate_error_with_loc(
+                errors=exc.errors(include_url=False),
+                loc_prefix=loc,
+            )
+
+    # Pass 1: verify all field/adapter invariants before invoking any validator
+    # so a bailout never causes duplicate validator calls in request_params_to_args.
+    for (
+        f,
+        fi,
+        cfg,
+        field_name,
+        ta,
+        validator,
+        _validate_py,
+        _alias,
+        _loc,
+        exp_alias,
+        exp_val_alias,
+        exp_ann,
+        exp_def,
+        _imm_def,
+        is_plain_str,
+    ) in specs:
+        if (
+            f.field_info is not fi
+            or f._type_adapter is not ta
+            or f.config is not cfg
+            or f.name != field_name
+            or "validate" in f.__dict__
+            or "validate_python" in ta.__dict__
+            or ta.validator is not validator
+            or fi.default is not exp_def
+            or fi.annotation is not exp_ann
+            or fi.default_factory is not None
+            or fi.validate_default
+            or fi.alias != exp_alias
+            or fi.validation_alias != exp_val_alias
+            or (is_plain_str and fi.metadata)
+        ):
+            return False, None
+
+    # Pass 2: committed — extract & validate each spec strictly once.
+    qp_get = qp_dict.get
+    errs: list[Any] | None = None
+    for (
+        _f,
+        _fi,
+        _cfg,
+        field_name,
+        _ta,
+        _validator,
+        validate_py,
+        alias,
+        loc,
+        _exp_alias,
+        _exp_val_alias,
+        _exp_ann,
+        _exp_def,
+        imm_def,
+        is_plain_str,
+    ) in specs:
+        raw = qp_get(alias)
+        if raw is None:
+            if imm_def is not _MISSING:
+                out_vals[field_name] = imm_def
+            else:
+                missing_err = get_missing_field_error(loc=loc)
+                if errs is None:
+                    errs = [missing_err]
+                else:
+                    errs.append(missing_err)
+        elif is_plain_str and type(raw) is str:
+            out_vals[field_name] = raw
+        else:
+            try:
+                out_vals[field_name] = validate_py(raw, from_attributes=True)
+            except ValidationError as exc:
+                err_items = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=loc,
+                )
+                if errs is None:
+                    errs = err_items
+                else:
+                    errs.extend(err_items)
+    return True, errs
 
 
 @dataclass(frozen=True, slots=True)
@@ -2838,6 +3092,7 @@ class _PlanNode:
     body_params: list[ModelField] | None
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
+    fast_query: tuple[_FastQueryFieldTuple, ...] | None
     fast_headers: _FastHeadersSpec | None
     fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
@@ -2861,6 +3116,7 @@ class _RootPlan:
     body_params: list[ModelField] | None
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
+    fast_query: tuple[_FastQueryFieldTuple, ...] | None
     fast_headers: _FastHeadersSpec | None
     fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
@@ -3058,6 +3314,7 @@ def _compile_solve_plan(
                     body_params=body_p,
                     fast_path=_compile_fast_path(path_p),
                     fast_empty_query=_compile_fast_empty_query(query_p),
+                    fast_query=_compile_fast_query(query_p),
                     fast_headers=_compile_fast_headers(header_p),
                     fast_single_body=_compile_fast_single_body(body_p),
                     http_connection_param_name=http_nm,
@@ -3098,14 +3355,22 @@ def _compile_solve_plan(
     r_resp = root_dependant.response_param_name or None
     r_fast_path = _compile_fast_path(r_path)
     r_fast_empty_query = _compile_fast_empty_query(r_query)
+    r_fast_query = _compile_fast_query(r_query)
     r_fast_headers = _compile_fast_headers(r_header)
     r_fast_single_body = _compile_fast_single_body(r_body)
     if (
         not steps
         and r_fast_path is None
         and r_fast_empty_query is None
+        and r_fast_query is None
         and r_fast_headers is None
         and r_fast_single_body is None
+        and r_cookie is None
+        and r_http is None
+        and r_req is None
+        and r_ws is None
+        and r_bg is None
+        and r_resp is None
     ):
         return None
     if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
@@ -3132,6 +3397,7 @@ def _compile_solve_plan(
         body_params=r_body,
         fast_path=r_fast_path,
         fast_empty_query=r_fast_empty_query,
+        fast_query=r_fast_query,
         fast_headers=r_fast_headers,
         fast_single_body=r_fast_single_body,
         http_connection_param_name=r_http,
@@ -3337,11 +3603,17 @@ async def _execute_compiled_plan(
     uses_scopes_cache: _UsesScopesCache | None,
 ) -> SolvedDependency:
     steps = plan.steps
-    plan_version = plan.plan_version
-    has_untracked = bool(plan.untracked_lists)
-    slots: list[Any] = [None] * len(steps)
     dependency_cache: dict[DependencyCacheKey, Any] = {}
-    cleanup_scope: CancelScope | None = None
+    if steps:
+        plan_version = plan.plan_version
+        has_untracked = bool(plan.untracked_lists)
+        slots: list[Any] = [None] * len(steps)
+        cleanup_scope: CancelScope | None = None
+    else:
+        plan_version = 0
+        has_untracked = False
+        slots = []
+        cleanup_scope = None
 
     for idx, step in enumerate(steps):
         fast_sec = step.fast_security
@@ -3418,27 +3690,22 @@ async def _execute_compiled_plan(
                     if pe:
                         errs = pe
             if step.query_params is not None:
+                handled = False
+                fqe: list[Any] | None = None
                 if step.fast_empty_query is not None:
                     handled, fqe = _extract_fast_empty_query(
                         step.fast_empty_query, request, step_vals
                     )
-                    if handled:
-                        if fqe:
-                            if errs is None:
-                                errs = fqe
-                            else:
-                                errs.extend(fqe)
-                    else:
-                        qv, qe = request_params_to_args(
-                            step.query_params, _get_query_params_fast(request)
-                        )
-                        if qv:
-                            step_vals.update(qv)
-                        if qe:
-                            if errs is None:
-                                errs = qe
-                            else:
-                                errs.extend(qe)
+                if not handled and step.fast_query is not None:
+                    handled, fqe = _extract_fast_query(
+                        step.fast_query, request, step_vals
+                    )
+                if handled:
+                    if fqe:
+                        if errs is None:
+                            errs = fqe
+                        else:
+                            errs.extend(fqe)
                 else:
                     qv, qe = request_params_to_args(
                         step.query_params, _get_query_params_fast(request)
@@ -3670,7 +3937,9 @@ async def _execute_compiled_plan(
             dependency_cache=dependency_cache,
         )
 
-    root_vals: dict[str, Any] = {k: slots[s] for k, s in root_named}
+    root_vals: dict[str, Any] = (
+        {k: slots[s] for k, s in root_named} if root_named else {}
+    )
     root_errs: list[Any] = []
     if root.path_params is not None:
         if root.fast_path is not None:
@@ -3691,21 +3960,17 @@ async def _execute_compiled_plan(
             if pe:
                 root_errs.extend(pe)
     if root.query_params is not None:
+        handled = False
+        fqe = None
         if root.fast_empty_query is not None:
             handled, fqe = _extract_fast_empty_query(
                 root.fast_empty_query, request, root_vals
             )
-            if handled:
-                if fqe:
-                    root_errs.extend(fqe)
-            else:
-                qv, qe = request_params_to_args(
-                    root.query_params, _get_query_params_fast(request)
-                )
-                if qv:
-                    root_vals.update(qv)
-                if qe:
-                    root_errs.extend(qe)
+        if not handled and root.fast_query is not None:
+            handled, fqe = _extract_fast_query(root.fast_query, request, root_vals)
+        if handled:
+            if fqe:
+                root_errs.extend(fqe)
         else:
             qv, qe = request_params_to_args(
                 root.query_params, _get_query_params_fast(request)
@@ -3817,6 +4082,27 @@ async def solve_dependencies(
     assert isinstance(function_astack, AsyncExitStack), (
         "fastapi_function_astack not found in request scope"
     )
+    if (
+        not dependant.dependencies
+        and not dependant.path_params
+        and not dependant.query_params
+        and not dependant.header_params
+        and not dependant.cookie_params
+        and not dependant.body_params
+        and not dependant.http_connection_param_name
+        and not dependant.request_param_name
+        and not dependant.websocket_param_name
+        and not dependant.background_tasks_param_name
+        and not dependant.response_param_name
+        and not dependant.security_scopes_param_name
+    ):
+        return SolvedDependency(
+            values={},
+            errors=[],
+            background_tasks=background_tasks,
+            response=response,
+            dependency_cache={} if dependency_cache is None else dependency_cache,
+        )
     overrides = (
         dependency_overrides_provider.dependency_overrides
         if dependency_overrides_provider and dependant.dependencies
@@ -3830,7 +4116,13 @@ async def solve_dependencies(
             or dependant.path_params
             or dependant.query_params
             or dependant.header_params
+            or dependant.cookie_params
             or dependant.body_params
+            or dependant.http_connection_param_name
+            or dependant.request_param_name
+            or dependant.websocket_param_name
+            or dependant.background_tasks_param_name
+            or dependant.response_param_name
         )
         and (overrides is None or (type(overrides) is dict and not overrides))
     ):
@@ -3928,6 +4220,19 @@ async def solve_dependencies(
 _IMMUTABLE_DEFAULT_TYPES: frozenset[type[Any]] = frozenset(
     {int, str, float, bool, bytes}
 )
+_DEFAULT_ENUM_DEEPCOPY: Any = getattr(Enum, "__deepcopy__", None)
+
+
+def _is_immutable_default(default: Any) -> bool:
+    return (
+        default is None
+        or type(default) in _IMMUTABLE_DEFAULT_TYPES
+        or (
+            isinstance(default, Enum)
+            and _DEFAULT_ENUM_DEEPCOPY is not None
+            and getattr(type(default), "__deepcopy__", None) is _DEFAULT_ENUM_DEEPCOPY
+        )
+    )
 
 
 def _validate_value_with_model_field(
@@ -3937,7 +4242,7 @@ def _validate_value_with_model_field(
         if field.field_info.is_required():
             return None, [get_missing_field_error(loc=loc)]
         default = field.default
-        if default is None or type(default) in _IMMUTABLE_DEFAULT_TYPES:
+        if _is_immutable_default(default):
             value = default
         else:
             value = deepcopy(default)
@@ -4063,10 +4368,7 @@ def _get_param_field_meta(field: ModelField) -> _ParamFieldMeta:
         not field_info.is_required()
         and field_info.default_factory is None
         and not field_info.validate_default
-        and (
-            field_info.default is None
-            or type(field_info.default) in _IMMUTABLE_DEFAULT_TYPES
-        )
+        and _is_immutable_default(field_info.default)
     ):
         immutable_default: Any = field_info.default
     else:
@@ -4701,10 +5003,22 @@ def request_params_to_args(
                 values[field.name] = value
                 continue
             else:
+                ta = field._type_adapter
                 try:
-                    values[field.name] = field._type_adapter.validate_python(
-                        value, from_attributes=True
-                    )
+                    if (
+                        _CAN_FAST_TYPE_ADAPTER_VALIDATE
+                        and type(ta) is TypeAdapter
+                        and TypeAdapter.validate_python
+                        is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                        and "validate_python" not in ta.__dict__
+                    ):
+                        values[field.name] = ta.validator.validate_python(
+                            value, from_attributes=True
+                        )
+                    else:
+                        values[field.name] = ta.validate_python(
+                            value, from_attributes=True
+                        )
                     continue
                 except ValidationError as exc:
                     errors.extend(

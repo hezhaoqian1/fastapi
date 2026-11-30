@@ -131,7 +131,7 @@ from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import get_route_path, is_async_callable
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.convertors import StringConvertor
-from starlette.datastructures import URL, URLPath
+from starlette.datastructures import URL, MutableHeaders, URLPath
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
@@ -3329,12 +3329,51 @@ def get_request_handler(
                     response = raw_response
                 else:
                     dep_response = solved_result._response
+                    dep_raw_headers: list[tuple[bytes, bytes]] | None = None
+                    dep_fast_status: int = (
+                        default_status_code if default_status_code is not None else 200
+                    )
+                    if dep_response is None:
+                        dep_fast_ok = skip_static_body_allowed_check
+                    else:
+                        dep_dict = dep_response.__dict__
+                        dep_sc = dep_response.status_code
+                        eff_sc = (
+                            dep_sc
+                            if dep_sc
+                            else (
+                                default_status_code
+                                if default_status_code
+                                else (dep_sc if dep_sc is not None else 200)
+                            )
+                        )
+                        if (
+                            type(dep_response) is _DEFAULT_STARLETTE_RESPONSE
+                            and "headers" not in dep_dict
+                            and type(eff_sc) is int
+                            and eff_sc >= 200
+                            and eff_sc not in (204, 205, 304)
+                        ):
+                            dep_headers_obj = dep_dict.get("_headers")
+                            if dep_headers_obj is None:
+                                raw_h_candidate: Any = dep_response.raw_headers
+                            elif type(dep_headers_obj) is MutableHeaders:
+                                raw_h_candidate = dep_headers_obj._list
+                            else:
+                                raw_h_candidate = None
+                            if type(raw_h_candidate) is list:
+                                dep_fast_ok = True
+                                dep_fast_status = eff_sc
+                                dep_raw_headers = raw_h_candidate
+                            else:
+                                dep_fast_ok = False
+                        else:
+                            dep_fast_ok = False
                     fast_json_bytes: bytes | None = None
                     can_fast_unannotated = (
                         response_field is None
                         and is_coroutine
-                        and dep_response is None
-                        and skip_static_body_allowed_check
+                        and dep_fast_ok
                         and _CAN_FAST_UNANNOTATED_JSON_RESPONSE
                         and serialize_response is _DEFAULT_SERIALIZE_RESPONSE
                         and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
@@ -3518,55 +3557,52 @@ def get_request_handler(
                         fast_resp = _DEFAULT_JSON_RESPONSE.__new__(
                             _DEFAULT_JSON_RESPONSE
                         )
-                        fast_resp.status_code = (
-                            default_status_code
-                            if default_status_code is not None
-                            else 200
-                        )
+                        fast_resp.status_code = dep_fast_status
                         fast_resp.background = solved_result.background_tasks
                         fast_resp.body = fast_json_bytes
-                        fast_resp.raw_headers = [
+                        fast_resp_headers: list[tuple[bytes, bytes]] = [
                             (
                                 b"content-length",
                                 str(len(fast_json_bytes)).encode("latin-1"),
                             ),
                             (b"content-type", b"application/json"),
                         ]
+                        if dep_raw_headers:
+                            fast_resp_headers.extend(dep_raw_headers)
+                        fast_resp.raw_headers = fast_resp_headers
                         response = fast_resp
+                    elif (
+                        use_dump_json
+                        and dep_fast_ok
+                        and _CAN_FAST_STARLETTE_RESPONSE
+                        and Response is _DEFAULT_STARLETTE_RESPONSE
+                        and Response.__new__ is object.__new__
+                        and Response.__init__ is _DEFAULT_RESPONSE_INIT
+                        and Response.render is _DEFAULT_STARLETTE_RESPONSE_RENDER
+                        and Response.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                        and type(content) is bytes
+                    ):
+                        fast_plain = _DEFAULT_STARLETTE_RESPONSE.__new__(
+                            _DEFAULT_STARLETTE_RESPONSE
+                        )
+                        fast_plain.status_code = dep_fast_status
+                        fast_plain.media_type = "application/json"
+                        fast_plain.background = solved_result.background_tasks
+                        fast_plain.body = content
+                        fast_plain_headers: list[tuple[bytes, bytes]] = [
+                            (
+                                b"content-length",
+                                str(len(content)).encode("latin-1"),
+                            ),
+                            (b"content-type", b"application/json"),
+                        ]
+                        if dep_raw_headers:
+                            fast_plain_headers.extend(dep_raw_headers)
+                        fast_plain.raw_headers = fast_plain_headers
+                        response = fast_plain
                     elif dep_response is None:
                         if use_dump_json:
-                            if (
-                                skip_static_body_allowed_check
-                                and _CAN_FAST_STARLETTE_RESPONSE
-                                and Response is _DEFAULT_STARLETTE_RESPONSE
-                                and Response.__new__ is object.__new__
-                                and Response.__init__ is _DEFAULT_RESPONSE_INIT
-                                and Response.render
-                                is _DEFAULT_STARLETTE_RESPONSE_RENDER
-                                and Response.init_headers
-                                is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
-                                and type(content) is bytes
-                            ):
-                                fast_plain = _DEFAULT_STARLETTE_RESPONSE.__new__(
-                                    _DEFAULT_STARLETTE_RESPONSE
-                                )
-                                fast_plain.status_code = (
-                                    default_status_code
-                                    if default_status_code is not None
-                                    else 200
-                                )
-                                fast_plain.media_type = "application/json"
-                                fast_plain.background = solved_result.background_tasks
-                                fast_plain.body = content
-                                fast_plain.raw_headers = [
-                                    (
-                                        b"content-length",
-                                        str(len(content)).encode("latin-1"),
-                                    ),
-                                    (b"content-type", b"application/json"),
-                                ]
-                                response = fast_plain
-                            elif default_status_code is not None:
+                            if default_status_code is not None:
                                 response = Response(
                                     content=content,
                                     media_type="application/json",

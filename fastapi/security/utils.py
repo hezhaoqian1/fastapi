@@ -337,6 +337,63 @@ def _get_query_params_fast(request: HTTPConnection) -> QueryParams:
     return request.query_params
 
 
+def _get_query_dict_fast(request: HTTPConnection) -> dict[str, str] | None:
+    req_type = type(request)
+    if (
+        (req_type is Request or req_type is WebSocket or req_type is HTTPConnection)
+        and _CAN_FAST_QUERY_PARAMS
+        and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
+        and _DEFAULT_QUERY_PARAMS.get is _DEFAULT_QUERY_PARAMS_GET
+        and _DEFAULT_QUERY_PARAMS.__getitem__ is _DEFAULT_QUERY_PARAMS_GETITEM
+    ):
+        req_dict = request.__dict__
+        if "_query_params" in req_dict:
+            qp = req_dict["_query_params"]
+            if (
+                type(qp) is _DEFAULT_QUERY_PARAMS
+                and "get" not in qp.__dict__
+                and "__getitem__" not in qp.__dict__
+            ):
+                qp_dict_cached: dict[str, str] = qp._dict
+                return qp_dict_cached
+            return None
+        if (
+            QueryParams is _DEFAULT_QUERY_PARAMS
+            and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
+        ):
+            try:
+                if (
+                    _STARLETTE_REQ_QP_NS["QueryParams"] is _DEFAULT_QUERY_PARAMS
+                    and _STARLETTE_DS_NS["parse_qsl"] is _DEFAULT_PARSE_QSL
+                    and type(request.scope) is dict
+                ):
+                    qs = request.scope["query_string"]
+                    if type(qs) is bytes and b"%" not in qs:
+                        d: dict[str, str] = {}
+                        if qs:
+                            qs_str = qs.decode("latin-1")
+                            if b"+" in qs:
+                                qs_str = qs_str.replace("+", " ")
+                            for part in qs_str.split("&"):
+                                if part:
+                                    k, _, v = part.partition("=")
+                                    d[k] = v
+                        return d
+            except KeyError:
+                pass
+    qp_fb = _get_query_params_fast(request)
+    if (
+        _CAN_FAST_QUERY_PARAMS
+        and type(qp_fb) is _DEFAULT_QUERY_PARAMS
+        and _DEFAULT_QUERY_PARAMS.get is _DEFAULT_QUERY_PARAMS_GET
+        and _DEFAULT_QUERY_PARAMS.__getitem__ is _DEFAULT_QUERY_PARAMS_GETITEM
+        and "get" not in qp_fb.__dict__
+        and "__getitem__" not in qp_fb.__dict__
+    ):
+        return qp_fb._dict
+    return None
+
+
 def _get_query_param_value_fast(request: HTTPConnection, name: str) -> str | None:
     qp = _get_query_params_fast(request)
     if (
