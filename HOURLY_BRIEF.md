@@ -1,4 +1,4 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 09:58 Milestone (PR #44 `c817599` Direct Compiled-Plan Dispatch + Sync Execution + Per-Step Hoisting & Audit-10 0 P0/P1/P2, `6,030 passed`!)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 12:59 Milestone (PR #44 + #44B `1d4b4e1` Direct Compiled-Plan Dispatch + Bailout/Override/Exception Hardening, `6,031 passed`; Audit-11 4-Pillar Review Active!)
 
 ## PR #9 – PR #32 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入）** — `5,640 passed`，`diff-reviewer` `APPROVE`，`SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零。
@@ -113,6 +113,7 @@
 - **PR #44（`c817599`，`get_request_handler`/`get_websocket_app` 编译计划直达分发 + 同步执行 `_execute_compiled_plan_sync` + 每步守卫/头扫描/校验器提升）**：**✅ 可以并（已合入）** — [dependencies/utils.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py) + [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 在 `_CompiledSolvePlan` 新增 `is_empty`/`is_sync_only`（校验 `Dependant.__setattr__`）与纯同步 `_execute_compiled_plan_sync()`（0 协程帧，执行前完成单体 Body 预检保证 bailout 严守单次校验），在 `get_request_handler`/`get_websocket_app` 禁用 telemetry 且未 patch `solve_dependencies` 时直达编译计划（0 输入路由零 `solve_dependencies` 与 `SolvedDependency` 分配；0-dep/纯快速安全路由同步求解；异步编译计划直调 `_execute_compiled_plan` 消去 `solve_dependencies` 协程跳转），跨 `_FastSingleBodySpec`/`_FastHeaderModelSpec`/`_FastEmptyQueryModelSpec`/`_FastPathSpec` 预绑定 `SchemaValidator.validate_python`，在连续头消费者间提升 `_get_raw_headers_fast`（用户依赖执行后自动失效）并预计算 `SecurityScopes.scope_str`（每请求独立 `list(oauth_scopes)` 严守 S10）：
   - **同进程交替 A/B 与 `cProfile` 实测（7 项负载全胜）**：`/ping` **`25.22 → 23.19 µs`（`1.09×`，`-8.0%`，calls `53→49`）**；`/items/{id}` **`38.81 → 35.68 µs`（`1.09×`，`-8.1%`，calls `72→67`）**；`POST /items` **`48.34 → 43.79 µs`（`1.10×`，`-9.4%`，`ta.validate_python=0`）**；`/search` **`40.67 → 38.71 µs`（`-4.8%`，calls `69→64`）**；`/auth-sync` **`40.24 → 36.69 µs`（`1.10×`，`-8.8%`，calls `76→68` / `-10.5%`，`_get_raw_headers_fast=1/req`）**；`/auth-async` **`37.39 → 34.90 µs`（`1.07×`，`-6.7%`，`SecurityScopes.__init__=0`）**；`/tags`（`list[int]`）**`39.40 → 38.03 µs`（`-3.5%`，`_solve_dependant=0`）**；
   - +2 条红→绿深测（[test_pr44_direct_compiled_plan_and_hoisting.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr44_direct_compiled_plan_and_hoisting.py)），71 条 S1–S10 DI 语义锁 0 改动全过，全量 **`6,030 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` **`VERDICT: APPROVE`**！
+- **PR #44B（`1d4b4e1`，PR #44 同步计划 bailout 回退加固 + 直达分发异常/override/WebSocket 回归锁）**：**✅ 可以并（已合入）** — [dependencies/utils.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py) + [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 在 `_execute_compiled_plan_sync` 补齐 `APIKeyCookie`/`APIKeyQuery` 的 `HTTPConnection.cookies`/`query_params` 预守卫（关闭 PR #44 Gate-2 唯一 P3）、在 `get_request_handler`/`get_websocket_app` sync bailout 重验 `overrides` 与 `plan_version`（零二次同步执行）、并在 `solve_dependencies` 将冷编译块收入 `else:` 避免失效后误重编译；新增 `test_pr44_direct_dispatch_exception_paths_and_ws_overrides` 锁定 401 自定义 handler、5 源 422 顺序、请求中途修改/重绑 `dependency_overrides`、`yield` 422/异常 LIFO 清理、WebSocket 直达 override/`WebSocketDisconnect(1008)` 与 `compile_calls == 0`/`sync_calls == 1`，全量 **`6,031 passed, 41 skipped, 1 xfailed, 0 failed`**，`ruff`/`format`/`ty`/`mypy` 全 0 错，只读 `diff-reviewer` 复审 **`VERDICT: APPROVE`**！
 
 ## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：
@@ -133,7 +134,7 @@
 | `diamond_depth10_security` | `409.18 -> 0.90 ms` (**455.7×**) | `2,048 -> 22` | `8,280.90 -> 30.60 µs` (**270.6×**) | — |
 | `diamond_depth8_uploadfile` | `93.42 -> 0.39 ms` (**240.8×**) | `512 -> 18` | `296,010.55 -> 401.35 µs` (**737.5×**) | — |
 
-- **当前单点（快节奏小切片，工作区 0 文件）**：PR #44（`c817599`）已通过双闸门落地；立即切入下一个高 ROI 热点 **PR #45（`perf(streaming,routing,app)`：ASGI < 2.4 流式直连断连监控、slotted `_ResponseStartedSend` 与 Audit-10 3× P3 收口）**！
+- **当前单点（工作区 0 文件，质量审计优先）**：PR #44B（`1d4b4e1`）已通过双闸门落地；暂停新特性推进，正在运行 **Audit-11 四维只读深度质量审计（PR #40–#44B）** 与 **500 路由启动+内存画像**，待 Audit-11 零真缺陷清零后再按实测最大瓶颈推进下一轮。
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
