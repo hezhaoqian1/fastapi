@@ -2991,6 +2991,7 @@ def get_request_handler(
                                 ):
                                     solved_result = await _execute_compiled_plan(
                                         plan=cached_plan,
+                                        dependant=dependant,
                                         request=request,
                                         body=body,
                                         background_tasks=None,
@@ -3014,6 +3015,7 @@ def get_request_handler(
                         else:
                             solved_result = await _execute_compiled_plan(
                                 plan=cached_plan,
+                                dependant=dependant,
                                 request=request,
                                 body=body,
                                 background_tasks=None,
@@ -4022,6 +4024,7 @@ def get_websocket_app(
                                 ):
                                     solved_result = await _execute_compiled_plan(
                                         plan=cached_plan,
+                                        dependant=dependant,
                                         request=websocket,
                                         body=Undefined,
                                         background_tasks=None,
@@ -4044,6 +4047,7 @@ def get_websocket_app(
                         else:
                             solved_result = await _execute_compiled_plan(
                                 plan=cached_plan,
+                                dependant=dependant,
                                 request=websocket,
                                 body=Undefined,
                                 background_tasks=None,

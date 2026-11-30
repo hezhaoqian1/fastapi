@@ -209,6 +209,49 @@ def _get_header_value_fast(
     return request.headers.get(key_str)
 
 
+def _can_get_cookies_fast(request: HTTPConnection) -> bool:
+    req_type = type(request)
+    if (
+        (req_type is Request or req_type is WebSocket or req_type is HTTPConnection)
+        and _CAN_FAST_COOKIES
+        and req_type.cookies is _DEFAULT_HTTP_CONN_COOKIES
+    ):
+        req_dict = request.__dict__
+        if "_cookies" in req_dict:
+            return type(req_dict["_cookies"]) is dict
+        if (
+            Headers is _DEFAULT_HEADERS
+            and req_type.headers is _DEFAULT_HTTP_CONN_HEADERS
+            and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+            and _DEFAULT_HEADERS.__getitem__ is _DEFAULT_HEADERS_GETITEM
+            and _DEFAULT_HEADERS.getlist is _DEFAULT_HEADERS_GETLIST
+            and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
+        ):
+            try:
+                if (
+                    _STARLETTE_REQ_QP_NS["cookie_parser"] is _DEFAULT_COOKIE_PARSER
+                    and _STARLETTE_REQ_QP_NS["http_cookies"] is http.cookies
+                    and _HTTP_COOKIES_NS["_unquote"] is _DEFAULT_HTTP_COOKIES_UNQUOTE
+                    and _STARLETTE_REQ_QP_NS["Headers"] is _DEFAULT_HEADERS
+                ):
+                    if "_headers" in req_dict:
+                        hdr_obj = req_dict["_headers"]
+                        return (
+                            type(hdr_obj) is _DEFAULT_HEADERS
+                            and "get" not in hdr_obj.__dict__
+                            and "getlist" not in hdr_obj.__dict__
+                            and "__getitem__" not in hdr_obj.__dict__
+                        )
+                    scope = request.scope
+                    if type(scope) is dict:
+                        cand = scope["headers"]
+                        cand_type = type(cand)
+                        return cand_type is list or cand_type is tuple
+            except KeyError:
+                pass
+    return False
+
+
 def _get_cookies_fast(request: HTTPConnection) -> dict[str, str]:
     req_type = type(request)
     if (
@@ -369,6 +412,7 @@ def _get_query_dict_fast(request: HTTPConnection) -> dict[str, str] | None:
                 ):
                     qs = request.scope["query_string"]
                     if type(qs) is bytes and b"%" not in qs:
+                        pairs: list[tuple[str, str]] = []
                         d: dict[str, str] = {}
                         if qs:
                             qs_str = qs.decode("latin-1")
@@ -377,7 +421,12 @@ def _get_query_dict_fast(request: HTTPConnection) -> dict[str, str] | None:
                             for part in qs_str.split("&"):
                                 if part:
                                     k, _, v = part.partition("=")
+                                    pairs.append((k, v))
                                     d[k] = v
+                        qp = _DEFAULT_QUERY_PARAMS.__new__(_DEFAULT_QUERY_PARAMS)
+                        qp._list = pairs
+                        qp._dict = d
+                        req_dict["_query_params"] = qp
                         return d
             except KeyError:
                 pass
@@ -392,6 +441,40 @@ def _get_query_dict_fast(request: HTTPConnection) -> dict[str, str] | None:
     ):
         return qp_fb._dict
     return None
+
+
+def _can_get_query_param_value_fast(request: HTTPConnection) -> bool:
+    req_type = type(request)
+    if (
+        (req_type is Request or req_type is WebSocket or req_type is HTTPConnection)
+        and _CAN_FAST_QUERY_PARAMS
+        and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
+        and _DEFAULT_QUERY_PARAMS.get is _DEFAULT_QUERY_PARAMS_GET
+        and _DEFAULT_QUERY_PARAMS.__getitem__ is _DEFAULT_QUERY_PARAMS_GETITEM
+    ):
+        req_dict = request.__dict__
+        if "_query_params" in req_dict:
+            qp = req_dict["_query_params"]
+            return (
+                type(qp) is _DEFAULT_QUERY_PARAMS
+                and "get" not in qp.__dict__
+                and "__getitem__" not in qp.__dict__
+            )
+        if (
+            QueryParams is _DEFAULT_QUERY_PARAMS
+            and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
+        ):
+            try:
+                if (
+                    _STARLETTE_REQ_QP_NS["QueryParams"] is _DEFAULT_QUERY_PARAMS
+                    and _STARLETTE_DS_NS["parse_qsl"] is _DEFAULT_PARSE_QSL
+                    and type(request.scope) is dict
+                ):
+                    qs = request.scope["query_string"]
+                    return type(qs) is bytes and b"%" not in qs
+            except KeyError:
+                pass
+    return False
 
 
 def _get_query_param_value_fast(request: HTTPConnection, name: str) -> str | None:

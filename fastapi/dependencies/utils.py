@@ -112,18 +112,22 @@ from fastapi.security.oauth2 import (
 )
 from fastapi.security.open_id_connect_url import OpenIdConnect
 from fastapi.security.utils import (
-    _CAN_FAST_COOKIES,
     _CAN_FAST_HEADERS,
     _CAN_FAST_QUERY_PARAMS,
     _DEFAULT_HEADERS,
     _DEFAULT_HEADERS_GET,
     _DEFAULT_HEADERS_GETITEM,
     _DEFAULT_HEADERS_GETLIST,
-    _DEFAULT_HTTP_CONN_COOKIES,
     _DEFAULT_HTTP_CONN_QUERY_PARAMS,
+    _DEFAULT_PARSE_QSL,
     _DEFAULT_QUERY_PARAMS,
     _DEFAULT_QUERY_PARAMS_GET,
     _DEFAULT_QUERY_PARAMS_GETITEM,
+    _DEFAULT_QUERY_PARAMS_INIT,
+    _STARLETTE_DS_NS,
+    _STARLETTE_REQ_QP_NS,
+    _can_get_cookies_fast,
+    _can_get_query_param_value_fast,
     _get_cookies_fast,
     _get_header_value_fast,
     _get_query_dict_fast,
@@ -1781,7 +1785,7 @@ async def _solve_dependant(
     return values, errors, background_tasks, response, subtree_cacheable
 
 
-_AncestorFrame = tuple[Dependant, int, tuple[tuple[str, int], ...]]
+_AncestorFrame = tuple[Dependant | None, int, tuple[tuple[str, int], ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -2504,9 +2508,22 @@ def _extract_fast_empty_query(
     request: Request | WebSocket,
     out_vals: dict[str, Any],
 ) -> tuple[bool, list[Any] | None]:
-    if type(request) not in (Request, WebSocket) or "_query_params" in request.__dict__:
+    req_type = type(request)
+    if (
+        (req_type is not Request and req_type is not WebSocket)
+        or not _CAN_FAST_QUERY_PARAMS
+        or req_type.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+        or QueryParams is not _DEFAULT_QUERY_PARAMS
+        or _DEFAULT_QUERY_PARAMS.__init__ is not _DEFAULT_QUERY_PARAMS_INIT
+        or _STARLETTE_REQ_QP_NS.get("QueryParams") is not _DEFAULT_QUERY_PARAMS
+        or _STARLETTE_DS_NS.get("parse_qsl") is not _DEFAULT_PARSE_QSL
+        or "_query_params" in request.__dict__
+    ):
         return False, None
-    qs = request.scope.get("query_string")
+    scope = request.scope
+    if type(scope) is not dict:
+        return False, None
+    qs = scope.get("query_string")
     if type(qs) is not bytes or qs:
         return False, None
     if type(spec) is _FastEmptyQueryModelSpec:
@@ -3396,6 +3413,142 @@ def _plan_is_valid(plan: _CompiledSolvePlan) -> bool:
     return True
 
 
+def _compile_plan_visit_children(
+    parent_dep: Dependant,
+    ancestors: tuple[_AncestorFrame, ...],
+    *,
+    uses_scopes_cache: _UsesScopesCache | None,
+    steps: list[_PlanNode],
+    key_to_slot: dict[DependencyCacheKey, int],
+    untracked_lists: list[tuple[list[Any], tuple[Any, ...]]],
+    seen_list_ids: set[int],
+    active_call_ids: set[int],
+    active_dep_ids: set[int],
+) -> tuple[tuple[str, int], ...] | None:
+    named_deps: list[tuple[str, int]] = []
+    for idx, sub_dep in enumerate(parent_dep.dependencies):
+        if type(sub_dep).__setattr__ is not Dependant.__setattr__:
+            return None
+        sub_rt = _get_dependant_runtime_cache(
+            dependant=sub_dep,
+            uses_scopes_cache=uses_scopes_cache,
+        )
+        _arm_or_record_dependant_lists(sub_dep, untracked_lists, seen_list_ids)
+        call = sub_dep.call
+        if call is None or not sub_dep.use_cache or sub_dep.concurrency is not None:
+            return None
+        call_id = id(call)
+        sub_dep_id = id(sub_dep)
+        if call_id in active_call_ids or sub_dep_id in active_dep_ids:
+            return None
+        ck = sub_rt.cache_key
+        try:
+            existing_slot = key_to_slot.get(ck)
+        except TypeError:
+            return None
+        if existing_slot is not None:
+            if sub_dep.dependencies and not _arm_subtree_lists(
+                sub_dep, untracked_lists, seen_list_ids, uses_scopes_cache
+            ):
+                return None
+            if sub_dep.name is not None:
+                named_deps.append((sub_dep.name, existing_slot))
+            continue
+        frame: _AncestorFrame = (
+            None if not ancestors else parent_dep,
+            idx,
+            tuple(named_deps),
+        )
+        child_ancestors = (*ancestors, frame)
+        active_call_ids.add(call_id)
+        active_dep_ids.add(sub_dep_id)
+        try:
+            sub_named = _compile_plan_visit_children(
+                sub_dep,
+                child_ancestors,
+                uses_scopes_cache=uses_scopes_cache,
+                steps=steps,
+                key_to_slot=key_to_slot,
+                untracked_lists=untracked_lists,
+                seen_list_ids=seen_list_ids,
+                active_call_ids=active_call_ids,
+                active_dep_ids=active_dep_ids,
+            )
+        finally:
+            active_call_ids.remove(call_id)
+            active_dep_ids.remove(sub_dep_id)
+        if sub_named is None or ck in key_to_slot:
+            return None
+        slot_idx = len(steps)
+        key_to_slot[ck] = slot_idx
+        path_p = sub_dep.path_params or None
+        query_p = sub_dep.query_params or None
+        header_p = sub_dep.header_params or None
+        cookie_p = sub_dep.cookie_params or None
+        body_p = sub_dep.body_params or None
+        http_nm = sub_dep.http_connection_param_name or None
+        req_nm = sub_dep.request_param_name or None
+        ws_nm = sub_dep.websocket_param_name or None
+        bg_nm = sub_dep.background_tasks_param_name or None
+        resp_nm = sub_dep.response_param_name or None
+        sec_nm = sub_dep.security_scopes_param_name or None
+        has_other_params = bool(
+            path_p
+            or query_p
+            or header_p
+            or cookie_p
+            or body_p
+            or req_nm
+            or ws_nm
+            or bg_nm
+            or resp_nm
+            or sec_nm
+        )
+        is_pure = not (has_other_params or http_nm)
+        fast_sec = _compile_fast_security(
+            call=call,
+            call_kind=sub_rt.call_kind,
+            has_sub_deps=bool(sub_named or sub_dep.dependencies),
+            has_other_params=has_other_params,
+            http_connection_param_name=http_nm,
+        )
+        step_scopes = sub_rt.oauth_scopes if sec_nm else ()
+        steps.append(
+            _PlanNode(
+                dep=sub_dep,
+                call=call,
+                call_kind=sub_rt.call_kind,
+                cache_key=ck,
+                use_function_stack=(sub_dep.scope == "function"),
+                named_deps=sub_named,
+                is_pure_dep_only=is_pure,
+                fast_security=fast_sec,
+                path_params=path_p,
+                query_params=query_p,
+                header_params=header_p,
+                cookie_params=cookie_p,
+                body_params=body_p,
+                fast_path=_compile_fast_path(path_p),
+                fast_empty_query=_compile_fast_empty_query(query_p),
+                fast_query=_compile_fast_query(query_p),
+                fast_headers=_compile_fast_headers(header_p),
+                fast_single_body=_compile_fast_single_body(body_p),
+                http_connection_param_name=http_nm,
+                request_param_name=req_nm,
+                websocket_param_name=ws_nm,
+                background_tasks_param_name=bg_nm,
+                response_param_name=resp_nm,
+                security_scopes_param_name=sec_nm,
+                oauth_scopes=step_scopes,
+                oauth_scope_str=" ".join(step_scopes) if step_scopes else "",
+                ancestor_path=child_ancestors,
+            )
+        )
+        if sub_dep.name is not None:
+            named_deps.append((sub_dep.name, slot_idx))
+    return tuple(named_deps)
+
+
 def _compile_solve_plan(
     root_dependant: Dependant,
     uses_scopes_cache: _UsesScopesCache | None,
@@ -3419,120 +3572,17 @@ def _compile_solve_plan(
     if root_dependant.call is not None:
         active_call_ids.add(id(root_dependant.call))
 
-    def _visit_children(
-        parent_dep: Dependant,
-        ancestors: tuple[_AncestorFrame, ...],
-    ) -> tuple[tuple[str, int], ...] | None:
-        named_deps: list[tuple[str, int]] = []
-        for idx, sub_dep in enumerate(parent_dep.dependencies):
-            if type(sub_dep).__setattr__ is not Dependant.__setattr__:
-                return None
-            sub_rt = _get_dependant_runtime_cache(
-                dependant=sub_dep,
-                uses_scopes_cache=uses_scopes_cache,
-            )
-            _arm_or_record_dependant_lists(sub_dep, untracked_lists, seen_list_ids)
-            call = sub_dep.call
-            if call is None or not sub_dep.use_cache or sub_dep.concurrency is not None:
-                return None
-            call_id = id(call)
-            sub_dep_id = id(sub_dep)
-            if call_id in active_call_ids or sub_dep_id in active_dep_ids:
-                return None
-            ck = sub_rt.cache_key
-            try:
-                existing_slot = key_to_slot.get(ck)
-            except TypeError:
-                return None
-            if existing_slot is not None:
-                if sub_dep.dependencies and not _arm_subtree_lists(
-                    sub_dep, untracked_lists, seen_list_ids, uses_scopes_cache
-                ):
-                    return None
-                if sub_dep.name is not None:
-                    named_deps.append((sub_dep.name, existing_slot))
-                continue
-            frame: _AncestorFrame = (parent_dep, idx, tuple(named_deps))
-            child_ancestors = (*ancestors, frame)
-            active_call_ids.add(call_id)
-            active_dep_ids.add(sub_dep_id)
-            try:
-                sub_named = _visit_children(sub_dep, child_ancestors)
-            finally:
-                active_call_ids.remove(call_id)
-                active_dep_ids.remove(sub_dep_id)
-            if sub_named is None or ck in key_to_slot:
-                return None
-            slot_idx = len(steps)
-            key_to_slot[ck] = slot_idx
-            path_p = sub_dep.path_params or None
-            query_p = sub_dep.query_params or None
-            header_p = sub_dep.header_params or None
-            cookie_p = sub_dep.cookie_params or None
-            body_p = sub_dep.body_params or None
-            http_nm = sub_dep.http_connection_param_name or None
-            req_nm = sub_dep.request_param_name or None
-            ws_nm = sub_dep.websocket_param_name or None
-            bg_nm = sub_dep.background_tasks_param_name or None
-            resp_nm = sub_dep.response_param_name or None
-            sec_nm = sub_dep.security_scopes_param_name or None
-            has_other_params = bool(
-                path_p
-                or query_p
-                or header_p
-                or cookie_p
-                or body_p
-                or req_nm
-                or ws_nm
-                or bg_nm
-                or resp_nm
-                or sec_nm
-            )
-            is_pure = not (has_other_params or http_nm)
-            fast_sec = _compile_fast_security(
-                call=call,
-                call_kind=sub_rt.call_kind,
-                has_sub_deps=bool(sub_named or sub_dep.dependencies),
-                has_other_params=has_other_params,
-                http_connection_param_name=http_nm,
-            )
-            step_scopes = sub_rt.oauth_scopes if sec_nm else ()
-            steps.append(
-                _PlanNode(
-                    dep=sub_dep,
-                    call=call,
-                    call_kind=sub_rt.call_kind,
-                    cache_key=ck,
-                    use_function_stack=(sub_dep.scope == "function"),
-                    named_deps=sub_named,
-                    is_pure_dep_only=is_pure,
-                    fast_security=fast_sec,
-                    path_params=path_p,
-                    query_params=query_p,
-                    header_params=header_p,
-                    cookie_params=cookie_p,
-                    body_params=body_p,
-                    fast_path=_compile_fast_path(path_p),
-                    fast_empty_query=_compile_fast_empty_query(query_p),
-                    fast_query=_compile_fast_query(query_p),
-                    fast_headers=_compile_fast_headers(header_p),
-                    fast_single_body=_compile_fast_single_body(body_p),
-                    http_connection_param_name=http_nm,
-                    request_param_name=req_nm,
-                    websocket_param_name=ws_nm,
-                    background_tasks_param_name=bg_nm,
-                    response_param_name=resp_nm,
-                    security_scopes_param_name=sec_nm,
-                    oauth_scopes=step_scopes,
-                    oauth_scope_str=" ".join(step_scopes) if step_scopes else "",
-                    ancestor_path=child_ancestors,
-                )
-            )
-            if sub_dep.name is not None:
-                named_deps.append((sub_dep.name, slot_idx))
-        return tuple(named_deps)
-
-    root_named = _visit_children(root_dependant, ())
+    root_named = _compile_plan_visit_children(
+        root_dependant,
+        (),
+        uses_scopes_cache=uses_scopes_cache,
+        steps=steps,
+        key_to_slot=key_to_slot,
+        untracked_lists=untracked_lists,
+        seen_list_ids=seen_list_ids,
+        active_call_ids=active_call_ids,
+        active_dep_ids=active_dep_ids,
+    )
     if root_named is None:
         return None
     root_sec_nm = root_dependant.security_scopes_param_name or None
@@ -3613,6 +3663,7 @@ def _compile_solve_plan(
 
 async def _resume_from_plan_bailout(
     *,
+    root_dependant: Dependant,
     request: Request | WebSocket,
     body: Any,
     background_tasks: StarletteBackgroundTasks | None,
@@ -3635,7 +3686,9 @@ async def _resume_from_plan_bailout(
         else None
     )
     active_stack: list[Callable[..., Any]] = [
-        anc.call for anc, _, _ in ancestor_path[1:] if anc.call is not None
+        anc.call
+        for anc, _, _ in ancestor_path[1:]
+        if anc is not None and anc.call is not None
     ]
     active_ids: set[int] = {id(c) for c in active_stack}
     skip_keys_init: set[DependencyCacheKey] | None = (
@@ -3660,7 +3713,8 @@ async def _resume_from_plan_bailout(
     child_val = step_succeeded_val
 
     for frame_idx in range(len(ancestor_path) - 1, -1, -1):
-        parent_dep, child_idx, completed_named = ancestor_path[frame_idx]
+        parent_dep_opt, child_idx, completed_named = ancestor_path[frame_idx]
+        parent_dep = root_dependant if parent_dep_opt is None else parent_dep_opt
         init_values: dict[str, Any] | None = (
             {nm: slots[si] for nm, si in completed_named} if completed_named else None
         )
@@ -3786,6 +3840,7 @@ async def _resume_from_plan_bailout(
 async def _execute_compiled_plan(
     *,
     plan: _CompiledSolvePlan,
+    dependant: Dependant,
     request: Request | WebSocket,
     body: Any,
     background_tasks: StarletteBackgroundTasks | None,
@@ -3822,6 +3877,9 @@ async def _execute_compiled_plan(
                 )
             else:
                 handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
+                # Non-header security schemes may invoke patched query_params/cookies
+                # getters that mutate request.scope["headers"] or request._headers.
+                cached_raw_h = _MISSING
             if handled_sec:
                 slots[idx] = solved_sec
                 dependency_cache[step.cache_key] = solved_sec
@@ -3836,6 +3894,7 @@ async def _execute_compiled_plan(
                     or (has_untracked and not _plan_is_valid(plan))
                 ):
                     return await _resume_from_plan_bailout(
+                        root_dependant=dependant,
                         request=request,
                         body=body,
                         background_tasks=background_tasks,
@@ -4023,6 +4082,7 @@ async def _execute_compiled_plan(
                 )
             if errs is not None:
                 return await _resume_from_plan_bailout(
+                    root_dependant=dependant,
                     request=request,
                     body=body,
                     background_tasks=background_tasks,
@@ -4116,6 +4176,7 @@ async def _execute_compiled_plan(
             or (has_untracked and not _plan_is_valid(plan))
         ):
             return await _resume_from_plan_bailout(
+                root_dependant=dependant,
                 request=request,
                 body=body,
                 background_tasks=background_tasks,
@@ -4320,20 +4381,14 @@ def _execute_compiled_plan_sync(
             else:
                 if (
                     fast_sec.expected_cls is APIKeyCookie
-                    and (
-                        not _CAN_FAST_COOKIES
-                        or type(request).cookies is not _DEFAULT_HTTP_CONN_COOKIES
-                    )
+                    and not _can_get_cookies_fast(request)
                 ) or (
                     fast_sec.expected_cls is APIKeyQuery
-                    and (
-                        not _CAN_FAST_QUERY_PARAMS
-                        or type(request).query_params
-                        is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
-                    )
+                    and not _can_get_query_param_value_fast(request)
                 ):
                     return None
                 handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
+                cached_raw_h = _MISSING
             if not handled_sec:
                 return None
             slots[idx] = solved_sec
@@ -4541,6 +4596,7 @@ async def solve_dependencies(
             if isinstance(cached_plan, _CompiledSolvePlan):
                 return await _execute_compiled_plan(
                     plan=cached_plan,
+                    dependant=dependant,
                     request=request,
                     body=body,
                     background_tasks=background_tasks,
@@ -4607,6 +4663,7 @@ async def solve_dependencies(
                         if compiled is not None:
                             return await _execute_compiled_plan(
                                 plan=compiled,
+                                dependant=dependant,
                                 request=request,
                                 body=body,
                                 background_tasks=background_tasks,
@@ -4697,6 +4754,7 @@ def _is_immutable_default(default: Any) -> bool:
             isinstance(default, Enum)
             and _DEFAULT_ENUM_DEEPCOPY is not None
             and getattr(type(default), "__deepcopy__", None) is _DEFAULT_ENUM_DEEPCOPY
+            and "__deepcopy__" not in getattr(default, "__dict__", ())
         )
     )
 
