@@ -99,4 +99,5 @@ class OpenIdConnect(SecurityBase):
         return authorization
 
 
+_DEFAULT_OPENID_CONNECT_CLS = OpenIdConnect
 _DEFAULT_OPENID_CONNECT_CALL = OpenIdConnect.__call__

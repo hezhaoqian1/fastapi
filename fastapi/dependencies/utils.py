@@ -4186,40 +4186,40 @@ def _ensure_fast_security_loaded() -> None:
         )
         from fastapi.security.api_key import (
             _DEFAULT_API_KEY_COOKIE_CALL,
+            _DEFAULT_API_KEY_COOKIE_CLS,
             _DEFAULT_API_KEY_HEADER_CALL,
+            _DEFAULT_API_KEY_HEADER_CLS,
             _DEFAULT_API_KEY_QUERY_CALL,
-            APIKeyCookie,
-            APIKeyHeader,
-            APIKeyQuery,
-            _get_api_key_header_value,
+            _DEFAULT_API_KEY_QUERY_CLS,
+            _DEFAULT_GET_API_KEY_HEADER_VALUE,
         )
         from fastapi.security.http import (
             _DEFAULT_HTTP_AUTH_CREDENTIALS as default_http_auth_creds,
         )
         from fastapi.security.http import (
             _DEFAULT_HTTP_BASE_CALL,
+            _DEFAULT_HTTP_BASE_CLS,
             _DEFAULT_HTTP_BASIC_CALL,
+            _DEFAULT_HTTP_BASIC_CLS,
             _DEFAULT_HTTP_BEARER_CALL,
+            _DEFAULT_HTTP_BEARER_CLS,
             _DEFAULT_HTTP_DIGEST_CALL,
-            HTTPBase,
-            HTTPBasic,
-            HTTPBearer,
-            HTTPDigest,
+            _DEFAULT_HTTP_DIGEST_CLS,
         )
         from fastapi.security.http import (
             _DEFAULT_HTTP_BASIC_CREDENTIALS as default_http_basic_creds,
         )
         from fastapi.security.oauth2 import (
             _DEFAULT_OAUTH2_AUTH_CODE_BEARER_CALL,
+            _DEFAULT_OAUTH2_AUTH_CODE_BEARER_CLS,
             _DEFAULT_OAUTH2_CALL,
+            _DEFAULT_OAUTH2_CLS,
             _DEFAULT_OAUTH2_PASSWORD_BEARER_CALL,
-            OAuth2,
-            OAuth2AuthorizationCodeBearer,
-            OAuth2PasswordBearer,
+            _DEFAULT_OAUTH2_PASSWORD_BEARER_CLS,
         )
         from fastapi.security.open_id_connect_url import (
             _DEFAULT_OPENID_CONNECT_CALL,
-            OpenIdConnect,
+            _DEFAULT_OPENID_CONNECT_CLS,
         )
 
         _SEC_HTTP_NS = sec_http.__dict__
@@ -4227,70 +4227,70 @@ def _ensure_fast_security_loaded() -> None:
         _DEFAULT_HTTP_AUTH_CREDENTIALS = default_http_auth_creds
         _DEFAULT_HTTP_BASIC_CREDENTIALS = default_http_basic_creds
         _DEFAULT_API_KEY_CHECK = default_api_key_check
-        _GET_API_KEY_HEADER_VALUE = _get_api_key_header_value
+        _GET_API_KEY_HEADER_VALUE = _DEFAULT_GET_API_KEY_HEADER_VALUE
         _FAST_SECURITY_CLASS_MAP.update(
             {
-                HTTPBase: (
+                _DEFAULT_HTTP_BASE_CLS: (
                     _solve_fast_http_base,
                     _DEFAULT_HTTP_BASE_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                HTTPBasic: (
+                _DEFAULT_HTTP_BASIC_CLS: (
                     _solve_fast_http_basic,
                     _DEFAULT_HTTP_BASIC_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                HTTPBearer: (
+                _DEFAULT_HTTP_BEARER_CLS: (
                     _solve_fast_http_bearer,
                     _DEFAULT_HTTP_BEARER_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                HTTPDigest: (
+                _DEFAULT_HTTP_DIGEST_CLS: (
                     _solve_fast_http_digest,
                     _DEFAULT_HTTP_DIGEST_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                OAuth2: (
+                _DEFAULT_OAUTH2_CLS: (
                     _solve_fast_raw_auth_header,
                     _DEFAULT_OAUTH2_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                OAuth2PasswordBearer: (
+                _DEFAULT_OAUTH2_PASSWORD_BEARER_CLS: (
                     _solve_fast_oauth2_bearer,
                     _DEFAULT_OAUTH2_PASSWORD_BEARER_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                OAuth2AuthorizationCodeBearer: (
+                _DEFAULT_OAUTH2_AUTH_CODE_BEARER_CLS: (
                     _solve_fast_oauth2_bearer,
                     _DEFAULT_OAUTH2_AUTH_CODE_BEARER_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                OpenIdConnect: (
+                _DEFAULT_OPENID_CONNECT_CLS: (
                     _solve_fast_raw_auth_header,
                     _DEFAULT_OPENID_CONNECT_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                APIKeyHeader: (
+                _DEFAULT_API_KEY_HEADER_CLS: (
                     _solve_fast_api_key_header,
                     _DEFAULT_API_KEY_HEADER_CALL,
                     True,
                     _FAST_SEC_HEADER,
                 ),
-                APIKeyCookie: (
+                _DEFAULT_API_KEY_COOKIE_CLS: (
                     _solve_fast_api_key_cookie,
                     _DEFAULT_API_KEY_COOKIE_CALL,
                     False,
                     _FAST_SEC_COOKIE,
                 ),
-                APIKeyQuery: (
+                _DEFAULT_API_KEY_QUERY_CLS: (
                     _solve_fast_api_key_query,
                     _DEFAULT_API_KEY_QUERY_CALL,
                     False,

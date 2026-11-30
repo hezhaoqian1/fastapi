@@ -49,6 +49,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "OpenIdConnect": ("fastapi.security.open_id_connect_url", "OpenIdConnect"),
 }
 
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {"api_key", "http", "oauth2", "open_id_connect_url"}
+)
+
 __all__ = list(_LAZY_EXPORTS)
 
 
@@ -59,10 +63,14 @@ def __getattr__(name: str) -> Any:
 
         mod_name, attr_name = target
         val = getattr(importlib.import_module(mod_name), attr_name)
-        globals()[name] = val
-        return val
+        return globals().setdefault(name, val)
+    if name in _LAZY_SUBMODULES:
+        import importlib
+
+        mod = importlib.import_module(f"fastapi.security.{name}")
+        return globals().setdefault(name, mod)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+    return sorted(set(globals()) | set(_LAZY_EXPORTS) | _LAZY_SUBMODULES)

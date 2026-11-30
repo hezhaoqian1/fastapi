@@ -662,6 +662,9 @@ class OAuth2AuthorizationCodeBearer(OAuth2):
         return param
 
 
+_DEFAULT_OAUTH2_CLS = OAuth2
+_DEFAULT_OAUTH2_PASSWORD_BEARER_CLS = OAuth2PasswordBearer
+_DEFAULT_OAUTH2_AUTH_CODE_BEARER_CLS = OAuth2AuthorizationCodeBearer
 _DEFAULT_OAUTH2_CALL = OAuth2.__call__
 _DEFAULT_OAUTH2_PASSWORD_BEARER_CALL = OAuth2PasswordBearer.__call__
 _DEFAULT_OAUTH2_AUTH_CODE_BEARER_CALL = OAuth2AuthorizationCodeBearer.__call__

@@ -179,8 +179,7 @@ def __getattr__(name: str) -> Any:
     if name == "get_openapi":
         from fastapi.openapi.utils import get_openapi as _val
 
-        globals()["get_openapi"] = _val
-        return _val
+        return globals().setdefault("get_openapi", _val)
     if name in (
         "get_redoc_html",
         "get_swagger_ui_html",
@@ -189,8 +188,7 @@ def __getattr__(name: str) -> Any:
         from fastapi.openapi import docs as _openapi_docs
 
         val = getattr(_openapi_docs, name)
-        globals()[name] = val
-        return val
+        return globals().setdefault(name, val)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
