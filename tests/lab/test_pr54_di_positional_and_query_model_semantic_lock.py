@@ -24,10 +24,14 @@ from fastapi import (
     Security,
     WebSocket,
 )
+from fastapi import routing as fastapi_routing
 from fastapi._compat import ModelField
 from fastapi.dependencies import utils as dep_utils
+from fastapi.dependencies.models import Dependant
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import SecurityScopes
+from fastapi.telemetry import _api as telemetry_api
 from fastapi.testclient import TestClient
 from pydantic import (
     AfterValidator,
@@ -39,10 +43,10 @@ from pydantic import (
     TypeAdapter,
     model_validator,
 )
-from starlette.convertors import StringConvertor
+from starlette.convertors import Convertor, StringConvertor
 from starlette.datastructures import Headers, QueryParams
 from starlette.requests import HTTPConnection
-from starlette.routing import Mount
+from starlette.routing import Mount, Route
 
 
 class _PaginationQuery(BaseModel):
@@ -1019,3 +1023,275 @@ def test_pr54_fast_content_type_header_semantic_parity(
 
     # Ensure dep_utils referenced so import is clean
     assert dep_utils.solve_dependencies is not None
+
+
+class _ReqScalarQuery(BaseModel):
+    token: str
+
+
+class _UpperConvertor(Convertor[str]):
+    regex = "[^/]+"
+
+    def convert(self, value: str) -> str:
+        return value.upper()
+
+    def to_string(self, value: str) -> str:
+        return value
+
+
+def test_pr54_p1_1_mid_request_root_pos_guard_reverification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Dependency swapping endpoint.__code__ (reordered args & kw-only) mid-request
+    app1 = FastAPI()
+    swap_mode = "none"
+
+    async def alt_reordered(b: str, a: int) -> dict[str, Any]:
+        return {"a": a, "b": b, "from": "alt_reordered"}
+
+    async def alt_kwonly(*, b: str, a: int) -> dict[str, Any]:
+        return {"a": a, "b": b, "from": "alt_kwonly"}
+
+    async def swap_dep() -> AsyncGenerator[str, None]:
+        orig_code = ep_swap.__code__
+        if swap_mode == "reordered":
+            ep_swap.__code__ = alt_reordered.__code__
+        elif swap_mode == "kwonly":
+            ep_swap.__code__ = alt_kwonly.__code__
+        try:
+            yield "dep_val"
+        finally:
+            ep_swap.__code__ = orig_code
+
+    @app1.get("/swap/{a}")
+    async def ep_swap(
+        a: int,
+        b: Annotated[str, Depends(swap_dep)],
+    ) -> dict[str, Any]:
+        return {"a": a, "b": b, "from": "orig"}
+
+    c1 = TestClient(app1)
+    assert c1.get("/swap/42").json() == {"a": 42, "b": "dep_val", "from": "orig"}
+    swap_mode = "reordered"
+    assert c1.get("/swap/42").json() == {
+        "a": 42,
+        "b": "dep_val",
+        "from": "alt_reordered",
+    }
+    swap_mode = "kwonly"
+    assert c1.get("/swap/42").json() == {
+        "a": 42,
+        "b": "dep_val",
+        "from": "alt_kwonly",
+    }
+
+    # 2. Yield dependency monkeypatching fastapi.routing.run_endpoint_function mid-request
+    app2 = FastAPI()
+    run_ep_hits: list[dict[str, Any]] = []
+    orig_run_ep = fastapi_routing.run_endpoint_function
+
+    async def spy_run_ep(
+        *,
+        dependant: Dependant,
+        values: dict[str, Any],
+        is_coroutine: bool,
+    ) -> Any:
+        run_ep_hits.append(dict(values))
+        return await orig_run_ep(
+            dependant=dependant, values=values, is_coroutine=is_coroutine
+        )
+
+    async def patch_run_ep_dep() -> AsyncGenerator[str, None]:
+        with monkeypatch.context() as mp_run:
+            mp_run.setattr(fastapi_routing, "run_endpoint_function", spy_run_ep)
+            yield "ok"
+
+    @app2.get("/run-ep/{a}")
+    async def ep_run_ep(
+        a: int,
+        d: Annotated[str, Depends(patch_run_ep_dep)],
+    ) -> dict[str, Any]:
+        return {"a": a, "d": d}
+
+    c2 = TestClient(app2)
+    assert c2.get("/run-ep/2").json() == {"a": 2, "d": "ok"}
+    assert run_ep_hits == [{"d": "ok", "a": 2}]
+
+    # 3. Yield dependency activating telemetry mid-request MUST emit 'endpoint' span
+    app3 = FastAPI()
+    tel_ops: list[str] = []
+    orig_op = fastapi_routing._operation
+
+    def spy_op(*, name: str, function: Any = None, **kwargs: Any) -> Any:
+        tel_ops.append(name)
+        return orig_op(name=name, function=function, **kwargs)
+
+    async def enable_tel_dep() -> AsyncGenerator[str, None]:
+        telemetry_api._active_telemetry_count += 1
+        try:
+            yield "tel"
+        finally:
+            telemetry_api._active_telemetry_count -= 1
+
+    @app3.get("/tel/{a}")
+    async def ep_tel(
+        a: int,
+        d: Annotated[str, Depends(enable_tel_dep)],
+    ) -> dict[str, Any]:
+        return {"a": a, "d": d}
+
+    c3 = TestClient(app3)
+    with monkeypatch.context() as mp:
+        mp.setattr(fastapi_routing, "_operation", spy_op)
+        assert c3.get("/tel/9").json() == {"a": 9, "d": "tel"}
+    assert "endpoint" in tel_ops
+
+
+def test_pr54_p1_2_direct_single_param_runtime_param_convertors_mutation() -> None:
+    app = FastAPI()
+
+    @app.get("/api-conv/{name}")
+    async def api_conv(name: str) -> dict[str, str]:
+        return {"name": name}
+
+    inc = APIRouter(prefix="/inc")
+
+    @inc.get("/conv/{name}")
+    async def inc_conv(name: str) -> dict[str, str]:
+        return {"name": name}
+
+    app.include_router(inc)
+
+    async def st_ep(request: Request) -> Response:
+        return JSONResponse({"name": request.path_params["name"]})
+
+    st_route_in_place = Route("/st-conv1/{name}", st_ep, methods=["GET"])
+    st_route_replace = Route("/st-conv2/{name}", st_ep, methods=["GET"])
+    app.routes.append(st_route_in_place)
+    app.routes.append(st_route_replace)
+
+    client = TestClient(app)
+    # Warm up direct_single_param_http dispatch state
+    assert client.get("/api-conv/alice").json() == {"name": "alice"}
+    assert client.get("/inc/conv/alice").json() == {"name": "alice"}
+    assert client.get("/st-conv1/alice").json() == {"name": "alice"}
+    assert client.get("/st-conv2/alice").json() == {"name": "alice"}
+
+    # Mutate param_convertors in place and by replacement after warmup
+    api_route = next(
+        r
+        for r in app.routes
+        if isinstance(r, APIRoute) and r.path == "/api-conv/{name}"
+    )
+    api_route.param_convertors["name"] = _UpperConvertor()
+    st_route_in_place.param_convertors["name"] = _UpperConvertor()
+    st_route_replace.param_convertors = {"name": _UpperConvertor()}
+
+    # Mutate effective_context.param_convertors on the flattened included entry as well
+    state = app.router._app_dispatch_state
+    assert state is not None
+    inc_entry = state.direct_single_param_http[("/inc/conv", "GET")][0]
+    assert isinstance(inc_entry, fastapi_routing._FlattenedIncludedEntry)
+    inc_entry.effective_context.param_convertors["name"] = _UpperConvertor()
+
+    assert client.get("/api-conv/alice").json() == {"name": "ALICE"}
+    assert client.get("/inc/conv/alice").json() == {"name": "ALICE"}
+    assert client.get("/st-conv1/alice").json() == {"name": "ALICE"}
+    assert client.get("/st-conv2/alice").json() == {"name": "ALICE"}
+
+
+def test_pr54_p1_3_query_params_no_call_amplification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+
+    @app.post("/qb")
+    async def ep_qb(q: int, item: _ItemPayload) -> dict[str, Any]:
+        return {"q": q, "name": item.name}
+
+    @app.get("/qh")
+    async def ep_qh(
+        q: Annotated[_PaginationQuery, Query()],
+        x_h: Annotated[str, Header()],
+    ) -> dict[str, Any]:
+        return {"limit": q.limit, "h": x_h}
+
+    @app.get("/rsq")
+    async def ep_rsq(q: Annotated[_ReqScalarQuery, Query()]) -> dict[str, str]:
+        return {"token": q.token}
+
+    @app.get("/q1")
+    async def ep_q1(q: int) -> dict[str, int]:
+        return {"q": q}
+
+    @app.get("/qm1")
+    async def ep_qm1(q: Annotated[_PaginationQuery, Query()]) -> dict[str, int]:
+        return {"limit": q.limit}
+
+    client = TestClient(app)
+    # Warm up compiled plans
+    assert client.post("/qb?q=1", json={"name": "w"}).status_code == 200
+    assert client.get("/qh?limit=5", headers={"x-h": "ok"}).status_code == 200
+    assert client.get("/rsq?token=ok").status_code == 200
+    assert client.get("/q1?q=3").status_code == 200
+    assert client.get("/qm1?limit=5").status_code == 200
+
+    # 1-3: Counting uncached HTTPConnection.query_params monkeypatch
+    qp_hits = 0
+
+    def counting_qp(self: HTTPConnection) -> QueryParams:
+        nonlocal qp_hits
+        qp_hits += 1
+        return QueryParams(self.scope["query_string"])
+
+    orig_headers_get = Headers.get
+
+    def spy_headers_get(self: Headers, key: str, default: Any = None) -> Any:
+        return orig_headers_get(self, key, default)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(HTTPConnection, "query_params", property(counting_qp))
+
+        # Case 1: POST /qb with missing body -> strictly 1 query_params access
+        qp_hits = 0
+        r_qb = client.post("/qb?q=1")
+        assert r_qb.status_code == 422
+        assert qp_hits == 1
+
+        # Case 2: GET /qh with patched Headers.get -> strictly 1 query_params access
+        with monkeypatch.context() as mp2:
+            mp2.setattr(Headers, "get", spy_headers_get)
+            qp_hits = 0
+            r_qh = client.get("/qh?limit=5", headers={"x-h": "ok"})
+            assert r_qh.status_code == 200
+            assert r_qh.json() == {"limit": 5, "h": "ok"}
+            assert qp_hits == 1
+
+        # Case 3: Scalar _FastQueryModelSpec 422 extras hydration -> strictly 1 access
+        qp_hits = 0
+        r_rsq = client.get("/rsq?extra=1&dup=a&dup=b")
+        assert r_rsq.status_code == 422
+        assert qp_hits == 1
+        rsq_input = r_rsq.json()["detail"][0]["input"]
+        assert rsq_input["extra"] == "1"
+        assert rsq_input["dup"] == ["a", "b"]
+
+    # Case 4: Custom QueryParams subclass returned by patched HTTPConnection.query_params
+    class _CustomQP(QueryParams):
+        pass
+
+    def custom_qp(self: HTTPConnection) -> QueryParams:
+        nonlocal qp_hits
+        qp_hits += 1
+        return _CustomQP(self.scope["query_string"])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(HTTPConnection, "query_params", property(custom_qp))
+
+        qp_hits = 0
+        assert client.get("/q1?q=7").json() == {"q": 7}
+        assert qp_hits == 1
+
+        qp_hits = 0
+        assert client.get("/qm1?limit=9").json() == {"limit": 9}
+        assert qp_hits == 1

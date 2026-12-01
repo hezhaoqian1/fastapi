@@ -34,6 +34,7 @@ from typing import (
     cast,
     get_args,
     get_origin,
+    overload,
 )
 
 from anyio import CancelScope
@@ -4405,6 +4406,28 @@ _FastQueryFieldTuple = tuple[
 ]
 
 
+@dataclass(frozen=True, slots=True)
+class _FastQueryModelSpec:
+    field: ModelField
+    field_info: FieldInfo
+    config: ConfigDict | None
+    field_name: str
+    type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any]
+    model: type[BaseModel]
+    core_schema: Any
+    model_config: dict[str, Any]
+    in_value: str
+    scalar_entries: tuple[tuple[str, str], ...]
+    key_map: dict[str, tuple[str, bool]] | None
+    single_processed_keys: frozenset[str]
+
+
+_FastQuerySpec = _FastQueryModelSpec | tuple[_FastQueryFieldTuple, ...]
+_DEFAULT_QUERY_PARAMS_GETLIST: Any = QueryParams.getlist
+
+
 def _is_plain_str_annotation(ann: Any) -> bool:
     if ann is str:
         return True
@@ -4665,9 +4688,76 @@ def _compile_fast_empty_query(
 
 def _compile_fast_query(
     fields: list[ModelField] | None,
-) -> tuple[_FastQueryFieldTuple, ...] | None:
+) -> _FastQuerySpec | None:
     if not fields:
         return None
+    if len(fields) == 1:
+        f0 = fields[0]
+        meta0 = _get_param_field_meta(f0)
+        model = meta0.param_model
+        if model is not None:
+            fi0 = f0.field_info
+            ann0: Any = fi0.annotation
+            if (
+                type(f0) is not ModelField
+                or ann0 is not model
+                or fi0.metadata
+                or meta0.in_value is None
+            ):
+                return None
+            plan = _get_param_model_plan(
+                f0,
+                meta0,
+                model,
+                is_headers=False,
+                default_convert_underscores=False,
+            )
+            if not plan.skip_extras or plan.single_processed_keys is None:
+                return None
+            ta0 = f0._type_adapter
+            if type(ta0) is not TypeAdapter or not getattr(
+                ta0, "pydantic_complete", False
+            ):
+                return None
+            scalar_list: list[tuple[str, str]] = []
+            has_seq = False
+            qmap: dict[str, tuple[str, bool]] = {}
+            for (
+                _sub_f,
+                f_meta,
+                _als,
+                s_alias,
+                s_req_alias,
+                _h_loc,
+            ) in plan.entries:
+                if s_alias is None or s_req_alias is None:
+                    return None
+                if f_meta.is_json and f_meta.is_sequence:
+                    return None
+                if s_req_alias in qmap:
+                    return None
+                if f_meta.is_sequence:
+                    has_seq = True
+                else:
+                    scalar_list.append((s_req_alias, s_alias))
+                qmap[s_req_alias] = (s_alias, f_meta.is_sequence)
+            val0 = ta0.validator
+            return _FastQueryModelSpec(
+                field=f0,
+                field_info=fi0,
+                config=f0.config,
+                field_name=f0.name,
+                type_adapter=ta0,
+                validator=val0,
+                validate_python=val0.validate_python,
+                model=model,
+                core_schema=plan.core_schema,
+                model_config=plan.model_config,
+                in_value=meta0.in_value,
+                scalar_entries=tuple(scalar_list) if not has_seq else (),
+                key_map=qmap if has_seq else None,
+                single_processed_keys=plan.single_processed_keys,
+            )
     specs: list[_FastQueryFieldTuple] = []
     for field in fields:
         if type(field) is not ModelField:
@@ -5234,19 +5324,137 @@ def _extract_fast_empty_query(
     return True, None
 
 
+def _get_query_params_obj_fast(request: Request | WebSocket) -> QueryParams | None:
+    req_type = type(request)
+    if (
+        (req_type is not Request and req_type is not WebSocket)
+        or not _CAN_FAST_QUERY_PARAMS
+        or req_type.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+        or _DEFAULT_QUERY_PARAMS.get is not _DEFAULT_QUERY_PARAMS_GET
+        or _DEFAULT_QUERY_PARAMS.__getitem__ is not _DEFAULT_QUERY_PARAMS_GETITEM
+        or _DEFAULT_QUERY_PARAMS.getlist is not _DEFAULT_QUERY_PARAMS_GETLIST
+    ):
+        return None
+    req_dict = request.__dict__
+    if "_query_params" in req_dict:
+        qp = req_dict["_query_params"]
+    else:
+        qp = _get_query_params_fast(request)
+    if (
+        type(qp) is _DEFAULT_QUERY_PARAMS
+        and "get" not in qp.__dict__
+        and "__getitem__" not in qp.__dict__
+        and "getlist" not in qp.__dict__
+    ):
+        return qp
+    return None
+
+
+def _can_extract_fast_query_model(spec: _FastQueryModelSpec) -> bool:
+    f = spec.field
+    fi = spec.field_info
+    ta = spec.type_adapter
+    return (
+        _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+        and type(f) is ModelField
+        and "validate" not in f.__dict__
+        and f.field_info is fi
+        and f.config is spec.config
+        and f.name == spec.field_name
+        and f._type_adapter is ta
+        and fi.annotation is spec.model
+        and not fi.metadata
+        and getattr(spec.model, "__pydantic_core_schema__", None) is spec.core_schema
+        and spec.model.model_config == spec.model_config
+        and type(ta) is TypeAdapter
+        and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+        and "validate_python" not in ta.__dict__
+        and ta.validator is spec.validator
+    )
+
+
+def _validate_fast_query_model_committed(
+    spec: _FastQueryModelSpec,
+    qp_obj: QueryParams,
+) -> tuple[Any, list[Any] | None]:
+    params_to_process: dict[str, Any] = {}
+    key_map = spec.key_map
+    if key_map is None:
+        qp_get = qp_obj._dict.get
+        for req_alias, target_alias in spec.scalar_entries:
+            val = qp_get(req_alias)
+            if val is not None:
+                params_to_process[target_alias] = val
+    else:
+        for k, v in qp_obj._list:
+            entry = key_map.get(k)
+            if entry is not None:
+                target_alias, is_seq = entry
+                if not is_seq:
+                    params_to_process[target_alias] = v
+                else:
+                    existing = params_to_process.get(target_alias)
+                    if existing is None:
+                        params_to_process[target_alias] = [v]
+                    else:
+                        existing.append(v)
+    try:
+        return spec.validate_python(params_to_process, from_attributes=True), None
+    except ValidationError as exc:
+        errs = _regenerate_error_with_loc(
+            errors=exc.errors(include_url=False),
+            loc_prefix=(spec.in_value,),
+        )
+        extras_loaded = False
+        extras_items: list[tuple[str, Any]] | None = None
+        for error in errs:
+            err_input = error.get("input")
+            if err_input is params_to_process:
+                if not extras_loaded:
+                    params_to_process.update(
+                        _get_multidict_extras(qp_obj, spec.single_processed_keys)
+                    )
+                    extras_loaded = True
+            elif (
+                error.get("type") == "missing"
+                and len(error["loc"]) == 2
+                and isinstance(err_input, dict)
+            ):
+                if extras_items is None:
+                    extras_items = list(
+                        _get_multidict_extras(qp_obj, spec.single_processed_keys)
+                    )
+                if extras_items:
+                    err_input.update(extras_items)
+        return None, errs
+
+
 def _extract_fast_query(
-    specs: tuple[_FastQueryFieldTuple, ...],
+    specs: _FastQuerySpec,
     request: Request | WebSocket,
     out_vals: dict[str, Any],
 ) -> tuple[bool, list[Any] | None]:
+    if type(specs) is _FastQueryModelSpec:
+        if not _can_extract_fast_query_model(specs):
+            return False, None
+        qp_obj_m = _get_query_params_obj_fast(request)
+        if qp_obj_m is None:
+            return False, None
+        val_m, errs_m = _validate_fast_query_model_committed(specs, qp_obj_m)
+        if errs_m is None:
+            out_vals[specs.field_name] = val_m
+        return True, errs_m
+    assert isinstance(specs, tuple)
+    req_type = type(request)
     if (
-        not _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        (req_type is not Request and req_type is not WebSocket)
+        or not _CAN_FAST_QUERY_PARAMS
+        or req_type.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+        or not _CAN_FAST_TYPE_ADAPTER_VALIDATE
         or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
         or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
     ):
-        return False, None
-    qp_dict = _get_query_dict_fast(request)
-    if qp_dict is None:
         return False, None
     if len(specs) == 1:
         (
@@ -5283,6 +5491,9 @@ def _extract_fast_query(
             or (is_plain_str and fi.metadata)
         ):
             return False, None
+        qp_dict = _get_query_dict_fast(request)
+        if qp_dict is None:
+            return False, None
         raw = qp_dict.get(alias)
         if raw is None:
             if imm_def is not _MISSING:
@@ -5302,7 +5513,7 @@ def _extract_fast_query(
             )
 
     # Pass 1: verify all field/adapter invariants before invoking any validator
-    # so a bailout never causes duplicate validator calls in request_params_to_args.
+    # or touching request.query_params so bailouts never amplify calls.
     for (
         f,
         fi,
@@ -5337,6 +5548,9 @@ def _extract_fast_query(
             or (is_plain_str and fi.metadata)
         ):
             return False, None
+    qp_dict = _get_query_dict_fast(request)
+    if qp_dict is None:
+        return False, None
 
     # Pass 2: committed — extract & validate each spec strictly once.
     qp_get = qp_dict.get
@@ -6064,6 +6278,787 @@ _STEP_FAST_SEC = 1
 _STEP_PURE_POS = 2
 _STEP_SEC_SCOPES_POS = 3
 _STEP_SINGLE_HEADER_POS = 4
+_STEP_COMPILED_POS = 5
+_STEP_SEC_HEADER_POS = 6
+
+_ROOT_POS_GENERAL = 0
+_ROOT_POS_SINGLE_PATH = 1
+_ROOT_POS_SINGLE_BODY = 2
+
+_PosSolvedTuple = tuple[
+    Sequence[Any],
+    None,
+    StarletteBackgroundTasks | None,
+    Response | None,
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _PosCallPlan:
+    call_fn: types.FunctionType
+    expected_code: types.CodeType
+    arity: int
+    slot_binds: tuple[tuple[int, int], ...]
+    path_binds: tuple[tuple[int, _FastPathSpec], ...]
+    query_model_bind: (
+        tuple[int, _FastEmptyQueryModelSpec | None, _FastQueryModelSpec] | None
+    )
+    query_empty_defaults_binds: tuple[tuple[int, _FastEmptyQueryDefaultSpec], ...]
+    query_scalar_binds: tuple[tuple[int, _FastQueryFieldTuple], ...]
+    header_binds: tuple[tuple[int, _FastHeaderSpec], ...]
+    body_bind: tuple[int, _FastSingleBodySpec] | None
+    http_conn_pos: int
+    req_pos: int
+    ws_pos: int
+    bg_pos: int
+    resp_pos: int
+    sec_pos: int
+    has_http_params: bool
+    has_special_params: bool
+
+
+def _compile_pos_call_plan(
+    *,
+    call: Callable[..., Any] | None,
+    named_deps: tuple[tuple[str, int], ...],
+    path_params: list[ModelField] | None,
+    query_params: list[ModelField] | None,
+    header_params: list[ModelField] | None,
+    cookie_params: list[ModelField] | None,
+    body_params: list[ModelField] | None,
+    fast_path: tuple[_FastPathSpec, ...] | None,
+    fast_empty_query: _FastEmptyQuerySpec | None,
+    fast_query: _FastQuerySpec | None,
+    fast_headers: _FastHeadersSpec | None,
+    fast_single_body: _FastSingleBodySpec | None,
+    http_connection_param_name: str | None,
+    request_param_name: str | None,
+    websocket_param_name: str | None,
+    background_tasks_param_name: str | None,
+    response_param_name: str | None,
+    security_scopes_param_name: str | None,
+) -> _PosCallPlan | None:
+    if (
+        call is None
+        or type(call) is not types.FunctionType
+        or "__signature__" in call.__dict__
+        or "__wrapped__" in call.__dict__
+        or cookie_params is not None
+    ):
+        return None
+    if path_params is not None and fast_path is None:
+        return None
+    if query_params is not None and fast_query is None:
+        return None
+    if header_params is not None and not isinstance(fast_headers, tuple):
+        return None
+    if body_params is not None and fast_single_body is None:
+        return None
+    code = call.__code__
+    if (
+        code.co_posonlyargcount != 0
+        or code.co_kwonlyargcount != 0
+        or (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)) != 0
+    ):
+        return None
+    arity = code.co_argcount
+    varname_to_pos: dict[str, int] = {
+        nm: i for i, nm in enumerate(code.co_varnames[:arity])
+    }
+    used: set[int] = set()
+
+    def _claim(name: str) -> int | None:
+        pos = varname_to_pos.get(name)
+        if pos is None or pos in used:
+            return None
+        used.add(pos)
+        return pos
+
+    slot_binds_list: list[tuple[int, int]] = []
+    for dep_name, slot_idx in named_deps:
+        p = _claim(dep_name)
+        if p is None:
+            return None
+        slot_binds_list.append((p, slot_idx))
+
+    path_binds_list: list[tuple[int, _FastPathSpec]] = []
+    if fast_path is not None:
+        for p_spec in fast_path:
+            p = _claim(p_spec.field_name)
+            if p is None:
+                return None
+            path_binds_list.append((p, p_spec))
+
+    query_model_bind: (
+        tuple[int, _FastEmptyQueryModelSpec | None, _FastQueryModelSpec] | None
+    ) = None
+    query_empty_defaults_list: list[tuple[int, _FastEmptyQueryDefaultSpec]] = []
+    query_scalar_list: list[tuple[int, _FastQueryFieldTuple]] = []
+    if fast_query is not None:
+        if type(fast_query) is _FastQueryModelSpec:
+            p = _claim(fast_query.field_name)
+            if p is None:
+                return None
+            eq_spec = (
+                fast_empty_query
+                if type(fast_empty_query) is _FastEmptyQueryModelSpec
+                else None
+            )
+            query_model_bind = (p, eq_spec, fast_query)
+        else:
+            assert isinstance(fast_query, tuple)
+            q_pos_by_name: dict[str, int] = {}
+            for q_tup in fast_query:
+                q_nm = q_tup[3]
+                p = _claim(q_nm)
+                if p is None:
+                    return None
+                q_pos_by_name[q_nm] = p
+                query_scalar_list.append((p, q_tup))
+            if isinstance(fast_empty_query, tuple):
+                for eq_def in fast_empty_query:
+                    ep = q_pos_by_name.get(eq_def.field_name)
+                    if ep is None:
+                        query_empty_defaults_list.clear()
+                        break
+                    query_empty_defaults_list.append((ep, eq_def))
+
+    header_binds_list: list[tuple[int, _FastHeaderSpec]] = []
+    if isinstance(fast_headers, tuple):
+        for h_spec in fast_headers:
+            p = _claim(h_spec.field_name)
+            if p is None:
+                return None
+            header_binds_list.append((p, h_spec))
+
+    body_bind: tuple[int, _FastSingleBodySpec] | None = None
+    if fast_single_body is not None:
+        p = _claim(fast_single_body.field_name)
+        if p is None:
+            return None
+        body_bind = (p, fast_single_body)
+
+    http_conn_pos = -1
+    if http_connection_param_name is not None:
+        p = _claim(http_connection_param_name)
+        if p is None:
+            return None
+        http_conn_pos = p
+
+    req_pos = -1
+    if request_param_name is not None:
+        p = _claim(request_param_name)
+        if p is None:
+            return None
+        req_pos = p
+
+    ws_pos = -1
+    if websocket_param_name is not None:
+        p = _claim(websocket_param_name)
+        if p is None:
+            return None
+        ws_pos = p
+
+    bg_pos = -1
+    if background_tasks_param_name is not None:
+        p = _claim(background_tasks_param_name)
+        if p is None:
+            return None
+        bg_pos = p
+
+    resp_pos = -1
+    if response_param_name is not None:
+        p = _claim(response_param_name)
+        if p is None:
+            return None
+        resp_pos = p
+
+    sec_pos = -1
+    if security_scopes_param_name is not None:
+        p = _claim(security_scopes_param_name)
+        if p is None:
+            return None
+        sec_pos = p
+
+    if len(used) != arity:
+        return None
+    has_http = bool(
+        path_binds_list
+        or query_model_bind is not None
+        or query_scalar_list
+        or header_binds_list
+        or body_bind is not None
+    )
+    has_special = (
+        http_conn_pos >= 0
+        or req_pos >= 0
+        or ws_pos >= 0
+        or bg_pos >= 0
+        or resp_pos >= 0
+        or sec_pos >= 0
+    )
+    return _PosCallPlan(
+        call_fn=call,
+        expected_code=code,
+        arity=arity,
+        slot_binds=tuple(slot_binds_list),
+        path_binds=tuple(path_binds_list),
+        query_model_bind=query_model_bind,
+        query_empty_defaults_binds=tuple(query_empty_defaults_list),
+        query_scalar_binds=tuple(query_scalar_list),
+        header_binds=tuple(header_binds_list),
+        body_bind=body_bind,
+        http_conn_pos=http_conn_pos,
+        req_pos=req_pos,
+        ws_pos=ws_pos,
+        bg_pos=bg_pos,
+        resp_pos=resp_pos,
+        sec_pos=sec_pos,
+        has_http_params=has_http,
+        has_special_params=has_special,
+    )
+
+
+def _extract_pos_call_args(
+    pos_plan: _PosCallPlan,
+    request: Request | WebSocket,
+    body: Any,
+    embed_body_fields: bool,
+    slots: list[Any],
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    oauth_scopes: tuple[str, ...],
+    oauth_scope_str: str,
+    cached_raw_h: Any,
+) -> tuple[
+    bool,
+    list[Any] | None,
+    list[Any] | None,
+    StarletteBackgroundTasks | None,
+    Response | None,
+    Any,
+]:
+    # Pass 1: verify ALL pre-guards before running any Pydantic validator so
+    # bailouts never double-invoke side-effecting validators.
+    has_special = pos_plan.has_special_params
+    if has_special:
+        if pos_plan.req_pos >= 0 and not isinstance(request, Request):
+            return False, None, None, background_tasks, response, cached_raw_h
+        if pos_plan.ws_pos >= 0 and not isinstance(request, WebSocket):
+            return False, None, None, background_tasks, response, cached_raw_h
+
+    raw_p0: Any = _MISSING
+    raw_path_values: list[Any] | None = None
+    q_mode = 0
+    q_qp_dict: dict[str, str] | None = None
+    q_qp_obj: QueryParams | None = None
+    can_direct_ta = False
+
+    if pos_plan.has_http_params:
+        if ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE:
+            return False, None, None, background_tasks, response, cached_raw_h
+        can_direct_ta = (
+            _CAN_FAST_TYPE_ADAPTER_VALIDATE
+            and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+        )
+
+        # 1. Path pre-guards
+        path_binds = pos_plan.path_binds
+        if path_binds:
+            req_type = type(request)
+            if req_type is not Request and req_type is not WebSocket:
+                return False, None, None, background_tasks, response, cached_raw_h
+            path_params = request.scope.get("path_params")
+            if type(path_params) is not dict:
+                return False, None, None, background_tasks, response, cached_raw_h
+            if len(path_binds) == 1:
+                _p0_pos, p_spec = path_binds[0]
+                pf = p_spec.field
+                pfi = p_spec.field_info
+                if (
+                    type(pf) is not ModelField
+                    or "validate" in pf.__dict__
+                    or pf.field_info is not pfi
+                    or pf.config is not p_spec.config
+                    or pf.name != p_spec.field_name
+                    or pf._type_adapter is not p_spec.type_adapter
+                    or pfi.default_factory is not None
+                    or pfi.alias != p_spec.expected_fi_alias
+                    or pfi.validation_alias != p_spec.expected_fi_validation_alias
+                    or pfi.annotation is not p_spec.expected_annotation
+                    or pfi.default is not p_spec.expected_default
+                ):
+                    return False, None, None, background_tasks, response, cached_raw_h
+                raw_p0 = path_params.get(p_spec.alias)
+                if raw_p0 is None:
+                    return False, None, None, background_tasks, response, cached_raw_h
+                if p_spec.is_plain_str and (
+                    pfi.metadata or pfi.validate_default or type(raw_p0) is not str
+                ):
+                    return False, None, None, background_tasks, response, cached_raw_h
+            else:
+                raw_path_values = []
+                for _p_pos, p_spec in path_binds:
+                    pf = p_spec.field
+                    pfi = p_spec.field_info
+                    if (
+                        type(pf) is not ModelField
+                        or "validate" in pf.__dict__
+                        or pf.field_info is not pfi
+                        or pf.config is not p_spec.config
+                        or pf.name != p_spec.field_name
+                        or pf._type_adapter is not p_spec.type_adapter
+                        or pfi.default_factory is not None
+                        or pfi.alias != p_spec.expected_fi_alias
+                        or pfi.validation_alias != p_spec.expected_fi_validation_alias
+                        or pfi.annotation is not p_spec.expected_annotation
+                        or pfi.default is not p_spec.expected_default
+                    ):
+                        return (
+                            False,
+                            None,
+                            None,
+                            background_tasks,
+                            response,
+                            cached_raw_h,
+                        )
+                    raw_p = path_params.get(p_spec.alias)
+                    if raw_p is None:
+                        return (
+                            False,
+                            None,
+                            None,
+                            background_tasks,
+                            response,
+                            cached_raw_h,
+                        )
+                    if p_spec.is_plain_str and (
+                        pfi.metadata or pfi.validate_default or type(raw_p) is not str
+                    ):
+                        return (
+                            False,
+                            None,
+                            None,
+                            background_tasks,
+                            response,
+                            cached_raw_h,
+                        )
+                    raw_path_values.append(raw_p)
+
+        # 2. Header pre-guards (side-effect-free; run BEFORE query param access)
+        header_binds = pos_plan.header_binds
+        if header_binds:
+            if cached_raw_h is _MISSING:
+                cached_raw_h = _get_raw_headers_fast(request)
+            if cached_raw_h is None:
+                return False, None, None, background_tasks, response, cached_raw_h
+            for _h_pos, h_spec in header_binds:
+                hf = h_spec.field
+                hfi = h_spec.field_info
+                hta = h_spec.type_adapter
+                if (
+                    type(hf) is not ModelField
+                    or "validate" in hf.__dict__
+                    or hf.field_info is not hfi
+                    or hf.config is not h_spec.config
+                    or hf.name != h_spec.field_name
+                    or hf._type_adapter is not hta
+                    or hfi.default_factory is not None
+                    or hfi.validate_default
+                    or hfi.alias != h_spec.expected_fi_alias
+                    or hfi.validation_alias != h_spec.expected_fi_validation_alias
+                    or hfi.annotation is not h_spec.expected_annotation
+                    or hfi.default is not h_spec.expected_default
+                ):
+                    return False, None, None, background_tasks, response, cached_raw_h
+                if h_spec.is_plain_str:
+                    if hfi.metadata:
+                        return (
+                            False,
+                            None,
+                            None,
+                            background_tasks,
+                            response,
+                            cached_raw_h,
+                        )
+                elif (
+                    not can_direct_ta
+                    or type(hta) is not TypeAdapter
+                    or "validate_python" in hta.__dict__
+                    or hta.validator is not h_spec.validator
+                ):
+                    return False, None, None, background_tasks, response, cached_raw_h
+
+        # 3. Body pre-guard (side-effect-free; run BEFORE query param access)
+        body_bind = pos_plan.body_bind
+        if body_bind is not None:
+            if not _can_extract_fast_single_body(body_bind[1], body, embed_body_fields):
+                return False, None, None, background_tasks, response, cached_raw_h
+
+        # 4. Query pre-guards LAST: all other pre-guards have already passed, so
+        # resolving query_params here cannot cause a post-access Pass-1 bailout.
+        qm_bind = pos_plan.query_model_bind
+        qs_binds = pos_plan.query_scalar_binds
+        if qm_bind is not None:
+            _q_pos, eq_spec, qm_spec = qm_bind
+            req_type = type(request)
+            if (
+                eq_spec is not None
+                and (req_type is Request or req_type is WebSocket)
+                and _CAN_FAST_QUERY_PARAMS
+                and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
+                and QueryParams is _DEFAULT_QUERY_PARAMS
+                and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
+                and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
+                and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
+                and "_query_params" not in request.__dict__
+                and type(req_scope := request.scope) is dict
+                and type(qs_bytes := req_scope.get("query_string")) is bytes
+                and not qs_bytes
+            ):
+                ef = eq_spec.field
+                efi = eq_spec.field_info
+                eta = eq_spec.type_adapter
+                if (
+                    "validate" not in ef.__dict__
+                    and ef.field_info is efi
+                    and ef.config is eq_spec.config
+                    and ef.name == eq_spec.field_name
+                    and ef._type_adapter is eta
+                    and efi.annotation is eq_spec.model
+                    and not efi.metadata
+                    and getattr(eq_spec.model, "__pydantic_core_schema__", None)
+                    is eq_spec.core_schema
+                ):
+                    q_mode = 1
+            if q_mode == 0:
+                if not _can_extract_fast_query_model(qm_spec):
+                    return False, None, None, background_tasks, response, cached_raw_h
+                q_qp_obj = _get_query_params_obj_fast(request)
+                if q_qp_obj is None:
+                    return False, None, None, background_tasks, response, cached_raw_h
+                q_mode = 2
+        elif qs_binds:
+            eq_defs = pos_plan.query_empty_defaults_binds
+            req_type = type(request)
+            if (
+                eq_defs
+                and (req_type is Request or req_type is WebSocket)
+                and _CAN_FAST_QUERY_PARAMS
+                and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
+                and QueryParams is _DEFAULT_QUERY_PARAMS
+                and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
+                and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
+                and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
+                and "_query_params" not in request.__dict__
+                and type(req_scope := request.scope) is dict
+                and type(qs_bytes := req_scope.get("query_string")) is bytes
+                and not qs_bytes
+            ):
+                eq_ok = True
+                for _ep, item in eq_defs:
+                    ef = item.field
+                    efi = item.field_info
+                    if (
+                        ef.field_info is not efi
+                        or ef.config is not item.config
+                        or ef.name != item.field_name
+                        or ef._type_adapter is not item.type_adapter
+                        or efi.annotation is not item.expected_annotation
+                        or efi.default is not item.default
+                        or efi.default_factory is not None
+                        or efi.validate_default
+                    ):
+                        eq_ok = False
+                        break
+                if eq_ok:
+                    q_mode = 3
+            if q_mode == 0:
+                if (
+                    not can_direct_ta
+                    or (req_type is not Request and req_type is not WebSocket)
+                    or not _CAN_FAST_QUERY_PARAMS
+                    or req_type.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+                ):
+                    return False, None, None, background_tasks, response, cached_raw_h
+                for _qp, (
+                    qf,
+                    qfi,
+                    qcfg,
+                    qname,
+                    qta,
+                    qval,
+                    _qvpy,
+                    _qal,
+                    _qloc,
+                    qea,
+                    qeva,
+                    qeann,
+                    qedef,
+                    _qimm,
+                    qplain,
+                ) in qs_binds:
+                    if (
+                        qf.field_info is not qfi
+                        or qf._type_adapter is not qta
+                        or qf.config is not qcfg
+                        or qf.name != qname
+                        or "validate" in qf.__dict__
+                        or "validate_python" in qta.__dict__
+                        or qta.validator is not qval
+                        or qfi.default is not qedef
+                        or qfi.annotation is not qeann
+                        or qfi.default_factory is not None
+                        or qfi.validate_default
+                        or qfi.alias != qea
+                        or qfi.validation_alias != qeva
+                        or (qplain and qfi.metadata)
+                    ):
+                        return (
+                            False,
+                            None,
+                            None,
+                            background_tasks,
+                            response,
+                            cached_raw_h,
+                        )
+                q_qp_dict = _get_query_dict_fast(request)
+                if q_qp_dict is None:
+                    return False, None, None, background_tasks, response, cached_raw_h
+                q_mode = 4
+
+    # Pass 2: committed — zero bailouts possible; extract in exact canonical
+    # Path -> Query -> Header -> Body order.
+    args: list[Any] = [None] * pos_plan.arity
+    errs: list[Any] | None = None
+
+    if pos_plan.has_http_params:
+        # 1. Path
+        if raw_p0 is not _MISSING:
+            p0_pos, p_spec = pos_plan.path_binds[0]
+            if p_spec.is_plain_str:
+                args[p0_pos] = raw_p0
+            else:
+                pta = p_spec.type_adapter
+                try:
+                    if (
+                        can_direct_ta
+                        and p_spec.validate_python is not None
+                        and "validate_python" not in pta.__dict__
+                        and pta.validator is p_spec.validator
+                    ):
+                        args[p0_pos] = p_spec.validate_python(
+                            raw_p0, from_attributes=True
+                        )
+                    else:
+                        args[p0_pos] = pta.validate_python(raw_p0, from_attributes=True)
+                except ValidationError as exc:
+                    errs = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=(p_spec.in_value, p_spec.alias),
+                    )
+        elif raw_path_values is not None:
+            for (p_pos, p_spec), raw_p in zip(
+                pos_plan.path_binds, raw_path_values, strict=True
+            ):
+                if p_spec.is_plain_str:
+                    args[p_pos] = raw_p
+                else:
+                    pta = p_spec.type_adapter
+                    try:
+                        if (
+                            can_direct_ta
+                            and p_spec.validate_python is not None
+                            and "validate_python" not in pta.__dict__
+                            and pta.validator is p_spec.validator
+                        ):
+                            args[p_pos] = p_spec.validate_python(
+                                raw_p, from_attributes=True
+                            )
+                        else:
+                            args[p_pos] = pta.validate_python(
+                                raw_p, from_attributes=True
+                            )
+                    except ValidationError as exc:
+                        p_err = _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False),
+                            loc_prefix=(p_spec.in_value, p_spec.alias),
+                        )
+                        if errs is None:
+                            errs = p_err
+                        else:
+                            errs.extend(p_err)
+
+        # 2. Query
+        if q_mode == 1:
+            assert pos_plan.query_model_bind is not None
+            q_pos, eq_spec, _qm_spec = pos_plan.query_model_bind
+            assert eq_spec is not None
+            eta = eq_spec.type_adapter
+            try:
+                if (
+                    eq_spec.validate_python is not None
+                    and can_direct_ta
+                    and "validate_python" not in eta.__dict__
+                    and eta.validator is eq_spec.validator
+                ):
+                    args[q_pos] = eq_spec.validate_python({}, from_attributes=True)
+                else:
+                    args[q_pos] = eta.validate_python({}, from_attributes=True)
+            except ValidationError as exc:
+                q_err = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=(eq_spec.in_value,),
+                )
+                if errs is None:
+                    errs = q_err
+                else:
+                    errs.extend(q_err)
+        elif q_mode == 2:
+            assert pos_plan.query_model_bind is not None
+            assert q_qp_obj is not None
+            q_pos, _eq_spec, qm_spec = pos_plan.query_model_bind
+            qm_val, qm_err = _validate_fast_query_model_committed(qm_spec, q_qp_obj)
+            if qm_err is None:
+                args[q_pos] = qm_val
+            elif errs is None:
+                errs = qm_err
+            else:
+                errs.extend(qm_err)
+        elif q_mode == 3:
+            for ep, item in pos_plan.query_empty_defaults_binds:
+                args[ep] = item.default
+        elif q_mode == 4:
+            assert q_qp_dict is not None
+            qp_get = q_qp_dict.get
+            for q_pos, (
+                _qf,
+                _qfi,
+                _qcfg,
+                _qname,
+                _qta,
+                _qval,
+                qvpy,
+                qal,
+                qloc,
+                _qea,
+                _qeva,
+                _qeann,
+                _qedef,
+                qimm,
+                qplain,
+            ) in pos_plan.query_scalar_binds:
+                raw_q = qp_get(qal)
+                if raw_q is None:
+                    if qimm is not _MISSING:
+                        args[q_pos] = qimm
+                    else:
+                        m_err = get_missing_field_error(loc=qloc)
+                        if errs is None:
+                            errs = [m_err]
+                        else:
+                            errs.append(m_err)
+                elif qplain and type(raw_q) is str:
+                    args[q_pos] = raw_q
+                else:
+                    try:
+                        args[q_pos] = qvpy(raw_q, from_attributes=True)
+                    except ValidationError as exc:
+                        q_err = _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False),
+                            loc_prefix=qloc,
+                        )
+                        if errs is None:
+                            errs = q_err
+                        else:
+                            errs.extend(q_err)
+
+        # 3. Header
+        header_binds = pos_plan.header_binds
+        if header_binds:
+            assert cached_raw_h is not None
+            for h_pos, h_spec in header_binds:
+                target_b = h_spec.key_bytes
+                found_h = False
+                for rk, rv in cached_raw_h:
+                    if rk == target_b:
+                        found_h = True
+                        raw_h_str = rv.decode("latin-1")
+                        if h_spec.is_plain_str:
+                            args[h_pos] = raw_h_str
+                        else:
+                            try:
+                                args[h_pos] = h_spec.validate_python(
+                                    raw_h_str, from_attributes=True
+                                )
+                            except ValidationError as exc:
+                                h_err = _regenerate_error_with_loc(
+                                    errors=exc.errors(include_url=False),
+                                    loc_prefix=h_spec.loc,
+                                )
+                                if errs is None:
+                                    errs = h_err
+                                else:
+                                    errs.extend(h_err)
+                        break
+                if not found_h:
+                    if h_spec.is_required:
+                        m_err = get_missing_field_error(loc=h_spec.loc)
+                        if errs is None:
+                            errs = [m_err]
+                        else:
+                            errs.append(m_err)
+                    else:
+                        args[h_pos] = h_spec.expected_default
+
+        # 4. Body
+        body_bind = pos_plan.body_bind
+        if body_bind is not None:
+            b_pos, b_spec = body_bind
+            bta = b_spec.type_adapter
+            try:
+                if (
+                    b_spec.validate_python is not None
+                    and can_direct_ta
+                    and "validate_python" not in bta.__dict__
+                    and bta.validator is b_spec.validator
+                ):
+                    args[b_pos] = b_spec.validate_python(body, from_attributes=True)
+                else:
+                    args[b_pos] = bta.validate_python(body, from_attributes=True)
+            except ValidationError as exc:
+                b_err = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=("body",),
+                )
+                if errs is None:
+                    errs = b_err
+                else:
+                    errs.extend(b_err)
+
+    slot_binds = pos_plan.slot_binds
+    for arg_pos, slot_idx in slot_binds:
+        args[arg_pos] = slots[slot_idx]
+    if has_special:
+        if pos_plan.http_conn_pos >= 0:
+            args[pos_plan.http_conn_pos] = request
+        if pos_plan.req_pos >= 0:
+            args[pos_plan.req_pos] = request
+        elif pos_plan.ws_pos >= 0:
+            args[pos_plan.ws_pos] = request
+        if pos_plan.bg_pos >= 0:
+            if background_tasks is None:
+                background_tasks = BackgroundTasks()
+            args[pos_plan.bg_pos] = background_tasks
+        if pos_plan.resp_pos >= 0:
+            if response is None:
+                response = _create_empty_response()
+            args[pos_plan.resp_pos] = response
+        if pos_plan.sec_pos >= 0:
+            args[pos_plan.sec_pos] = _make_security_scopes(
+                oauth_scopes, oauth_scope_str
+            )
+    return True, args, errs, background_tasks, response, cached_raw_h
 
 
 def _compile_pos_arg_slots(
@@ -6117,6 +7112,7 @@ class _PlanNode:
     call_fn: types.FunctionType | None
     expected_code: types.CodeType | None
     pos_arg_slots: tuple[int, ...]
+    pos_plan: _PosCallPlan | None
     fast_single_header: _FastHeaderSpec | None
     fast_security: _FastSecuritySpec | None
     path_params: list[ModelField] | None
@@ -6126,7 +7122,7 @@ class _PlanNode:
     body_params: list[ModelField] | None
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
-    fast_query: tuple[_FastQueryFieldTuple, ...] | None
+    fast_query: _FastQuerySpec | None
     fast_headers: _FastHeadersSpec | None
     fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
@@ -6146,6 +7142,9 @@ class _RootPlan:
     is_pure_dep_only: bool
     has_http_params: bool
     has_special_params: bool
+    pos_arg_slots: tuple[int, ...]
+    pos_plan: _PosCallPlan | None
+    root_pos_kind: int
     path_params: list[ModelField] | None
     query_params: list[ModelField] | None
     header_params: list[ModelField] | None
@@ -6153,7 +7152,7 @@ class _RootPlan:
     body_params: list[ModelField] | None
     fast_path: tuple[_FastPathSpec, ...] | None
     fast_empty_query: _FastEmptyQuerySpec | None
-    fast_query: tuple[_FastQueryFieldTuple, ...] | None
+    fast_query: _FastQuerySpec | None
     fast_headers: _FastHeadersSpec | None
     fast_single_body: _FastSingleBodySpec | None
     http_connection_param_name: str | None
@@ -6338,11 +7337,16 @@ def _compile_plan_visit_children(
             has_other_params=has_other_params,
             http_connection_param_name=http_nm,
         )
+        fast_path = _compile_fast_path(path_p)
+        fast_empty_query = _compile_fast_empty_query(query_p)
+        fast_query = _compile_fast_query(query_p)
         fast_headers = _compile_fast_headers(header_p)
+        fast_single_body = _compile_fast_single_body(body_p)
         fast_step_kind = _STEP_GENERAL
         call_fn: types.FunctionType | None = None
         expected_code: types.CodeType | None = None
         pos_arg_slots: tuple[int, ...] = ()
+        step_pos_plan: _PosCallPlan | None = None
         fast_single_header: _FastHeaderSpec | None = None
         if fast_sec is not None:
             fast_step_kind = _STEP_FAST_SEC
@@ -6382,6 +7386,77 @@ def _compile_plan_visit_children(
                     expected_code, pos_arg_slots = compiled_pos
                     fast_single_header = h_spec0
                     fast_step_kind = _STEP_SINGLE_HEADER_POS
+            elif (
+                sec_nm is not None
+                and not (http_nm or req_nm or ws_nm or bg_nm or resp_nm)
+                and header_p is not None
+                and not (path_p or query_p or cookie_p or body_p)
+                and isinstance(fast_headers, tuple)
+                and len(fast_headers) == 1
+                and type(call) is types.FunctionType
+                and "__signature__" not in call.__dict__
+                and "__wrapped__" not in call.__dict__
+            ):
+                h_spec0 = fast_headers[0]
+                code_sh = call.__code__
+                total_sh = len(sub_named) + 2
+                if (
+                    code_sh.co_posonlyargcount == 0
+                    and code_sh.co_kwonlyargcount == 0
+                    and (
+                        code_sh.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+                    )
+                    == 0
+                    and code_sh.co_argcount == total_sh
+                ):
+                    nm_to_s: dict[str, int] = dict(sub_named)
+                    if (
+                        sec_nm not in nm_to_s
+                        and h_spec0.field_name not in nm_to_s
+                        and sec_nm != h_spec0.field_name
+                    ):
+                        nm_to_s[sec_nm] = -1
+                        nm_to_s[h_spec0.field_name] = -2
+                        if len(nm_to_s) == total_sh:
+                            sh_order: list[int] = []
+                            sh_ok = True
+                            for pn in code_sh.co_varnames[:total_sh]:
+                                sv = nm_to_s.get(pn)
+                                if sv is None:
+                                    sh_ok = False
+                                    break
+                                sh_order.append(sv)
+                            if sh_ok:
+                                call_fn = call
+                                expected_code = code_sh
+                                pos_arg_slots = tuple(sh_order)
+                                fast_single_header = h_spec0
+                                fast_step_kind = _STEP_SEC_HEADER_POS
+            else:
+                step_pos_plan = _compile_pos_call_plan(
+                    call=call,
+                    named_deps=sub_named,
+                    path_params=path_p,
+                    query_params=query_p,
+                    header_params=header_p,
+                    cookie_params=cookie_p,
+                    body_params=body_p,
+                    fast_path=fast_path,
+                    fast_empty_query=fast_empty_query,
+                    fast_query=fast_query,
+                    fast_headers=fast_headers,
+                    fast_single_body=fast_single_body,
+                    http_connection_param_name=http_nm,
+                    request_param_name=req_nm,
+                    websocket_param_name=ws_nm,
+                    background_tasks_param_name=bg_nm,
+                    response_param_name=resp_nm,
+                    security_scopes_param_name=sec_nm,
+                )
+                if step_pos_plan is not None:
+                    call_fn = step_pos_plan.call_fn
+                    expected_code = step_pos_plan.expected_code
+                    fast_step_kind = _STEP_COMPILED_POS
         step_scopes = sub_rt.oauth_scopes if sec_nm else ()
         steps.append(
             _PlanNode(
@@ -6398,6 +7473,7 @@ def _compile_plan_visit_children(
                 call_fn=call_fn,
                 expected_code=expected_code,
                 pos_arg_slots=pos_arg_slots,
+                pos_plan=step_pos_plan,
                 fast_single_header=fast_single_header,
                 fast_security=fast_sec,
                 path_params=path_p,
@@ -6405,11 +7481,11 @@ def _compile_plan_visit_children(
                 header_params=header_p,
                 cookie_params=cookie_p,
                 body_params=body_p,
-                fast_path=_compile_fast_path(path_p),
-                fast_empty_query=_compile_fast_empty_query(query_p),
-                fast_query=_compile_fast_query(query_p),
+                fast_path=fast_path,
+                fast_empty_query=fast_empty_query,
+                fast_query=fast_query,
                 fast_headers=fast_headers,
-                fast_single_body=_compile_fast_single_body(body_p),
+                fast_single_body=fast_single_body,
                 http_connection_param_name=http_nm,
                 request_param_name=req_nm,
                 websocket_param_name=ws_nm,
@@ -6498,11 +7574,67 @@ def _compile_solve_plan(
     is_sync_only = all(step.fast_security is not None for step in steps_tuple) and (
         r_body is None or r_fast_single_body is not None
     )
+    root_pos_plan = _compile_pos_call_plan(
+        call=root_dependant.call,
+        named_deps=root_named,
+        path_params=r_path,
+        query_params=r_query,
+        header_params=r_header,
+        cookie_params=r_cookie,
+        body_params=r_body,
+        fast_path=r_fast_path,
+        fast_empty_query=r_fast_empty_query,
+        fast_query=r_fast_query,
+        fast_headers=r_fast_headers,
+        fast_single_body=r_fast_single_body,
+        http_connection_param_name=r_http,
+        request_param_name=r_req,
+        websocket_param_name=r_ws,
+        background_tasks_param_name=r_bg,
+        response_param_name=r_resp,
+        security_scopes_param_name=root_sec_nm,
+    )
+    root_pos_arg_slots: tuple[int, ...] = ()
+    root_pos_kind = _ROOT_POS_GENERAL
+    if root_pos_plan is not None:
+        if not root_has_non_dep_input:
+            ordered_slots = [0] * root_pos_plan.arity
+            for arg_pos, slot_idx in root_pos_plan.slot_binds:
+                ordered_slots[arg_pos] = slot_idx
+            root_pos_arg_slots = tuple(ordered_slots)
+        elif not root_pos_plan.has_special_params:
+            if (
+                len(root_pos_plan.path_binds) == 1
+                and root_pos_plan.query_model_bind is None
+                and not root_pos_plan.query_scalar_binds
+                and not root_pos_plan.header_binds
+                and root_pos_plan.body_bind is None
+            ):
+                ordered_slots = [-1] * root_pos_plan.arity
+                for arg_pos, slot_idx in root_pos_plan.slot_binds:
+                    ordered_slots[arg_pos] = slot_idx
+                root_pos_arg_slots = tuple(ordered_slots)
+                root_pos_kind = _ROOT_POS_SINGLE_PATH
+            elif (
+                root_pos_plan.body_bind is not None
+                and not root_pos_plan.path_binds
+                and root_pos_plan.query_model_bind is None
+                and not root_pos_plan.query_scalar_binds
+                and not root_pos_plan.header_binds
+            ):
+                ordered_slots = [-1] * root_pos_plan.arity
+                for arg_pos, slot_idx in root_pos_plan.slot_binds:
+                    ordered_slots[arg_pos] = slot_idx
+                root_pos_arg_slots = tuple(ordered_slots)
+                root_pos_kind = _ROOT_POS_SINGLE_BODY
     root_plan = _RootPlan(
         named_deps=root_named,
         is_pure_dep_only=not root_has_non_dep_input,
         has_http_params=root_has_http_params,
         has_special_params=root_has_special_params,
+        pos_arg_slots=root_pos_arg_slots,
+        pos_plan=root_pos_plan,
+        root_pos_kind=root_pos_kind,
         path_params=r_path,
         query_params=r_query,
         header_params=r_header,
@@ -6708,6 +7840,7 @@ async def _resume_from_plan_bailout(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+@overload
 async def _execute_compiled_plan(
     *,
     plan: _CompiledSolvePlan,
@@ -6723,7 +7856,47 @@ async def _execute_compiled_plan(
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
     need_dependency_cache: bool = True,
-) -> SolvedDependency:
+    want_pos_args: Literal[False] = False,
+) -> SolvedDependency: ...
+
+
+@overload
+async def _execute_compiled_plan(
+    *,
+    plan: _CompiledSolvePlan,
+    dependant: Dependant,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    request_astack: AsyncExitStack,
+    function_astack: AsyncExitStack,
+    embed_body_fields: bool,
+    uses_scopes_cache: _UsesScopesCache | None,
+    need_dependency_cache: bool = True,
+    want_pos_args: Literal[True],
+) -> SolvedDependency | _PosSolvedTuple: ...
+
+
+async def _execute_compiled_plan(
+    *,
+    plan: _CompiledSolvePlan,
+    dependant: Dependant,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    request_astack: AsyncExitStack,
+    function_astack: AsyncExitStack,
+    embed_body_fields: bool,
+    uses_scopes_cache: _UsesScopesCache | None,
+    need_dependency_cache: bool = True,
+    want_pos_args: bool = False,
+) -> SolvedDependency | _PosSolvedTuple:
     steps = plan.steps
     dependency_cache: dict[DependencyCacheKey, Any] | None = (
         {} if need_dependency_cache else None
@@ -7025,6 +8198,193 @@ async def _execute_compiled_plan(
                         raw_res = call_fn(
                             *(extra_val if s < 0 else slots[s] for s in pos)
                         )
+                    if call_kind == _CALL_CORO:
+                        solved = await raw_res
+                    else:
+                        use_stack = (
+                            function_astack
+                            if step.use_function_stack
+                            else request_astack
+                        )
+                        solved = await _enter_direct_async_gen_batched(
+                            raw_res,
+                            request.scope,
+                            request_astack,
+                            use_stack,
+                            AsyncExitStack,
+                        )
+                    fast_handled = True
+        elif step_kind == _STEP_SEC_HEADER_POS:
+            call_fn = step.call_fn
+            call_kind = step.call_kind
+            if (
+                call_fn is not None
+                and call_fn.__code__ is step.expected_code
+                and (
+                    call_kind == _CALL_CORO
+                    or (
+                        _asynccontextmanager_with_shielded_exit
+                        is _DEFAULT_SHIELDED_EXIT
+                        and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                        and _dep_models.asynccontextmanager
+                        is _DEFAULT_ASYNCCONTEXTMANAGER
+                    )
+                )
+            ):
+                h_spec = step.fast_single_header
+                assert h_spec is not None
+                if cached_raw_h is _MISSING:
+                    cached_raw_h = _get_raw_headers_fast(request)
+                if cached_raw_h is not None:
+                    handled_h, h_val, h_errs = _extract_single_fast_header_value(
+                        h_spec, cached_raw_h
+                    )
+                    if handled_h:
+                        if h_errs is not None:
+                            if dependency_cache is None:
+                                dependency_cache = {
+                                    steps[i].cache_key: slots[i] for i in range(idx)
+                                }
+                            return await _resume_from_plan_bailout(
+                                root_dependant=dependant,
+                                request=request,
+                                body=body,
+                                background_tasks=background_tasks,
+                                response=response,
+                                dependency_overrides_provider=dependency_overrides_provider,
+                                dependency_cache=dependency_cache,
+                                request_astack=request_astack,
+                                function_astack=function_astack,
+                                embed_body_fields=embed_body_fields,
+                                uses_scopes_cache=uses_scopes_cache,
+                                slots=slots,
+                                step=step,
+                                step_failed_errors=h_errs,
+                                step_succeeded_val=None,
+                            )
+                        sc_val = _make_security_scopes(
+                            step.oauth_scopes, step.oauth_scope_str
+                        )
+                        pos = step.pos_arg_slots
+                        if len(pos) == 2:
+                            s0, s1 = pos
+                            raw_res = call_fn(
+                                sc_val if s0 == -1 else h_val,
+                                sc_val if s1 == -1 else h_val,
+                            )
+                        elif len(pos) == 3:
+                            s0, s1, s2 = pos
+                            raw_res = call_fn(
+                                sc_val
+                                if s0 == -1
+                                else (h_val if s0 == -2 else slots[s0]),
+                                sc_val
+                                if s1 == -1
+                                else (h_val if s1 == -2 else slots[s1]),
+                                sc_val
+                                if s2 == -1
+                                else (h_val if s2 == -2 else slots[s2]),
+                            )
+                        else:
+                            raw_res = call_fn(
+                                *(
+                                    sc_val
+                                    if s == -1
+                                    else (h_val if s == -2 else slots[s])
+                                    for s in pos
+                                )
+                            )
+                        if call_kind == _CALL_CORO:
+                            solved = await raw_res
+                        else:
+                            use_stack = (
+                                function_astack
+                                if step.use_function_stack
+                                else request_astack
+                            )
+                            solved = await _enter_direct_async_gen_batched(
+                                raw_res,
+                                request.scope,
+                                request_astack,
+                                use_stack,
+                                AsyncExitStack,
+                            )
+                        fast_handled = True
+        elif step_kind == _STEP_COMPILED_POS:
+            pos_plan = step.pos_plan
+            call_fn = step.call_fn
+            call_kind = step.call_kind
+            if (
+                pos_plan is not None
+                and call_fn is not None
+                and call_fn.__code__ is step.expected_code
+                and (
+                    call_kind == _CALL_CORO
+                    or (
+                        _asynccontextmanager_with_shielded_exit
+                        is _DEFAULT_SHIELDED_EXIT
+                        and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                        and _dep_models.asynccontextmanager
+                        is _DEFAULT_ASYNCCONTEXTMANAGER
+                    )
+                )
+            ):
+                (
+                    pos_handled,
+                    pos_args,
+                    pos_errs,
+                    background_tasks,
+                    response,
+                    cached_raw_h,
+                ) = _extract_pos_call_args(
+                    pos_plan,
+                    request,
+                    body,
+                    embed_body_fields,
+                    slots,
+                    background_tasks,
+                    response,
+                    step.oauth_scopes,
+                    step.oauth_scope_str,
+                    cached_raw_h,
+                )
+                if pos_handled:
+                    if pos_errs is not None:
+                        if dependency_cache is None:
+                            dependency_cache = {
+                                steps[i].cache_key: slots[i] for i in range(idx)
+                            }
+                        return await _resume_from_plan_bailout(
+                            root_dependant=dependant,
+                            request=request,
+                            body=body,
+                            background_tasks=background_tasks,
+                            response=response,
+                            dependency_overrides_provider=dependency_overrides_provider,
+                            dependency_cache=dependency_cache,
+                            request_astack=request_astack,
+                            function_astack=function_astack,
+                            embed_body_fields=embed_body_fields,
+                            uses_scopes_cache=uses_scopes_cache,
+                            slots=slots,
+                            step=step,
+                            step_failed_errors=pos_errs,
+                            step_succeeded_val=None,
+                        )
+                    assert pos_args is not None
+                    n_pa = len(pos_args)
+                    if n_pa == 2:
+                        raw_res = call_fn(pos_args[0], pos_args[1])
+                    elif n_pa == 3:
+                        raw_res = call_fn(pos_args[0], pos_args[1], pos_args[2])
+                    elif n_pa == 1:
+                        raw_res = call_fn(pos_args[0])
+                    elif n_pa == 4:
+                        raw_res = call_fn(
+                            pos_args[0], pos_args[1], pos_args[2], pos_args[3]
+                        )
+                    else:
+                        raw_res = call_fn(*pos_args)
                     if call_kind == _CALL_CORO:
                         solved = await raw_res
                     else:
@@ -7352,6 +8712,14 @@ async def _execute_compiled_plan(
     root = plan.root
     root_named = root.named_deps
     if root.is_pure_dep_only:
+        if want_pos_args and root.pos_plan is not None:
+            r_slots = root.pos_arg_slots
+            return (
+                [slots[s] for s in r_slots],
+                None,
+                background_tasks,
+                response,
+            )
         root_values: dict[str, Any] = {k: slots[s] for k, s in root_named}
         return SolvedDependency(
             values=root_values,
@@ -7360,6 +8728,209 @@ async def _execute_compiled_plan(
             response=response,
             dependency_cache=dependency_cache if dependency_cache is not None else {},
         )
+
+    if want_pos_args and root.pos_plan is not None:
+        r_pk = root.root_pos_kind
+        if r_pk == _ROOT_POS_SINGLE_PATH:
+            req_type = type(request)
+            if (
+                (req_type is Request or req_type is WebSocket)
+                and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+                and type(r_pp := request.scope.get("path_params")) is dict
+            ):
+                p_spec = root.pos_plan.path_binds[0][1]
+                pf = p_spec.field
+                pfi = p_spec.field_info
+                pta = p_spec.type_adapter
+                if (
+                    type(pf) is ModelField
+                    and "validate" not in pf.__dict__
+                    and pf.field_info is pfi
+                    and pf.config is p_spec.config
+                    and pf.name == p_spec.field_name
+                    and pf._type_adapter is pta
+                    and pfi.default_factory is None
+                    and pfi.alias == p_spec.expected_fi_alias
+                    and pfi.validation_alias == p_spec.expected_fi_validation_alias
+                    and pfi.annotation is p_spec.expected_annotation
+                    and pfi.default is p_spec.expected_default
+                    and (raw_p := r_pp.get(p_spec.alias)) is not None
+                    and (
+                        not p_spec.is_plain_str
+                        or (
+                            not pfi.metadata
+                            and not pfi.validate_default
+                            and type(raw_p) is str
+                        )
+                    )
+                ):
+                    p_err_r: list[Any] | None = None
+                    p_val_r: Any = raw_p
+                    if not p_spec.is_plain_str:
+                        try:
+                            if (
+                                p_spec.validate_python is not None
+                                and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+                                and TypeAdapter.validate_python
+                                is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                                and "validate_python" not in pta.__dict__
+                                and pta.validator is p_spec.validator
+                            ):
+                                p_val_r = p_spec.validate_python(
+                                    raw_p, from_attributes=True
+                                )
+                            else:
+                                p_val_r = pta.validate_python(
+                                    raw_p, from_attributes=True
+                                )
+                        except ValidationError as exc:
+                            p_err_r = _regenerate_error_with_loc(
+                                errors=exc.errors(include_url=False),
+                                loc_prefix=(p_spec.in_value, p_spec.alias),
+                            )
+                    if p_err_r is not None:
+                        return SolvedDependency(
+                            values={},
+                            errors=p_err_r,
+                            background_tasks=background_tasks,
+                            response=response,
+                            dependency_cache=dependency_cache
+                            if dependency_cache is not None
+                            else {},
+                        )
+                    r_slots = root.pos_arg_slots
+                    n_rs = len(r_slots)
+                    if n_rs == 3:
+                        rs0, rs1, rs2 = r_slots
+                        return (
+                            (
+                                p_val_r if rs0 < 0 else slots[rs0],
+                                p_val_r if rs1 < 0 else slots[rs1],
+                                p_val_r if rs2 < 0 else slots[rs2],
+                            ),
+                            None,
+                            background_tasks,
+                            response,
+                        )
+                    if n_rs == 2:
+                        rs0, rs1 = r_slots
+                        return (
+                            (
+                                p_val_r if rs0 < 0 else slots[rs0],
+                                p_val_r if rs1 < 0 else slots[rs1],
+                            ),
+                            None,
+                            background_tasks,
+                            response,
+                        )
+                    if n_rs == 1:
+                        return ((p_val_r,), None, background_tasks, response)
+                    return (
+                        tuple(p_val_r if s < 0 else slots[s] for s in r_slots),
+                        None,
+                        background_tasks,
+                        response,
+                    )
+        elif r_pk == _ROOT_POS_SINGLE_BODY:
+            assert root.pos_plan.body_bind is not None
+            b_spec = root.pos_plan.body_bind[1]
+            if _can_extract_fast_single_body(b_spec, body, embed_body_fields):
+                bta = b_spec.type_adapter
+                b_err_r: list[Any] | None = None
+                b_val_r: Any = None
+                try:
+                    if (
+                        b_spec.validate_python is not None
+                        and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+                        and TypeAdapter.validate_python
+                        is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                        and "validate_python" not in bta.__dict__
+                        and bta.validator is b_spec.validator
+                    ):
+                        b_val_r = b_spec.validate_python(body, from_attributes=True)
+                    else:
+                        b_val_r = bta.validate_python(body, from_attributes=True)
+                except ValidationError as exc:
+                    b_err_r = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=("body",),
+                    )
+                if b_err_r is not None:
+                    return SolvedDependency(
+                        values={},
+                        errors=b_err_r,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_cache=dependency_cache
+                        if dependency_cache is not None
+                        else {},
+                    )
+                r_slots = root.pos_arg_slots
+                n_rs = len(r_slots)
+                if n_rs == 3:
+                    rs0, rs1, rs2 = r_slots
+                    return (
+                        (
+                            b_val_r if rs0 < 0 else slots[rs0],
+                            b_val_r if rs1 < 0 else slots[rs1],
+                            b_val_r if rs2 < 0 else slots[rs2],
+                        ),
+                        None,
+                        background_tasks,
+                        response,
+                    )
+                if n_rs == 2:
+                    rs0, rs1 = r_slots
+                    return (
+                        (
+                            b_val_r if rs0 < 0 else slots[rs0],
+                            b_val_r if rs1 < 0 else slots[rs1],
+                        ),
+                        None,
+                        background_tasks,
+                        response,
+                    )
+                if n_rs == 1:
+                    return ((b_val_r,), None, background_tasks, response)
+                return (
+                    tuple(b_val_r if s < 0 else slots[s] for s in r_slots),
+                    None,
+                    background_tasks,
+                    response,
+                )
+        else:
+            (
+                r_pos_handled,
+                r_pos_args,
+                r_pos_errs,
+                background_tasks,
+                response,
+                cached_raw_h,
+            ) = _extract_pos_call_args(
+                root.pos_plan,
+                request,
+                body,
+                embed_body_fields,
+                slots,
+                background_tasks,
+                response,
+                root.oauth_scopes,
+                root.oauth_scope_str,
+                cached_raw_h,
+            )
+            if r_pos_handled:
+                if r_pos_errs is not None:
+                    return SolvedDependency(
+                        values={},
+                        errors=r_pos_errs,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_cache=dependency_cache
+                        if dependency_cache is not None
+                        else {},
+                    )
+                assert r_pos_args is not None
+                return (r_pos_args, None, background_tasks, response)
 
     root_vals: dict[str, Any] = (
         {k: slots[s] for k, s in root_named} if root_named else {}
@@ -7497,6 +9068,7 @@ async def _execute_compiled_plan(
     )
 
 
+@overload
 def _execute_compiled_plan_sync(
     *,
     plan: _CompiledSolvePlan,
@@ -7508,8 +9080,42 @@ def _execute_compiled_plan_sync(
     dependency_overrides_provider: Any | None,
     embed_body_fields: bool,
     need_dependency_cache: bool = True,
-) -> SolvedDependency | None:
+    want_pos_args: Literal[False] = False,
+) -> SolvedDependency | None: ...
+
+
+@overload
+def _execute_compiled_plan_sync(
+    *,
+    plan: _CompiledSolvePlan,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    embed_body_fields: bool,
+    need_dependency_cache: bool = True,
+    want_pos_args: Literal[True],
+) -> SolvedDependency | _PosSolvedTuple | None: ...
+
+
+def _execute_compiled_plan_sync(
+    *,
+    plan: _CompiledSolvePlan,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    embed_body_fields: bool,
+    need_dependency_cache: bool = True,
+    want_pos_args: bool = False,
+) -> SolvedDependency | _PosSolvedTuple | None:
     if plan.is_empty:
+        if want_pos_args and plan.root.pos_plan is not None:
+            return ([], None, background_tasks, response)
         return SolvedDependency(
             values={},
             errors=[],
@@ -7577,6 +9183,13 @@ def _execute_compiled_plan_sync(
                 return None
         root_named = root.named_deps
         if root.is_pure_dep_only:
+            if want_pos_args and root.pos_plan is not None:
+                return (
+                    [slots[s] for s in root.pos_arg_slots],
+                    None,
+                    background_tasks,
+                    response,
+                )
             return SolvedDependency(
                 values={k: slots[s] for k, s in root_named},
                 errors=[],
@@ -7586,11 +9199,216 @@ def _execute_compiled_plan_sync(
                 if dependency_cache is not None
                 else {},
             )
-        root_vals: dict[str, Any] = (
-            {k: slots[s] for k, s in root_named} if root_named else {}
-        )
     else:
-        root_vals = {}
+        slots = []
+        root_named = root.named_deps
+
+    if want_pos_args and root.pos_plan is not None:
+        r_pk = root.root_pos_kind
+        if r_pk == _ROOT_POS_SINGLE_PATH:
+            req_type = type(request)
+            if (
+                (req_type is Request or req_type is WebSocket)
+                and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+                and type(r_pp := request.scope.get("path_params")) is dict
+            ):
+                p_spec = root.pos_plan.path_binds[0][1]
+                pf = p_spec.field
+                pfi = p_spec.field_info
+                pta = p_spec.type_adapter
+                if (
+                    type(pf) is ModelField
+                    and "validate" not in pf.__dict__
+                    and pf.field_info is pfi
+                    and pf.config is p_spec.config
+                    and pf.name == p_spec.field_name
+                    and pf._type_adapter is pta
+                    and pfi.default_factory is None
+                    and pfi.alias == p_spec.expected_fi_alias
+                    and pfi.validation_alias == p_spec.expected_fi_validation_alias
+                    and pfi.annotation is p_spec.expected_annotation
+                    and pfi.default is p_spec.expected_default
+                    and (raw_p := r_pp.get(p_spec.alias)) is not None
+                    and (
+                        not p_spec.is_plain_str
+                        or (
+                            not pfi.metadata
+                            and not pfi.validate_default
+                            and type(raw_p) is str
+                        )
+                    )
+                ):
+                    p_err_r: list[Any] | None = None
+                    p_val_r: Any = raw_p
+                    if not p_spec.is_plain_str:
+                        try:
+                            if (
+                                p_spec.validate_python is not None
+                                and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+                                and TypeAdapter.validate_python
+                                is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                                and "validate_python" not in pta.__dict__
+                                and pta.validator is p_spec.validator
+                            ):
+                                p_val_r = p_spec.validate_python(
+                                    raw_p, from_attributes=True
+                                )
+                            else:
+                                p_val_r = pta.validate_python(
+                                    raw_p, from_attributes=True
+                                )
+                        except ValidationError as exc:
+                            p_err_r = _regenerate_error_with_loc(
+                                errors=exc.errors(include_url=False),
+                                loc_prefix=(p_spec.in_value, p_spec.alias),
+                            )
+                    if p_err_r is not None:
+                        return SolvedDependency(
+                            values={},
+                            errors=p_err_r,
+                            background_tasks=background_tasks,
+                            response=response,
+                            dependency_cache=dependency_cache
+                            if dependency_cache is not None
+                            else {},
+                        )
+                    r_slots = root.pos_arg_slots
+                    n_rs = len(r_slots)
+                    if n_rs == 3:
+                        rs0, rs1, rs2 = r_slots
+                        return (
+                            (
+                                p_val_r if rs0 < 0 else slots[rs0],
+                                p_val_r if rs1 < 0 else slots[rs1],
+                                p_val_r if rs2 < 0 else slots[rs2],
+                            ),
+                            None,
+                            background_tasks,
+                            response,
+                        )
+                    if n_rs == 2:
+                        rs0, rs1 = r_slots
+                        return (
+                            (
+                                p_val_r if rs0 < 0 else slots[rs0],
+                                p_val_r if rs1 < 0 else slots[rs1],
+                            ),
+                            None,
+                            background_tasks,
+                            response,
+                        )
+                    if n_rs == 1:
+                        return ((p_val_r,), None, background_tasks, response)
+                    return (
+                        tuple(p_val_r if s < 0 else slots[s] for s in r_slots),
+                        None,
+                        background_tasks,
+                        response,
+                    )
+        elif r_pk == _ROOT_POS_SINGLE_BODY:
+            assert root.pos_plan.body_bind is not None
+            b_spec = root.pos_plan.body_bind[1]
+            if _can_extract_fast_single_body(b_spec, body, embed_body_fields):
+                bta = b_spec.type_adapter
+                b_err_r: list[Any] | None = None
+                b_val_r: Any = None
+                try:
+                    if (
+                        b_spec.validate_python is not None
+                        and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+                        and TypeAdapter.validate_python
+                        is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                        and "validate_python" not in bta.__dict__
+                        and bta.validator is b_spec.validator
+                    ):
+                        b_val_r = b_spec.validate_python(body, from_attributes=True)
+                    else:
+                        b_val_r = bta.validate_python(body, from_attributes=True)
+                except ValidationError as exc:
+                    b_err_r = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=("body",),
+                    )
+                if b_err_r is not None:
+                    return SolvedDependency(
+                        values={},
+                        errors=b_err_r,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_cache=dependency_cache
+                        if dependency_cache is not None
+                        else {},
+                    )
+                r_slots = root.pos_arg_slots
+                n_rs = len(r_slots)
+                if n_rs == 3:
+                    rs0, rs1, rs2 = r_slots
+                    return (
+                        (
+                            b_val_r if rs0 < 0 else slots[rs0],
+                            b_val_r if rs1 < 0 else slots[rs1],
+                            b_val_r if rs2 < 0 else slots[rs2],
+                        ),
+                        None,
+                        background_tasks,
+                        response,
+                    )
+                if n_rs == 2:
+                    rs0, rs1 = r_slots
+                    return (
+                        (
+                            b_val_r if rs0 < 0 else slots[rs0],
+                            b_val_r if rs1 < 0 else slots[rs1],
+                        ),
+                        None,
+                        background_tasks,
+                        response,
+                    )
+                if n_rs == 1:
+                    return ((b_val_r,), None, background_tasks, response)
+                return (
+                    tuple(b_val_r if s < 0 else slots[s] for s in r_slots),
+                    None,
+                    background_tasks,
+                    response,
+                )
+        else:
+            (
+                r_pos_handled,
+                r_pos_args,
+                r_pos_errs,
+                background_tasks,
+                response,
+                cached_raw_h,
+            ) = _extract_pos_call_args(
+                root.pos_plan,
+                request,
+                body,
+                embed_body_fields,
+                slots,
+                background_tasks,
+                response,
+                root.oauth_scopes,
+                root.oauth_scope_str,
+                cached_raw_h,
+            )
+            if r_pos_handled:
+                if r_pos_errs is not None:
+                    return SolvedDependency(
+                        values={},
+                        errors=r_pos_errs,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_cache=dependency_cache
+                        if dependency_cache is not None
+                        else {},
+                    )
+                assert r_pos_args is not None
+                return (r_pos_args, None, background_tasks, response)
+
+    root_vals: dict[str, Any] = (
+        {k: slots[s] for k, s in root_named} if root_named else {}
+    )
 
     root_errs: list[Any] = []
     if root.has_http_params:

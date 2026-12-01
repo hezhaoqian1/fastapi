@@ -2765,13 +2765,15 @@ def _invoke_with_kwargs(call: Callable[..., Any], kwargs: dict[str, Any], /) -> 
     return call(**kwargs)
 
 
-def _build_response_args(
-    *, status_code: int | None, solved_result: SolvedDependency
+def _build_response_args_from_parts(
+    *,
+    status_code: int | None,
+    background_tasks: Any,
+    dep_response: Response | None,
 ) -> dict[str, Any]:
     response_args: dict[str, Any] = {
-        "background": solved_result.background_tasks,
+        "background": background_tasks,
     }
-    dep_response = solved_result._response
     dep_status_code = dep_response.status_code if dep_response is not None else None
     # If status_code was set, use it, otherwise use the default from the
     # response class, in the case of redirect it's 307
@@ -2781,6 +2783,16 @@ def _build_response_args(
     if dep_status_code:
         response_args["status_code"] = dep_status_code
     return response_args
+
+
+def _build_response_args(
+    *, status_code: int | None, solved_result: SolvedDependency
+) -> dict[str, Any]:
+    return _build_response_args_from_parts(
+        status_code=status_code,
+        background_tasks=solved_result.background_tasks,
+        dep_response=solved_result._response,
+    )
 
 
 def _serialize_stream_data_item(
@@ -3049,9 +3061,13 @@ def get_request_handler(
         # Solve dependencies and run path operation function, auto-closing dependencies
         errors: list[Any] = []
         solved_values: dict[str, Any] = {}
+        solved_pos_args: Sequence[Any] | None = None
+        root_pos_call_fn: types.FunctionType | None = None
+        root_pos_expected_code: types.CodeType | None = None
         solved_bg: Any = None
         dep_response: Response | None = None
         solved_result: SolvedDependency | None = None
+        pos_or_solved: Any = None
         async_exit_stack = request.scope.get("fastapi_inner_astack")
         assert isinstance(async_exit_stack, AsyncExitStack), (
             "fastapi_inner_astack not found in request scope"
@@ -3088,19 +3104,46 @@ def get_request_handler(
                         else None
                     )
                     if overrides is None or (type(overrides) is dict and not overrides):
+                        if (
+                            is_coroutine
+                            and not is_sse_stream
+                            and not is_json_stream
+                            and not is_async_gen
+                            and not is_gen
+                            and run_endpoint_function is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                            and (r_pos_plan := cached_plan.root.pos_plan) is not None
+                            and r_pos_plan.call_fn is dependant.call
+                            and r_pos_plan.call_fn.__code__ is r_pos_plan.expected_code
+                        ):
+                            root_pos_call_fn = r_pos_plan.call_fn
+                            root_pos_expected_code = r_pos_plan.expected_code
                         if cached_plan.is_sync_only:
-                            solved_result = _execute_compiled_plan_sync(
-                                plan=cached_plan,
-                                request=request,
-                                body=body,
-                                background_tasks=None,
-                                response=None,
-                                overrides=overrides,
-                                dependency_overrides_provider=dependency_overrides_provider,
-                                embed_body_fields=embed_body_fields,
-                                need_dependency_cache=False,
-                            )
-                            if solved_result is None:
+                            if root_pos_call_fn is not None:
+                                pos_or_solved = _execute_compiled_plan_sync(
+                                    plan=cached_plan,
+                                    request=request,
+                                    body=body,
+                                    background_tasks=None,
+                                    response=None,
+                                    overrides=overrides,
+                                    dependency_overrides_provider=dependency_overrides_provider,
+                                    embed_body_fields=embed_body_fields,
+                                    need_dependency_cache=False,
+                                    want_pos_args=True,
+                                )
+                            else:
+                                solved_result = _execute_compiled_plan_sync(
+                                    plan=cached_plan,
+                                    request=request,
+                                    body=body,
+                                    background_tasks=None,
+                                    response=None,
+                                    overrides=overrides,
+                                    dependency_overrides_provider=dependency_overrides_provider,
+                                    embed_body_fields=embed_body_fields,
+                                    need_dependency_cache=False,
+                                )
+                            if solved_result is None and pos_or_solved is None:
                                 overrides = (
                                     dependency_overrides_provider.dependency_overrides
                                     if dependency_overrides_provider
@@ -3119,21 +3162,39 @@ def get_request_handler(
                                         or _plan_is_valid(cached_plan)
                                     )
                                 ):
-                                    solved_result = await _execute_compiled_plan(
-                                        plan=cached_plan,
-                                        dependant=dependant,
-                                        request=request,
-                                        body=body,
-                                        background_tasks=None,
-                                        response=None,
-                                        overrides=overrides,
-                                        dependency_overrides_provider=dependency_overrides_provider,
-                                        request_astack=async_exit_stack,
-                                        function_astack=function_astack,
-                                        embed_body_fields=embed_body_fields,
-                                        uses_scopes_cache=None,
-                                        need_dependency_cache=False,
-                                    )
+                                    if root_pos_call_fn is not None:
+                                        pos_or_solved = await _execute_compiled_plan(
+                                            plan=cached_plan,
+                                            dependant=dependant,
+                                            request=request,
+                                            body=body,
+                                            background_tasks=None,
+                                            response=None,
+                                            overrides=overrides,
+                                            dependency_overrides_provider=dependency_overrides_provider,
+                                            request_astack=async_exit_stack,
+                                            function_astack=function_astack,
+                                            embed_body_fields=embed_body_fields,
+                                            uses_scopes_cache=None,
+                                            need_dependency_cache=False,
+                                            want_pos_args=True,
+                                        )
+                                    else:
+                                        solved_result = await _execute_compiled_plan(
+                                            plan=cached_plan,
+                                            dependant=dependant,
+                                            request=request,
+                                            body=body,
+                                            background_tasks=None,
+                                            response=None,
+                                            overrides=overrides,
+                                            dependency_overrides_provider=dependency_overrides_provider,
+                                            request_astack=async_exit_stack,
+                                            function_astack=function_astack,
+                                            embed_body_fields=embed_body_fields,
+                                            uses_scopes_cache=None,
+                                            need_dependency_cache=False,
+                                        )
                                 else:
                                     solved_result = await solve_dependencies(
                                         request=request,
@@ -3144,21 +3205,39 @@ def get_request_handler(
                                         embed_body_fields=embed_body_fields,
                                     )
                         else:
-                            solved_result = await _execute_compiled_plan(
-                                plan=cached_plan,
-                                dependant=dependant,
-                                request=request,
-                                body=body,
-                                background_tasks=None,
-                                response=None,
-                                overrides=overrides,
-                                dependency_overrides_provider=dependency_overrides_provider,
-                                request_astack=async_exit_stack,
-                                function_astack=function_astack,
-                                embed_body_fields=embed_body_fields,
-                                uses_scopes_cache=None,
-                                need_dependency_cache=False,
-                            )
+                            if root_pos_call_fn is not None:
+                                pos_or_solved = await _execute_compiled_plan(
+                                    plan=cached_plan,
+                                    dependant=dependant,
+                                    request=request,
+                                    body=body,
+                                    background_tasks=None,
+                                    response=None,
+                                    overrides=overrides,
+                                    dependency_overrides_provider=dependency_overrides_provider,
+                                    request_astack=async_exit_stack,
+                                    function_astack=function_astack,
+                                    embed_body_fields=embed_body_fields,
+                                    uses_scopes_cache=None,
+                                    need_dependency_cache=False,
+                                    want_pos_args=True,
+                                )
+                            else:
+                                solved_result = await _execute_compiled_plan(
+                                    plan=cached_plan,
+                                    dependant=dependant,
+                                    request=request,
+                                    body=body,
+                                    background_tasks=None,
+                                    response=None,
+                                    overrides=overrides,
+                                    dependency_overrides_provider=dependency_overrides_provider,
+                                    request_astack=async_exit_stack,
+                                    function_astack=function_astack,
+                                    embed_body_fields=embed_body_fields,
+                                    uses_scopes_cache=None,
+                                    need_dependency_cache=False,
+                                )
                     else:
                         solved_result = await solve_dependencies(
                             request=request,
@@ -3186,6 +3265,11 @@ def get_request_handler(
                 async_exit_stack=async_exit_stack,
                 embed_body_fields=embed_body_fields,
             )
+        if pos_or_solved is not None:
+            if isinstance(pos_or_solved, tuple):
+                solved_pos_args, _, solved_bg, dep_response = pos_or_solved
+            else:
+                solved_result = pos_or_solved
         if solved_result is not None:
             solved_values = solved_result.values
             errors = solved_result.errors
@@ -3741,21 +3825,67 @@ def get_request_handler(
                     response.headers.raw.extend(dep_response.headers.raw)
             else:
                 if (
-                    is_coroutine
+                    solved_pos_args is not None
+                    and root_pos_call_fn is not None
                     and not _telemetry_api._active_telemetry_count
                     and run_endpoint_function is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                    and root_pos_call_fn is dependant.call
+                    and root_pos_call_fn.__code__ is root_pos_expected_code
                 ):
-                    raw_response = (
-                        await dependant.call(**solved_values)
-                        if solved_values
-                        else await dependant.call()
-                    )
+                    n_rpa = len(solved_pos_args)
+                    if n_rpa == 2:
+                        raw_response = await root_pos_call_fn(
+                            solved_pos_args[0], solved_pos_args[1]
+                        )
+                    elif n_rpa == 3:
+                        raw_response = await root_pos_call_fn(
+                            solved_pos_args[0],
+                            solved_pos_args[1],
+                            solved_pos_args[2],
+                        )
+                    elif n_rpa == 1:
+                        raw_response = await root_pos_call_fn(solved_pos_args[0])
+                    elif n_rpa == 4:
+                        raw_response = await root_pos_call_fn(
+                            solved_pos_args[0],
+                            solved_pos_args[1],
+                            solved_pos_args[2],
+                            solved_pos_args[3],
+                        )
+                    elif n_rpa == 0:
+                        raw_response = await root_pos_call_fn()
+                    else:
+                        raw_response = await root_pos_call_fn(*solved_pos_args)
                 else:
-                    raw_response = await run_endpoint_function(
-                        dependant=dependant,
-                        values=solved_values,
-                        is_coroutine=is_coroutine,
-                    )
+                    if (
+                        solved_pos_args is not None
+                        and root_pos_expected_code is not None
+                    ):
+                        solved_values = dict(
+                            zip(
+                                root_pos_expected_code.co_varnames[
+                                    : len(solved_pos_args)
+                                ],
+                                solved_pos_args,
+                                strict=True,
+                            )
+                        )
+                    if (
+                        is_coroutine
+                        and not _telemetry_api._active_telemetry_count
+                        and run_endpoint_function is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                    ):
+                        raw_response = (
+                            await dependant.call(**solved_values)
+                            if solved_values
+                            else await dependant.call()
+                        )
+                    else:
+                        raw_response = await run_endpoint_function(
+                            dependant=dependant,
+                            values=solved_values,
+                            is_coroutine=is_coroutine,
+                        )
                 if isinstance(raw_response, Response):
                     if raw_response.background is None:
                         raw_response.background = solved_bg
@@ -4067,9 +4197,10 @@ def get_request_handler(
                         ):
                             response.body = b""
                     else:
-                        assert solved_result is not None
-                        response_args = _build_response_args(
-                            status_code=status_code, solved_result=solved_result
+                        response_args = _build_response_args_from_parts(
+                            status_code=status_code,
+                            background_tasks=solved_bg,
+                            dep_response=dep_response,
                         )
                         if use_dump_json:
                             response = Response(
@@ -7106,6 +7237,14 @@ _DirectStaticEntry = tuple[
     re.Pattern[str] | None,
     tuple[routing.Route | _FlattenedIncludedEntry, ...],
 ]
+_DirectSingleParamEntry = tuple[
+    routing.Route | _FlattenedIncludedEntry,
+    bool,
+    re.Pattern[str] | None,
+    str,
+    Any,
+    tuple[routing.Route | _FlattenedIncludedEntry, ...],
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -7117,6 +7256,7 @@ class _AppDispatchState:
     has_flattened_included: bool
     static_http_routes: dict[str, tuple[_TopLevelStaticEntry, ...]]
     direct_static_http: dict[tuple[str, str], _DirectStaticEntry]
+    direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry]
     dynamic_candidates: tuple[_TopLevelDynamicEntry, ...]
     non_http_candidates: tuple[BaseRoute, ...]
     starlette_route_guards: tuple[tuple[routing.Route, re.Pattern[str]], ...]
@@ -7519,6 +7659,94 @@ def _build_app_dispatch_state(
                         prior_tuple,
                     )
             prior_targets.append(static_target)
+
+    direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry] = {}
+    if dynamic_candidates:
+        sp_priors: dict[str, list[routing.Route | _FlattenedIncludedEntry]] = {}
+        sp_shadowed_dirs: set[str] = set()
+        sp_prior_dyn: list[tuple[str | None, str]] = []
+        sp_has_opaque = False
+        for (
+            _dyn_idx,
+            dyn_target,
+            kind,
+            dyn_prefix,
+            is_api_route,
+            built_regex,
+        ) in dynamic_candidates:
+            if kind in (_TOP_LEVEL_OTHER, _TOP_LEVEL_INCLUDED_ROUTER):
+                sp_has_opaque = True
+                continue
+            if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
+                eff_c = dyn_target.effective_context
+                d_path = eff_c.path
+                d_regex = eff_c.path_regex
+                d_convs = eff_c.param_convertors
+                d_methods: set[str] | None = eff_c.methods
+            else:
+                d_path = dyn_target.path
+                d_regex = dyn_target.path_regex
+                d_convs = dyn_target.param_convertors
+                d_methods = dyn_target.methods
+            sp_parsed: tuple[str, str, Any] | None = None
+            if (
+                len(d_convs) == 1
+                and d_path.startswith("/")
+                and d_path.endswith("}")
+                and d_path.count("{") == 1
+                and d_path.count("}") == 1
+            ):
+                sp_name, sp_conv = next(iter(d_convs.items()))
+                if (
+                    type(sp_conv) is _DEFAULT_STRING_CONVERTOR
+                    and "convert" not in sp_conv.__dict__
+                ):
+                    p_dir, p_sep, p_seg = d_path.rpartition("/")
+                    if (
+                        p_sep == "/"
+                        and p_seg == f"{{{sp_name}}}"
+                        and "\n" not in p_dir
+                        and d_regex.pattern
+                        == f"^{re.escape(p_dir)}/(?P<{sp_name}>[^/]+)$"
+                        and d_regex.flags == re.UNICODE
+                    ):
+                        sp_parsed = (p_dir, sp_name, sp_conv)
+            if sp_parsed is not None:
+                p_dir, sp_name, sp_conv = sp_parsed
+                p_slash = f"{p_dir}/"
+                is_shadowed = sp_has_opaque or p_dir in sp_shadowed_dirs
+                if not is_shadowed:
+                    for prior_dir, prior_pref in sp_prior_dyn:
+                        if prior_dir == p_dir:
+                            continue
+                        if (
+                            not prior_pref
+                            or p_slash.startswith(prior_pref)
+                            or prior_pref.startswith(p_slash)
+                        ):
+                            is_shadowed = True
+                            break
+                if not is_shadowed and d_methods:
+                    prior_tuple = tuple(sp_priors.get(p_dir, ()))
+                    for m in d_methods:
+                        sp_key = (p_dir, m)
+                        if sp_key not in direct_single_param_http:
+                            direct_single_param_http[sp_key] = (
+                                dyn_target,
+                                is_api_route,
+                                built_regex,
+                                sp_name,
+                                sp_conv,
+                                prior_tuple,
+                            )
+                    sp_priors.setdefault(p_dir, []).append(dyn_target)
+                    sp_prior_dyn.append((p_dir, dyn_prefix))
+                else:
+                    sp_shadowed_dirs.add(p_dir)
+                    sp_prior_dyn.append((None, dyn_prefix))
+            else:
+                sp_prior_dyn.append((None, dyn_prefix))
+
     compacted_dynamic = (
         _compact_flattened_dynamic_candidates(dynamic_candidates)
         if has_flattened_included
@@ -7532,6 +7760,7 @@ def _build_app_dispatch_state(
         has_flattened_included=has_flattened_included,
         static_http_routes=static_http_routes,
         direct_static_http=direct_static_http,
+        direct_single_param_http=direct_single_param_http,
         dynamic_candidates=compacted_dynamic,
         non_http_candidates=tuple(non_http_candidates),
         starlette_route_guards=tuple(starlette_route_guards),
@@ -8359,6 +8588,220 @@ class APIRouter(routing.Router):
                                     await top_route.handle(scope, receive, send)
                                     return
                     if "\n" not in route_path:
+                        if (
+                            state.direct_single_param_http
+                            and route_path not in state.static_http_routes
+                            and _CAN_FAST_STRING_CONVERTOR
+                            and _DEFAULT_STRING_CONVERTOR.convert
+                            is _DEFAULT_STRING_CONVERTOR_CONVERT
+                        ):
+                            sp_prefix, sp_sep, sp_val = route_path.rpartition("/")
+                            if sp_sep and sp_val:
+                                sp_direct = state.direct_single_param_http.get(
+                                    (sp_prefix, method)
+                                )
+                                if sp_direct is not None:
+                                    (
+                                        sp_target,
+                                        sp_is_api,
+                                        sp_built_regex,
+                                        sp_param_name,
+                                        sp_param_conv,
+                                        sp_priors,
+                                    ) = sp_direct
+                                    sp_ok = "convert" not in sp_param_conv.__dict__
+                                    if sp_ok and sp_priors:
+                                        for prior_target in sp_priors:
+                                            if isinstance(
+                                                prior_target, _FlattenedIncludedEntry
+                                            ):
+                                                if (
+                                                    "matches"
+                                                    in prior_target.original_route.__dict__
+                                                ):
+                                                    sp_ok = False
+                                                    break
+                                                prior_methods_sp: set[str] | None = (
+                                                    prior_target.effective_context.methods
+                                                )
+                                            else:
+                                                if "matches" in prior_target.__dict__:
+                                                    sp_ok = False
+                                                    break
+                                                prior_methods_sp = prior_target.methods
+                                            if (
+                                                not prior_methods_sp
+                                                or method in prior_methods_sp
+                                            ):
+                                                sp_ok = False
+                                                break
+                                    if sp_ok:
+                                        if isinstance(
+                                            sp_target, _FlattenedIncludedEntry
+                                        ):
+                                            flat_entry = sp_target
+                                            orig_route = flat_entry.original_route
+                                            eff_ctx = flat_entry.effective_context
+                                            flat_methods = eff_ctx.methods
+                                            if (
+                                                "matches" not in orig_route.__dict__
+                                                and flat_methods
+                                                and method in flat_methods
+                                                and type(
+                                                    p_convs := eff_ctx.param_convertors
+                                                )
+                                                is dict
+                                                and p_convs.get(sp_param_name)
+                                                is sp_param_conv
+                                            ):
+                                                if flat_entry.form_limits_chain:
+                                                    for (
+                                                        lim
+                                                    ) in flat_entry.form_limits_chain:
+                                                        _apply_router_form_limits(
+                                                            scope, lim
+                                                        )
+                                                existing_params = (
+                                                    scope["path_params"]
+                                                    if "path_params" in scope
+                                                    else None
+                                                )
+                                                if existing_params:
+                                                    sp_pp: dict[str, Any] = dict(
+                                                        existing_params
+                                                    )
+                                                    sp_pp[sp_param_name] = sp_val
+                                                else:
+                                                    sp_pp = {sp_param_name: sp_val}
+                                                scope["endpoint"] = eff_ctx.endpoint
+                                                scope["path_params"] = sp_pp
+                                                scope["route"] = orig_route
+                                                if (
+                                                    "fastapi.telemetry" in scope
+                                                    and scope["fastapi.telemetry"]
+                                                    is not None
+                                                ):
+                                                    _route_selected(
+                                                        scope=scope,
+                                                        path=getattr(
+                                                            eff_ctx.starlette_route,
+                                                            "path_format",
+                                                            None,
+                                                        )
+                                                        or eff_ctx.path_format,
+                                                        mount=False,
+                                                    )
+                                                sp_fastapi_scope: Any = (
+                                                    scope[_FASTAPI_SCOPE_KEY]
+                                                    if _FASTAPI_SCOPE_KEY in scope
+                                                    else _SCOPE_MISSING
+                                                )
+                                                if type(sp_fastapi_scope) is dict:
+                                                    sp_fastapi_scope[
+                                                        _FASTAPI_INCLUDED_ROUTER_KEY
+                                                    ] = flat_entry.owner_router
+                                                    sp_fastapi_scope[
+                                                        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                                                    ] = eff_ctx
+                                                elif sp_fastapi_scope is _SCOPE_MISSING:
+                                                    scope[_FASTAPI_SCOPE_KEY] = {
+                                                        _FASTAPI_INCLUDED_ROUTER_KEY: (
+                                                            flat_entry.owner_router
+                                                        ),
+                                                        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: (
+                                                            eff_ctx
+                                                        ),
+                                                    }
+                                                else:
+                                                    fastapi_scope = _get_fastapi_scope(
+                                                        scope
+                                                    )
+                                                    fastapi_scope[
+                                                        _FASTAPI_INCLUDED_ROUTER_KEY
+                                                    ] = flat_entry.owner_router
+                                                    fastapi_scope[
+                                                        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                                                    ] = eff_ctx
+                                                if (
+                                                    type(orig_route) is APIRoute
+                                                    and APIRoute.handle
+                                                    is _DEFAULT_API_ROUTE_HANDLE
+                                                    and "handle"
+                                                    not in orig_route.__dict__
+                                                ):
+                                                    eff_app = eff_ctx._app
+                                                    if eff_app is None:
+                                                        eff_app = eff_ctx.app
+                                                    assert eff_app is not None
+                                                    await eff_app(scope, receive, send)
+                                                    return
+                                                await orig_route.handle(
+                                                    scope, receive, send
+                                                )
+                                                return
+                                        else:
+                                            top_route = sp_target
+                                            top_methods = top_route.methods
+                                            if (
+                                                "matches" not in top_route.__dict__
+                                                and top_route.path_regex
+                                                is sp_built_regex
+                                                and top_methods
+                                                and method in top_methods
+                                                and type(
+                                                    p_convs
+                                                    := top_route.param_convertors
+                                                )
+                                                is dict
+                                                and p_convs.get(sp_param_name)
+                                                is sp_param_conv
+                                            ):
+                                                existing_params = (
+                                                    scope["path_params"]
+                                                    if "path_params" in scope
+                                                    else None
+                                                )
+                                                if existing_params:
+                                                    sp_pp = dict(existing_params)
+                                                    sp_pp[sp_param_name] = sp_val
+                                                else:
+                                                    sp_pp = {sp_param_name: sp_val}
+                                                scope["endpoint"] = top_route.endpoint
+                                                scope["path_params"] = sp_pp
+                                                if sp_is_api:
+                                                    scope["route"] = top_route
+                                                if (
+                                                    "fastapi.telemetry" in scope
+                                                    and scope["fastapi.telemetry"]
+                                                    is not None
+                                                ):
+                                                    _route_selected(
+                                                        scope=scope,
+                                                        path=getattr(
+                                                            top_route,
+                                                            "path_format",
+                                                            None,
+                                                        ),
+                                                        mount=False,
+                                                    )
+                                                if (
+                                                    sp_is_api
+                                                    and type(top_route) is APIRoute
+                                                    and APIRoute.handle
+                                                    is _DEFAULT_API_ROUTE_HANDLE
+                                                    and routing.Route.handle
+                                                    is _DEFAULT_STARLETTE_ROUTE_HANDLE
+                                                    and "handle"
+                                                    not in top_route.__dict__
+                                                ):
+                                                    await top_route.app(
+                                                        scope, receive, send
+                                                    )
+                                                    return
+                                                await top_route.handle(
+                                                    scope, receive, send
+                                                )
+                                                return
                         best_full_idx: int | None = None
                         best_full_route: routing.Route | None = None
                         best_full_flat: _FlattenedIncludedEntry | None = None
