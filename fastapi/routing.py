@@ -99,8 +99,10 @@ from fastapi.dependencies.utils import (
     _DependantBuildCache,
     _execute_compiled_plan,
     _execute_compiled_plan_sync,
+    _FusedTrackedSend,
     _get_body_field,
     _get_flat_body_params,
+    _materialize_lazy_stacks,
     _plan_is_valid,
     _should_embed_body_fields,
     get_dependant,
@@ -117,11 +119,25 @@ from fastapi.exceptions import (
     ResponseValidationError,
     WebSocketRequestValidationError,
 )
+from fastapi.middleware import asyncexitstack as _astack_mw_mod
 from fastapi.middleware.asyncexitstack import (
     _CAN_FAST_EXIT_EMPTY_ASTACK,
     _DEFAULT_ASYNC_EXIT_STACK,
     _DEFAULT_ASYNC_EXIT_STACK_AENTER,
     _DEFAULT_ASYNC_EXIT_STACK_AEXIT,
+)
+from fastapi.security.utils import (
+    _CAN_FAST_HEADERS,
+    _CAN_FAST_QUERY_PARAMS,
+    _DEFAULT_HEADERS,
+    _DEFAULT_HEADERS_INIT,
+    _DEFAULT_HTTP_CONN_COOKIES,
+    _DEFAULT_HTTP_CONN_HEADERS,
+    _DEFAULT_HTTP_CONN_QUERY_PARAMS,
+    _DEFAULT_QUERY_PARAMS,
+    _DEFAULT_QUERY_PARAMS_INIT,
+    _STARLETTE_REQ_QP_NS,
+    _get_header_value_fast,
 )
 from fastapi.sse import (
     _PING_INTERVAL,
@@ -152,11 +168,11 @@ from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import get_route_path, is_async_callable
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.convertors import StringConvertor
-from starlette.datastructures import URL, MutableHeaders, URLPath
+from starlette.datastructures import URL, Headers, MutableHeaders, URLPath
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
-from starlette.requests import ClientDisconnect, Request
+from starlette.requests import ClientDisconnect, HTTPConnection, Request
 from starlette.responses import (
     HTMLResponse,
     JSONResponse,
@@ -195,6 +211,40 @@ _CAN_FAST_STRING_CONVERTOR: bool = (
     and _DEFAULT_STRING_CONVERTOR_CONVERT.__qualname__ == "StringConvertor.convert"
     and not hasattr(_DEFAULT_STRING_CONVERTOR_CONVERT, "__wrapped__")
 )
+_DEFAULT_STARLETTE_REQUEST = Request
+_DEFAULT_HTTP_CONNECTION = HTTPConnection
+_DEFAULT_STARLETTE_REQUEST_INIT: Any = Request.__init__
+_DEFAULT_HTTP_CONNECTION_INIT: Any = HTTPConnection.__init__
+_DEFAULT_HTTP_CONN_PATH_PARAMS: Any = HTTPConnection.path_params
+_DEFAULT_ASYNC_EXIT_STACK_INIT: Any = _DEFAULT_ASYNC_EXIT_STACK.__init__
+_CONTENT_TYPE_HEADER_BYTES = b"content-type"
+
+
+def _probe_fast_create_request() -> bool:
+    if (
+        Request.__new__ is not object.__new__
+        or not isinstance(_DEFAULT_STARLETTE_REQUEST_INIT, types.FunctionType)
+        or _DEFAULT_STARLETTE_REQUEST_INIT.__module__ != "starlette.requests"
+        or _DEFAULT_STARLETTE_REQUEST_INIT.__qualname__ != "Request.__init__"
+        or hasattr(_DEFAULT_STARLETTE_REQUEST_INIT, "__wrapped__")
+        or not isinstance(_DEFAULT_HTTP_CONNECTION_INIT, types.FunctionType)
+        or _DEFAULT_HTTP_CONNECTION_INIT.__module__ != "starlette.requests"
+        or _DEFAULT_HTTP_CONNECTION_INIT.__qualname__ != "HTTPConnection.__init__"
+        or hasattr(_DEFAULT_HTTP_CONNECTION_INIT, "__wrapped__")
+    ):
+        return False
+    sample = Request({"type": "http"})
+    return set(sample.__dict__.keys()) == {
+        "scope",
+        "_receive",
+        "_send",
+        "_stream_consumed",
+        "_is_disconnected",
+        "_form",
+    }
+
+
+_CAN_FAST_CREATE_REQUEST: bool = _probe_fast_create_request()
 _DEFAULT_STARLETTE_REQUEST_JSON: Any = Request.json
 _DEFAULT_STARLETTE_REQUEST_BODY: Any = Request.body
 _DEFAULT_STARLETTE_REQUEST_STREAM: Any = Request.stream
@@ -1698,7 +1748,7 @@ async def _fast_stream_response_http(
     receive: Receive,
     send: Send,
     started_box: list[bool],
-    request_stack: AsyncExitStack,
+    request_stack: AsyncExitStack | None,
 ) -> bool:
     asgi_info = scope.get("asgi", _SCOPE_MISSING)
     if asgi_info is _SCOPE_MISSING:
@@ -6442,11 +6492,2309 @@ def _populate_api_route_state(
         route.stream_item_field = route_stream_item_field
 
 
+async def _exit_astack_normal_nonempty(
+    stack: AsyncExitStack,
+    callbacks: Any,
+) -> None:
+    if (
+        type(callbacks) is deque
+        and len(callbacks) == 1
+        and not callbacks[0][0]
+        and type(cb := callbacks[0][1]) is types.MethodType
+        and cb.__func__ is _DirectAsyncGenBatch.__aexit__
+        and type(batch := cb.__self__) is _DirectAsyncGenBatch
+        and _GET_CURRENT_EXCEPTION() is None
+    ):
+        callbacks.pop()
+        batch_exc: BaseException | None = None
+        try:
+            await batch._aexit_fast_no_exc()
+        except BaseException as exc:
+            batch_exc = exc
+        if batch_exc is not None:
+            try:
+                if stack.__dict__.get("_exit_callbacks", _SCOPE_MISSING):
+                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                        stack,
+                        type(batch_exc),
+                        batch_exc,
+                        batch_exc.__traceback__,
+                    ):
+                        raise batch_exc
+                else:
+                    raise batch_exc
+            finally:
+                batch_exc = None
+        elif stack.__dict__.get("_exit_callbacks", _SCOPE_MISSING):
+            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(stack, None, None, None)
+    else:
+        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(stack, None, None, None)
+
+
+def _create_request_obj(
+    scope: Scope,
+    receive: Receive,
+    send_fn: Send,
+    can_fast_create_req: bool,
+) -> Request:
+    if can_fast_create_req:
+        req = _DEFAULT_STARLETTE_REQUEST.__new__(_DEFAULT_STARLETTE_REQUEST)
+        req.scope = scope
+        req._receive = receive
+        req._send = send_fn
+        req._stream_consumed = False
+        req._is_disconnected = False
+        req._form = None
+        return req
+    return Request(scope, receive, send_fn)
+
+
+class _FusedAPIRouteApp:
+    __slots__ = (
+        "dependant",
+        "body_field",
+        "status_code",
+        "response_class",
+        "response_field",
+        "response_model_include",
+        "response_model_exclude",
+        "response_model_by_alias",
+        "response_model_exclude_unset",
+        "response_model_exclude_defaults",
+        "response_model_exclude_none",
+        "dependency_overrides_provider",
+        "embed_body_fields",
+        "strict_content_type",
+        "form_limits",
+        "stream_item_field",
+        "is_json_stream",
+        "is_coroutine",
+        "is_async_gen",
+        "is_gen",
+        "is_body_form",
+        "actual_response_class",
+        "is_sse_stream",
+        "actual_strict_content_type",
+        "use_dump_json",
+        "default_status_code",
+        "skip_static_body_allowed_check",
+        "is_streaming_endpoint",
+        "_fallback_handler",
+    )
+
+    def __init__(
+        self,
+        *,
+        dependant: Dependant,
+        body_field: ModelField | None = None,
+        status_code: int | None = None,
+        response_class: type[Response] | DefaultPlaceholder = Default(JSONResponse),
+        response_field: ModelField | None = None,
+        response_model_include: IncEx | None = None,
+        response_model_exclude: IncEx | None = None,
+        response_model_by_alias: bool = True,
+        response_model_exclude_unset: bool = False,
+        response_model_exclude_defaults: bool = False,
+        response_model_exclude_none: bool = False,
+        dependency_overrides_provider: Any | None = None,
+        embed_body_fields: bool = False,
+        strict_content_type: bool | DefaultPlaceholder = Default(True),
+        stream_item_field: ModelField | None = None,
+        is_json_stream: bool = False,
+        form_limits: _FormLimits | None = None,
+    ) -> None:
+        assert dependant.call is not None, "dependant.call must be a function"
+        self.dependant = dependant
+        self.body_field = body_field
+        self.status_code = status_code
+        self.response_class = response_class
+        self.response_field = response_field
+        self.response_model_include = response_model_include
+        self.response_model_exclude = response_model_exclude
+        self.response_model_by_alias = response_model_by_alias
+        self.response_model_exclude_unset = response_model_exclude_unset
+        self.response_model_exclude_defaults = response_model_exclude_defaults
+        self.response_model_exclude_none = response_model_exclude_none
+        self.dependency_overrides_provider = dependency_overrides_provider
+        self.embed_body_fields = embed_body_fields
+        self.strict_content_type = strict_content_type
+        self.form_limits = form_limits
+        self.stream_item_field = stream_item_field
+        self.is_json_stream = is_json_stream
+        self.is_coroutine = _is_coroutine_callable(dependant.call)
+        self.is_async_gen = _is_async_gen_callable(dependant.call)
+        self.is_gen = _is_gen_callable(dependant.call)
+        self.is_body_form = bool(
+            body_field and isinstance(body_field.field_info, params.Form)
+        )
+        if isinstance(response_class, DefaultPlaceholder):
+            actual_response_class: type[Response] = response_class.value
+        else:
+            actual_response_class = response_class
+        self.actual_response_class = actual_response_class
+        self.is_sse_stream = lenient_issubclass(
+            actual_response_class, EventSourceResponse
+        )
+        if isinstance(strict_content_type, DefaultPlaceholder):
+            actual_strict_content_type: bool = strict_content_type.value
+        else:
+            actual_strict_content_type = strict_content_type
+        self.actual_strict_content_type = actual_strict_content_type
+        self.use_dump_json = response_field is not None and isinstance(
+            response_class, DefaultPlaceholder
+        )
+        default_status_code = status_code if status_code else None
+        self.default_status_code = default_status_code
+        self.skip_static_body_allowed_check = (
+            self.use_dump_json or actual_response_class is JSONResponse
+        ) and is_body_allowed_for_status_code(
+            default_status_code if default_status_code is not None else 200
+        )
+        self.is_streaming_endpoint = (
+            self.is_sse_stream or is_json_stream or self.is_async_gen or self.is_gen
+        )
+        self._fallback_handler: (
+            Callable[[Request], Coroutine[Any, Any, Response]] | None
+        ) = None
+
+    def _get_fallback_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = self._fallback_handler
+        if handler is None:
+            handler = _DEFAULT_GET_REQUEST_HANDLER(
+                dependant=self.dependant,
+                body_field=self.body_field,
+                status_code=self.status_code,
+                response_class=self.response_class,
+                response_field=self.response_field,
+                response_model_include=self.response_model_include,
+                response_model_exclude=self.response_model_exclude,
+                response_model_by_alias=self.response_model_by_alias,
+                response_model_exclude_unset=self.response_model_exclude_unset,
+                response_model_exclude_defaults=self.response_model_exclude_defaults,
+                response_model_exclude_none=self.response_model_exclude_none,
+                dependency_overrides_provider=self.dependency_overrides_provider,
+                embed_body_fields=self.embed_body_fields,
+                strict_content_type=self.strict_content_type,
+                form_limits=self.form_limits,
+                stream_item_field=self.stream_item_field,
+                is_json_stream=self.is_json_stream,
+            )
+            self._fallback_handler = handler
+        return handler
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._call_from_fastapi(
+            scope,
+            receive,
+            send,
+            manage_mw_astack=False,
+            mw_context_name="fastapi_middleware_astack",
+            started_box=None,
+        )
+
+    async def _call_fallback(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        manage_mw_astack: bool,
+        mw_context_name: str,
+        started_box: list[bool] | None,
+    ) -> None:
+        fallback_app = _DEFAULT_REQUEST_RESPONSE(self._get_fallback_handler())
+        if not manage_mw_astack:
+            await fallback_app(scope, receive, send)
+            return
+        call_send: Send = (
+            _FusedTrackedSend(send, started_box) if started_box is not None else send
+        )
+        prev_mw_fb = scope.get(mw_context_name, _SCOPE_MISSING)
+        mw_stack_cls: Any = _astack_mw_mod.__dict__["AsyncExitStack"]
+        try:
+            async with mw_stack_cls() as mw_fb_stack:
+                scope[mw_context_name] = mw_fb_stack
+                await fallback_app(scope, receive, call_send)
+        finally:
+            if prev_mw_fb is _SCOPE_MISSING:
+                scope.pop(mw_context_name, None)
+            else:
+                scope[mw_context_name] = prev_mw_fb
+
+    async def _read_body_slow(
+        self,
+        request: Request,
+        need_all_stacks: bool,
+        first_message: Message | None,
+        lazy_stacks_box: list[AsyncExitStack | None] | None,
+        lazy_mw_context_name: str | None,
+        active_started_box: list[bool],
+    ) -> tuple[Any, bool, bool]:
+        body_read_without_headers = False
+        try:
+            if first_message is not None:
+                req_dict = request.__dict__
+                message = first_message
+                msg_type = message["type"]
+                chunks: list[bytes] = []
+                while True:
+                    if msg_type == "http.request":
+                        chunk = message.get("body", b"")
+                        if not message.get("more_body", False):
+                            request._stream_consumed = True
+                        if chunk:
+                            chunks.append(chunk)
+                    elif msg_type == "http.disconnect":
+                        request._is_disconnected = True
+                        raise _DEFAULT_CLIENT_DISCONNECT()
+                    if request._stream_consumed:
+                        break
+                    message = await request._receive()
+                    msg_type = message["type"]
+                body_bytes = b"".join(chunks)
+                req_dict["_body"] = body_bytes
+            else:
+                body_bytes = await request.body()
+            if not body_bytes:
+                return Undefined, body_read_without_headers, need_all_stacks
+            json_body: Any = Undefined
+            if not need_all_stacks:
+                if (
+                    _CAN_FAST_HEADERS
+                    and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                    and Headers is _DEFAULT_HEADERS
+                    and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                ):
+                    content_type_value = _get_header_value_fast(
+                        request,
+                        _CONTENT_TYPE_HEADER_BYTES,
+                        "content-type",
+                    )
+                    body_read_without_headers = True
+                else:
+                    assert lazy_stacks_box is not None
+                    _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        active_started_box,
+                        False,
+                    )
+                    need_all_stacks = True
+                    content_type_value = request.headers.get("content-type")
+            else:
+                content_type_value = request.headers.get("content-type")
+            should_parse_json = (
+                not self.actual_strict_content_type
+                if not content_type_value
+                else (
+                    content_type_value == "application/json"
+                    or _is_json_content_type(content_type_value)
+                )
+            )
+            if should_parse_json:
+                if (
+                    _CAN_FAST_PARSE_REQUEST_JSON
+                    and type(request) is Request
+                    and Request.json is _DEFAULT_STARLETTE_REQUEST_JSON
+                    and Request.body is _DEFAULT_STARLETTE_REQUEST_BODY
+                    and _STARLETTE_REQUESTS_NS.get("json") is json
+                    and "json" not in request.__dict__
+                    and "body" not in request.__dict__
+                ):
+                    req_dict = request.__dict__
+                    if "_json" in req_dict:
+                        json_body = req_dict["_json"]
+                    else:
+                        json_body = json.loads(body_bytes)
+                        req_dict["_json"] = json_body
+                else:
+                    if not need_all_stacks:
+                        assert lazy_stacks_box is not None
+                        _materialize_lazy_stacks(
+                            request,
+                            lazy_stacks_box,
+                            lazy_mw_context_name,
+                            active_started_box,
+                            body_read_without_headers,
+                        )
+                        need_all_stacks = True
+                        body_read_without_headers = False
+                    json_body = await request.json()
+            if json_body is not Undefined:
+                return json_body, body_read_without_headers, need_all_stacks
+            return body_bytes, body_read_without_headers, need_all_stacks
+        except json.JSONDecodeError as e:
+            if body_read_without_headers and "_headers" not in request.__dict__:
+                if not need_all_stacks and not (
+                    _CAN_FAST_HEADERS
+                    and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                    and Headers is _DEFAULT_HEADERS
+                    and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                ):
+                    assert lazy_stacks_box is not None
+                    _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        active_started_box,
+                        False,
+                    )
+                    need_all_stacks = True
+                _ = request.headers
+            validation_error = RequestValidationError(
+                [
+                    {
+                        "type": "json_invalid",
+                        "loc": ("body", e.pos),
+                        "msg": "JSON decode error",
+                        "input": {},
+                        "ctx": {"error": e.msg},
+                    }
+                ],
+                body=e.doc,
+                endpoint_ctx=_get_request_endpoint_context(self.dependant, request),
+            )
+            _validation_failed(validation_error)
+            raise validation_error from e
+        except HTTPException:
+            raise
+        except Exception as e:
+            if body_read_without_headers and "_headers" not in request.__dict__:
+                if not need_all_stacks and not (
+                    _CAN_FAST_HEADERS
+                    and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                    and Headers is _DEFAULT_HEADERS
+                    and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                ):
+                    assert lazy_stacks_box is not None
+                    _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        active_started_box,
+                        False,
+                    )
+                    need_all_stacks = True
+                _ = request.headers
+            if MAX_BODY_SIZE_SCOPE_KEY in request.scope and (
+                error := get_body_limit_error(e)
+            ):
+                raise error from e
+            http_error = HTTPException(
+                status_code=400,
+                detail="There was an error parsing the body",
+            )
+            raise http_error from e
+
+    async def _serialize_and_build_slow(
+        self,
+        raw_response: Any,
+        request: Request | None,
+        dep_response: Response | None,
+        solved_bg: Any,
+        scope: Scope,
+        receive: Receive,
+        req_send: Send,
+        can_fast_create_req: bool,
+        tried_fast_unannotated: bool = False,
+    ) -> tuple[Any, bool, int, list[tuple[bytes, bytes]], bytes, Any]:
+        dependant = self.dependant
+        is_coroutine = self.is_coroutine
+        default_status_code = self.default_status_code
+        response_field = self.response_field
+        use_dump_json = self.use_dump_json
+        actual_response_class = self.actual_response_class
+        dep_raw_headers: list[tuple[bytes, bytes]] | None = None
+        dep_fast_status: int = (
+            default_status_code if default_status_code is not None else 200
+        )
+        dep_sc_snap: Any = None
+        dep_headers_obj_snap: Any = None
+        if dep_response is None:
+            dep_fast_ok = self.skip_static_body_allowed_check
+        else:
+            dep_dict = dep_response.__dict__
+            dep_sc = dep_response.status_code
+            dep_sc_snap = dep_sc
+            eff_sc = (
+                dep_sc
+                if dep_sc
+                else (
+                    default_status_code
+                    if default_status_code
+                    else (dep_sc if dep_sc is not None else 200)
+                )
+            )
+            if (
+                type(dep_response) is _DEFAULT_STARLETTE_RESPONSE
+                and "headers" not in dep_dict
+                and type(eff_sc) is int
+                and eff_sc >= 200
+                and eff_sc not in (204, 205, 304)
+            ):
+                dep_headers_obj = dep_dict.get("_headers")
+                dep_headers_obj_snap = dep_headers_obj
+                if dep_headers_obj is None:
+                    raw_h_candidate: Any = dep_response.raw_headers
+                elif type(dep_headers_obj) is MutableHeaders:
+                    raw_h_candidate = dep_headers_obj._list
+                else:
+                    raw_h_candidate = None
+                if type(raw_h_candidate) is list:
+                    dep_fast_ok = True
+                    dep_fast_status = eff_sc
+                    dep_raw_headers = raw_h_candidate
+                else:
+                    dep_fast_ok = False
+            else:
+                dep_fast_ok = False
+
+        fast_json_bytes: bytes | None = None
+        can_fast_unannotated = (
+            response_field is None
+            and is_coroutine
+            and dep_fast_ok
+            and _CAN_FAST_UNANNOTATED_JSON_RESPONSE
+            and serialize_response is _DEFAULT_SERIALIZE_RESPONSE
+            and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
+            and actual_response_class is _DEFAULT_JSON_RESPONSE
+            and JSONResponse is _DEFAULT_JSON_RESPONSE
+            and JSONResponse.__new__ is object.__new__
+            and Response.__init__ is _DEFAULT_RESPONSE_INIT
+            and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+            and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+            and JSONResponse.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+            and JSONResponse.media_type == "application/json"
+            and JSONResponse.charset == "utf-8"
+            and _STARLETTE_RESPONSES_NS.get("json") is json
+            and json.dumps is _DEFAULT_JSON_DUMPS
+            and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+            and json.JSONEncoder.__new__ is object.__new__
+            and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+            and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+            and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+            and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+            and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+            and _JSON_ENCODER_NS.get("encode_basestring") is _DEFAULT_ENCODE_BASESTRING
+        )
+        ser_cm: Any = None
+        if _telemetry_api._active_telemetry_count:
+            ser_cm = _operation(name="serialization", function=dependant.call)
+            ser_cm.__enter__()
+        try:
+            if can_fast_unannotated and not tried_fast_unannotated:
+                fast_json_bytes = _try_serialize_unannotated_json_bytes(raw_response)
+            if fast_json_bytes is None:
+                try:
+                    if (
+                        is_coroutine
+                        and serialize_response is _DEFAULT_SERIALIZE_RESPONSE
+                    ):
+                        if response_field is not None:
+                            if (
+                                use_dump_json
+                                and ser_cm is None
+                                and _CAN_FAST_STREAM_ITEM_FIELD
+                                and type(response_field) is ModelField
+                                and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+                                and ModelField.serialize_json
+                                is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
+                                and "validate" not in response_field.__dict__
+                                and "serialize_json" not in response_field.__dict__
+                                and type(response_field._type_adapter) is TypeAdapter
+                                and TypeAdapter.validate_python
+                                is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                                and TypeAdapter.dump_json
+                                is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
+                                and "validate_python"
+                                not in response_field._type_adapter.__dict__
+                                and "dump_json"
+                                not in response_field._type_adapter.__dict__
+                            ):
+                                ta = response_field._type_adapter
+                                resp_errors: list[dict[str, Any]] | None = None
+                                try:
+                                    validated_resp = ta.validator.validate_python(
+                                        raw_response,
+                                        from_attributes=True,
+                                    )
+                                except ValidationError as exc:
+                                    resp_errors = _regenerate_error_with_loc(
+                                        errors=exc.errors(include_url=False),
+                                        loc_prefix=_RESPONSE_LOC,
+                                    )
+                                if resp_errors is not None:
+                                    if request is None:
+                                        request = _create_request_obj(
+                                            scope,
+                                            receive,
+                                            req_send,
+                                            can_fast_create_req,
+                                        )
+                                    raise ResponseValidationError(
+                                        errors=resp_errors,
+                                        body=raw_response,
+                                        endpoint_ctx=_get_request_endpoint_context(
+                                            dependant, request
+                                        ),
+                                    )
+                                content = ta.serializer.to_json(
+                                    validated_resp,
+                                    include=self.response_model_include,
+                                    exclude=self.response_model_exclude,
+                                    by_alias=self.response_model_by_alias,
+                                    exclude_unset=self.response_model_exclude_unset,
+                                    exclude_defaults=self.response_model_exclude_defaults,
+                                    exclude_none=self.response_model_exclude_none,
+                                )
+                            else:
+                                content = _validate_and_serialize_response(
+                                    field=response_field,
+                                    response_content=raw_response,
+                                    include=self.response_model_include,
+                                    exclude=self.response_model_exclude,
+                                    by_alias=self.response_model_by_alias,
+                                    exclude_unset=self.response_model_exclude_unset,
+                                    exclude_defaults=self.response_model_exclude_defaults,
+                                    exclude_none=self.response_model_exclude_none,
+                                    endpoint_ctx=None,
+                                    dump_json=use_dump_json,
+                                )
+                        else:
+                            content = jsonable_encoder(raw_response)
+                    else:
+                        content = await serialize_response(
+                            field=response_field,
+                            response_content=raw_response,
+                            include=self.response_model_include,
+                            exclude=self.response_model_exclude,
+                            by_alias=self.response_model_by_alias,
+                            exclude_unset=self.response_model_exclude_unset,
+                            exclude_defaults=self.response_model_exclude_defaults,
+                            exclude_none=self.response_model_exclude_none,
+                            is_coroutine=is_coroutine,
+                            dump_json=use_dump_json,
+                        )
+                except ResponseValidationError as exc:
+                    if not exc.endpoint_ctx:
+                        if request is None:
+                            request = _create_request_obj(
+                                scope, receive, req_send, can_fast_create_req
+                            )
+                        raise ResponseValidationError(
+                            errors=exc.errors(),
+                            body=exc.body,
+                            endpoint_ctx=_get_request_endpoint_context(
+                                dependant, request
+                            ),
+                        ) from None
+                    raise
+        except BaseException as ser_exc:
+            if ser_cm is not None:
+                if not ser_cm.__exit__(type(ser_exc), ser_exc, ser_exc.__traceback__):
+                    raise
+            else:
+                raise
+        else:
+            if ser_cm is not None:
+                ser_cm.__exit__(None, None, None)
+
+        if (
+            fast_json_bytes is None
+            and can_fast_unannotated
+            and _CAN_FAST_C_JSON_HTTP
+            and JSONResponse is _DEFAULT_JSON_RESPONSE
+            and JSONResponse.__new__ is object.__new__
+            and Response.__init__ is _DEFAULT_RESPONSE_INIT
+            and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+            and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+            and JSONResponse.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+            and JSONResponse.media_type == "application/json"
+            and JSONResponse.charset == "utf-8"
+            and _STARLETTE_RESPONSES_NS.get("json") is json
+            and json.dumps is _DEFAULT_JSON_DUMPS
+            and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+            and json.JSONEncoder.__new__ is object.__new__
+            and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+            and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+            and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+            and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+            and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+            and _JSON_ENCODER_NS.get("encode_basestring") is _DEFAULT_ENCODE_BASESTRING
+            and (
+                dep_response is None
+                or (
+                    dep_response.status_code == dep_sc_snap
+                    and type(dep_response.status_code) is type(dep_sc_snap)
+                    and "headers" not in dep_response.__dict__
+                    and dep_response.__dict__.get("_headers") is dep_headers_obj_snap
+                    and (
+                        dep_headers_obj_snap._list is dep_raw_headers
+                        if dep_headers_obj_snap is not None
+                        else dep_response.raw_headers is dep_raw_headers
+                    )
+                )
+            )
+        ):
+            fast_json_bytes = _encode_http_json_bytes_with_markers(content)
+
+        if fast_json_bytes is not None:
+            fast_resp_headers: list[tuple[bytes, bytes]] = [
+                (b"content-length", str(len(fast_json_bytes)).encode("latin-1")),
+                (b"content-type", b"application/json"),
+            ]
+            if dep_raw_headers:
+                fast_resp_headers.extend(dep_raw_headers)
+            if JSONResponse.__call__ is _DEFAULT_STARLETTE_RESPONSE_CALL:
+                return (
+                    _SCOPE_MISSING,
+                    True,
+                    dep_fast_status,
+                    fast_resp_headers,
+                    fast_json_bytes,
+                    solved_bg,
+                )
+            fast_resp = _DEFAULT_JSON_RESPONSE.__new__(_DEFAULT_JSON_RESPONSE)
+            fast_resp.status_code = dep_fast_status
+            fast_resp.background = solved_bg
+            fast_resp.body = fast_json_bytes
+            fast_resp.raw_headers = fast_resp_headers
+            return fast_resp, False, 200, [], b"", None
+
+        if (
+            use_dump_json
+            and dep_fast_ok
+            and _CAN_FAST_STARLETTE_RESPONSE
+            and Response is _DEFAULT_STARLETTE_RESPONSE
+            and Response.__new__ is object.__new__
+            and Response.__init__ is _DEFAULT_RESPONSE_INIT
+            and Response.render is _DEFAULT_STARLETTE_RESPONSE_RENDER
+            and Response.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+            and type(content) is bytes
+            and (
+                dep_response is None
+                or (
+                    dep_response.status_code == dep_sc_snap
+                    and type(dep_response.status_code) is type(dep_sc_snap)
+                    and "headers" not in dep_response.__dict__
+                    and dep_response.__dict__.get("_headers") is dep_headers_obj_snap
+                    and (
+                        dep_headers_obj_snap._list is dep_raw_headers
+                        if dep_headers_obj_snap is not None
+                        else dep_response.raw_headers is dep_raw_headers
+                    )
+                )
+            )
+        ):
+            fast_plain_headers: list[tuple[bytes, bytes]] = [
+                (b"content-length", str(len(content)).encode("latin-1")),
+                (b"content-type", b"application/json"),
+            ]
+            if dep_raw_headers:
+                fast_plain_headers.extend(dep_raw_headers)
+            if Response.__call__ is _DEFAULT_STARLETTE_RESPONSE_CALL:
+                return (
+                    _SCOPE_MISSING,
+                    True,
+                    dep_fast_status,
+                    fast_plain_headers,
+                    content,
+                    solved_bg,
+                )
+            fast_plain = _DEFAULT_STARLETTE_RESPONSE.__new__(
+                _DEFAULT_STARLETTE_RESPONSE
+            )
+            fast_plain.status_code = dep_fast_status
+            fast_plain.media_type = "application/json"
+            fast_plain.background = solved_bg
+            fast_plain.body = content
+            fast_plain.raw_headers = fast_plain_headers
+            return fast_plain, False, 200, [], b"", None
+
+        if dep_response is None:
+            if use_dump_json:
+                if default_status_code is not None:
+                    resp: Response = Response(
+                        content=content,
+                        media_type="application/json",
+                        status_code=default_status_code,
+                        background=solved_bg,
+                    )
+                else:
+                    resp = Response(
+                        content=content,
+                        media_type="application/json",
+                        background=solved_bg,
+                    )
+            else:
+                if default_status_code is not None:
+                    resp = actual_response_class(
+                        content,
+                        status_code=default_status_code,
+                        background=solved_bg,
+                    )
+                else:
+                    resp = actual_response_class(
+                        content,
+                        background=solved_bg,
+                    )
+            if (
+                not self.skip_static_body_allowed_check
+                and not is_body_allowed_for_status_code(resp.status_code)
+            ):
+                resp.body = b""
+            return resp, False, 200, [], b"", None
+
+        response_args = _build_response_args_from_parts(
+            status_code=self.status_code,
+            background_tasks=solved_bg,
+            dep_response=dep_response,
+        )
+        if use_dump_json:
+            resp = Response(
+                content=content,
+                media_type="application/json",
+                **response_args,
+            )
+        else:
+            resp = actual_response_class(content, **response_args)
+        if not is_body_allowed_for_status_code(resp.status_code):
+            resp.body = b""
+        resp.headers.raw.extend(dep_response.headers.raw)
+        return resp, False, 200, [], b"", None
+
+    async def _handle_matched_exception(
+        self,
+        exc: Exception,
+        handler: Any,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        request: Request | None,
+        active_started_box: list[bool],
+        can_fast_create_req: bool,
+        body_read_without_headers: bool,
+    ) -> None:
+        if active_started_box[0]:
+            raise RuntimeError(
+                "Caught handled exception, but response already started."
+            ) from exc
+        ts_exc = _FusedTrackedSend(send, active_started_box)
+        if request is None:
+            request = _create_request_obj(scope, receive, ts_exc, can_fast_create_req)
+        else:
+            request._send = ts_exc
+            if body_read_without_headers and "_headers" not in request.__dict__:
+                _ = request.headers
+        if is_async_callable(handler):
+            exc_response = await handler(request, exc)
+        else:
+            exc_response = await run_in_threadpool(handler, request, exc)
+        if exc_response is not None:
+            await exc_response(scope, receive, ts_exc)
+        exc.__traceback__ = None
+
+    async def _call_from_fastapi(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        *,
+        manage_mw_astack: bool,
+        mw_context_name: str,
+        started_box: list[bool] | None,
+    ) -> None:
+        lookup_exc_handler = _DEFAULT_LOOKUP_EXCEPTION_HANDLER
+        if not (
+            _CAN_FAST_REQUEST_RESPONSE
+            and lookup_exc_handler is not None
+            and wrap_app_handling_exceptions is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
+            and _STARLETTE_EXC_HANDLER_NS.get("HTTPException") is HTTPException
+            and _STARLETTE_EXC_HANDLER_NS.get(
+                "_lookup_exception_handler", _SCOPE_MISSING
+            )
+            is lookup_exc_handler
+            and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable") is is_async_callable
+            and _STARLETTE_EXC_HANDLER_NS.get("run_in_threadpool") is run_in_threadpool
+            and _CAN_FAST_EXIT_EMPTY_ASTACK
+            and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+            and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+            and _DEFAULT_ASYNC_EXIT_STACK.__init__ is _DEFAULT_ASYNC_EXIT_STACK_INIT
+            and _DEFAULT_ASYNC_EXIT_STACK.__aenter__ is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+            and _DEFAULT_ASYNC_EXIT_STACK.__aexit__ is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+            and scope["type"] == "http"
+        ):
+            await self._call_fallback(
+                scope,
+                receive,
+                send,
+                manage_mw_astack,
+                mw_context_name,
+                started_box,
+            )
+            return
+
+        try:
+            exception_handlers, status_handlers = scope["starlette.exception_handlers"]
+        except KeyError:
+            exception_handlers, status_handlers = None, None
+
+        previous_mw_astack = (
+            scope.get(mw_context_name, _SCOPE_MISSING)
+            if manage_mw_astack
+            else _SCOPE_MISSING
+        )
+        previous_inner_astack = scope.get("fastapi_inner_astack", _SCOPE_MISSING)
+        previous_function_astack = scope.get("fastapi_function_astack", _SCOPE_MISSING)
+
+        dependant = self.dependant
+        root_rt = dependant._runtime_cache
+        cached_plan: _CompiledSolvePlan | None = None
+        if (
+            root_rt is not None
+            and type(p := root_rt.solve_plan) is _CompiledSolvePlan
+            and p.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
+            and (not p.untracked_lists or _plan_is_valid(p))
+        ):
+            cached_plan = p
+
+        dep_overrides_provider = self.dependency_overrides_provider
+        overrides = (
+            dep_overrides_provider.dependency_overrides
+            if dep_overrides_provider and cached_plan is not None and cached_plan.steps
+            else None
+        )
+        use_fallback_handler = bool(
+            _telemetry_api._active_telemetry_count
+            or self.is_streaming_endpoint
+            or self.is_body_form
+        )
+        can_use_fused_plan = (
+            not use_fallback_handler
+            and solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+            and cached_plan is not None
+            and (overrides is None or (type(overrides) is dict and not overrides))
+        )
+        can_fast_create_req = (
+            _CAN_FAST_CREATE_REQUEST
+            and Request is _DEFAULT_STARLETTE_REQUEST
+            and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+            and _DEFAULT_STARLETTE_REQUEST.__init__ is _DEFAULT_STARLETTE_REQUEST_INIT
+            and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
+        )
+        body_field = self.body_field
+        need_all_stacks = (
+            not can_use_fused_plan
+            or cached_plan is None
+            or cached_plan.exposes_connection_to_user
+            or previous_mw_astack is not _SCOPE_MISSING
+            or previous_inner_astack is not _SCOPE_MISSING
+            or previous_function_astack is not _SCOPE_MISSING
+            or not can_fast_create_req
+            or Request.headers is not _DEFAULT_HTTP_CONN_HEADERS
+            or Request.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+            or Request.cookies is not _DEFAULT_HTTP_CONN_COOKIES
+            or Request.path_params is not _DEFAULT_HTTP_CONN_PATH_PARAMS
+            or not _CAN_FAST_HEADERS
+            or Headers is not _DEFAULT_HEADERS
+            or _DEFAULT_HEADERS.__init__ is not _DEFAULT_HEADERS_INIT
+            or _STARLETTE_REQ_QP_NS.get("Headers") is not _DEFAULT_HEADERS
+            or not _CAN_FAST_QUERY_PARAMS
+            or _DEFAULT_QUERY_PARAMS.__init__ is not _DEFAULT_QUERY_PARAMS_INIT
+            or _STARLETTE_REQ_QP_NS.get("QueryParams") is not _DEFAULT_QUERY_PARAMS
+            or (
+                body_field is not None
+                and not (
+                    _CAN_FAST_READ_REQUEST_BODY
+                    and _CAN_FAST_PARSE_REQUEST_JSON
+                    and Request.body is _DEFAULT_STARLETTE_REQUEST_BODY
+                    and Request.stream is _DEFAULT_STARLETTE_REQUEST_STREAM
+                    and Request.json is _DEFAULT_STARLETTE_REQUEST_JSON
+                    and _STARLETTE_REQUESTS_NS.get("ClientDisconnect")
+                    is _DEFAULT_CLIENT_DISCONNECT
+                    and _STARLETTE_REQUESTS_NS.get("json") is json
+                )
+            )
+        )
+
+        active_started_box = started_box if started_box is not None else [False]
+        req_send: Send = (
+            _FusedTrackedSend(send, active_started_box) if need_all_stacks else send
+        )
+        request: Request | None = None
+        body_read_without_headers = False
+        lazy_stacks_box: list[AsyncExitStack | None] | None = None
+        mw_stack: AsyncExitStack | None = None
+        request_stack: AsyncExitStack | None = None
+        function_stack: AsyncExitStack | None = None
+
+        try:
+            if need_all_stacks and manage_mw_astack:
+                mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                scope[mw_context_name] = mw_stack
+            if (
+                not need_all_stacks
+                and body_field is None
+                and cached_plan is not None
+                and cached_plan.is_empty
+            ):
+                request = None
+            elif can_fast_create_req:
+                request = _DEFAULT_STARLETTE_REQUEST.__new__(_DEFAULT_STARLETTE_REQUEST)
+                request.scope = scope
+                request._receive = receive
+                request._send = req_send
+                request._stream_consumed = False
+                request._is_disconnected = False
+                request._form = None
+            else:
+                request = Request(scope, receive, req_send)
+            try:
+                response_awaited = False
+                try:
+                    if need_all_stacks or (
+                        cached_plan is not None
+                        and (
+                            cached_plan.has_request_gen or cached_plan.has_function_gen
+                        )
+                    ):
+                        request_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope["fastapi_inner_astack"] = request_stack
+                    try:
+                        response: Any = _SCOPE_MISSING
+                        has_fast_inline = False
+                        fast_inline_status: int = 200
+                        fast_inline_headers: list[tuple[bytes, bytes]] = []
+                        fast_inline_body: bytes = b""
+                        fast_inline_bg: Any = None
+                        try:
+                            if need_all_stacks or (
+                                cached_plan is not None and cached_plan.has_function_gen
+                            ):
+                                function_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                scope["fastapi_function_astack"] = function_stack
+                            try:
+                                if not manage_mw_astack:
+                                    file_stack = scope.get("fastapi_middleware_astack")
+                                    assert isinstance(file_stack, AsyncExitStack), (
+                                        "fastapi_middleware_astack not found in request scope"
+                                    )
+                                if use_fallback_handler:
+                                    assert request is not None
+                                    response = await self._get_fallback_handler()(
+                                        request
+                                    )
+                                else:
+                                    body: Any = Undefined
+                                    if body_field is not None:
+                                        assert request is not None
+                                        req_dict = request.__dict__
+                                        if (
+                                            _CAN_FAST_READ_REQUEST_BODY
+                                            and _CAN_FAST_PARSE_REQUEST_JSON
+                                            and type(request) is Request
+                                            and Request.body
+                                            is _DEFAULT_STARLETTE_REQUEST_BODY
+                                            and Request.stream
+                                            is _DEFAULT_STARLETTE_REQUEST_STREAM
+                                            and Request.json
+                                            is _DEFAULT_STARLETTE_REQUEST_JSON
+                                            and _STARLETTE_REQUESTS_NS.get(
+                                                "ClientDisconnect"
+                                            )
+                                            is _DEFAULT_CLIENT_DISCONNECT
+                                            and _STARLETTE_REQUESTS_NS.get("json")
+                                            is json
+                                            and "_body" not in req_dict
+                                            and "body" not in req_dict
+                                            and "stream" not in req_dict
+                                            and "json" not in req_dict
+                                            and not request._stream_consumed
+                                        ):
+                                            try:
+                                                first_msg = await request._receive()
+                                                first_msg_type = first_msg["type"]
+                                                is_single_chunk = (
+                                                    first_msg_type == "http.request"
+                                                    and not first_msg.get(
+                                                        "more_body", False
+                                                    )
+                                                )
+                                                if is_single_chunk:
+                                                    request._stream_consumed = True
+                                                    raw_body = first_msg.get(
+                                                        "body", b""
+                                                    )
+                                                    if not raw_body:
+                                                        body_bytes = b""
+                                                    elif type(raw_body) is bytes:
+                                                        body_bytes = raw_body
+                                                    else:
+                                                        body_bytes = b"".join(
+                                                            (raw_body,)
+                                                        )
+                                                    req_dict["_body"] = body_bytes
+                                            except HTTPException:
+                                                raise
+                                            except Exception as e:
+                                                if (
+                                                    MAX_BODY_SIZE_SCOPE_KEY
+                                                    in request.scope
+                                                    and (
+                                                        error := get_body_limit_error(e)
+                                                    )
+                                                ):
+                                                    raise error from e
+                                                raise HTTPException(
+                                                    status_code=400,
+                                                    detail="There was an error parsing the body",
+                                                ) from e
+                                            if is_single_chunk:
+                                                if body_bytes:
+                                                    try:
+                                                        if not need_all_stacks:
+                                                            if (
+                                                                _CAN_FAST_HEADERS
+                                                                and Request.headers
+                                                                is _DEFAULT_HTTP_CONN_HEADERS
+                                                                and Headers
+                                                                is _DEFAULT_HEADERS
+                                                                and _DEFAULT_HEADERS.__init__
+                                                                is _DEFAULT_HEADERS_INIT
+                                                                and _STARLETTE_REQ_QP_NS.get(
+                                                                    "Headers"
+                                                                )
+                                                                is _DEFAULT_HEADERS
+                                                            ):
+                                                                ct_val = _get_header_value_fast(
+                                                                    request,
+                                                                    _CONTENT_TYPE_HEADER_BYTES,
+                                                                    "content-type",
+                                                                )
+                                                                body_read_without_headers = True
+                                                            else:
+                                                                if (
+                                                                    lazy_stacks_box
+                                                                    is None
+                                                                ):
+                                                                    lazy_stacks_box = [
+                                                                        mw_stack,
+                                                                        request_stack,
+                                                                        function_stack,
+                                                                    ]
+                                                                (
+                                                                    request_stack,
+                                                                    function_stack,
+                                                                ) = _materialize_lazy_stacks(
+                                                                    request,
+                                                                    lazy_stacks_box,
+                                                                    mw_context_name
+                                                                    if manage_mw_astack
+                                                                    else None,
+                                                                    active_started_box,
+                                                                    False,
+                                                                )
+                                                                mw_stack = (
+                                                                    lazy_stacks_box[0]
+                                                                )
+                                                                need_all_stacks = True
+                                                                ct_val = (
+                                                                    request.headers.get(
+                                                                        "content-type"
+                                                                    )
+                                                                )
+                                                        else:
+                                                            ct_val = (
+                                                                request.headers.get(
+                                                                    "content-type"
+                                                                )
+                                                            )
+                                                        should_parse_json = (
+                                                            not self.actual_strict_content_type
+                                                            if not ct_val
+                                                            else (
+                                                                ct_val
+                                                                == "application/json"
+                                                                or _is_json_content_type(
+                                                                    ct_val
+                                                                )
+                                                            )
+                                                        )
+                                                        if should_parse_json:
+                                                            if (
+                                                                _CAN_FAST_PARSE_REQUEST_JSON
+                                                                and type(request)
+                                                                is Request
+                                                                and Request.json
+                                                                is _DEFAULT_STARLETTE_REQUEST_JSON
+                                                                and Request.body
+                                                                is _DEFAULT_STARLETTE_REQUEST_BODY
+                                                                and _STARLETTE_REQUESTS_NS.get(
+                                                                    "json"
+                                                                )
+                                                                is json
+                                                                and "json"
+                                                                not in req_dict
+                                                                and "body"
+                                                                not in req_dict
+                                                            ):
+                                                                if "_json" in req_dict:
+                                                                    body = req_dict[
+                                                                        "_json"
+                                                                    ]
+                                                                else:
+                                                                    body = json.loads(
+                                                                        body_bytes
+                                                                    )
+                                                                    req_dict[
+                                                                        "_json"
+                                                                    ] = body
+                                                            else:
+                                                                if not need_all_stacks:
+                                                                    if (
+                                                                        lazy_stacks_box
+                                                                        is None
+                                                                    ):
+                                                                        lazy_stacks_box = [
+                                                                            mw_stack,
+                                                                            request_stack,
+                                                                            function_stack,
+                                                                        ]
+                                                                    (
+                                                                        request_stack,
+                                                                        function_stack,
+                                                                    ) = _materialize_lazy_stacks(
+                                                                        request,
+                                                                        lazy_stacks_box,
+                                                                        mw_context_name
+                                                                        if manage_mw_astack
+                                                                        else None,
+                                                                        active_started_box,
+                                                                        body_read_without_headers,
+                                                                    )
+                                                                    mw_stack = (
+                                                                        lazy_stacks_box[
+                                                                            0
+                                                                        ]
+                                                                    )
+                                                                    need_all_stacks = (
+                                                                        True
+                                                                    )
+                                                                    body_read_without_headers = False
+                                                                body = (
+                                                                    await request.json()
+                                                                )
+                                                        else:
+                                                            body = body_bytes
+                                                    except json.JSONDecodeError as e:
+                                                        validation_error = RequestValidationError(
+                                                            [
+                                                                {
+                                                                    "type": "json_invalid",
+                                                                    "loc": (
+                                                                        "body",
+                                                                        e.pos,
+                                                                    ),
+                                                                    "msg": "JSON decode error",
+                                                                    "input": {},
+                                                                    "ctx": {
+                                                                        "error": e.msg
+                                                                    },
+                                                                }
+                                                            ],
+                                                            body=e.doc,
+                                                            endpoint_ctx=_get_request_endpoint_context(
+                                                                dependant, request
+                                                            ),
+                                                        )
+                                                        _validation_failed(
+                                                            validation_error
+                                                        )
+                                                        raise validation_error from e
+                                                    except HTTPException:
+                                                        raise
+                                                    except Exception as e:
+                                                        if (
+                                                            MAX_BODY_SIZE_SCOPE_KEY
+                                                            in request.scope
+                                                            and (
+                                                                error
+                                                                := get_body_limit_error(
+                                                                    e
+                                                                )
+                                                            )
+                                                        ):
+                                                            raise error from e
+                                                        raise HTTPException(
+                                                            status_code=400,
+                                                            detail="There was an error parsing the body",
+                                                        ) from e
+                                            else:
+                                                if (
+                                                    not need_all_stacks
+                                                    and lazy_stacks_box is None
+                                                ):
+                                                    lazy_stacks_box = [
+                                                        mw_stack,
+                                                        request_stack,
+                                                        function_stack,
+                                                    ]
+                                                (
+                                                    body,
+                                                    body_read_without_headers,
+                                                    need_all_stacks,
+                                                ) = await self._read_body_slow(
+                                                    request,
+                                                    need_all_stacks,
+                                                    first_msg,
+                                                    lazy_stacks_box,
+                                                    mw_context_name
+                                                    if manage_mw_astack
+                                                    else None,
+                                                    active_started_box,
+                                                )
+                                                if lazy_stacks_box is not None:
+                                                    mw_stack = lazy_stacks_box[0]
+                                                    request_stack = lazy_stacks_box[1]
+                                                    function_stack = lazy_stacks_box[2]
+                                        else:
+                                            if (
+                                                not need_all_stacks
+                                                and lazy_stacks_box is None
+                                            ):
+                                                lazy_stacks_box = [
+                                                    mw_stack,
+                                                    request_stack,
+                                                    function_stack,
+                                                ]
+                                            (
+                                                body,
+                                                body_read_without_headers,
+                                                need_all_stacks,
+                                            ) = await self._read_body_slow(
+                                                request,
+                                                need_all_stacks,
+                                                None,
+                                                lazy_stacks_box,
+                                                mw_context_name
+                                                if manage_mw_astack
+                                                else None,
+                                                active_started_box,
+                                            )
+                                            if lazy_stacks_box is not None:
+                                                mw_stack = lazy_stacks_box[0]
+                                                request_stack = lazy_stacks_box[1]
+                                                function_stack = lazy_stacks_box[2]
+                                        # Re-validate dynamic state after async body read
+                                        # to prevent TOCTOU races across await receive().
+                                        if can_use_fused_plan:
+                                            assert cached_plan is not None
+                                            overrides = (
+                                                dep_overrides_provider.dependency_overrides
+                                                if dep_overrides_provider
+                                                and cached_plan.steps
+                                                else None
+                                            )
+                                            if (
+                                                _telemetry_api._active_telemetry_count
+                                                or solve_dependencies
+                                                is not _DEFAULT_SOLVE_DEPENDENCIES
+                                                or cached_plan.plan_version
+                                                != _dep_models._DEPENDANT_PLAN_VERSION
+                                                or (
+                                                    cached_plan.untracked_lists
+                                                    and not _plan_is_valid(cached_plan)
+                                                )
+                                                or not (
+                                                    overrides is None
+                                                    or (
+                                                        type(overrides) is dict
+                                                        and not overrides
+                                                    )
+                                                )
+                                                or Request.headers
+                                                is not _DEFAULT_HTTP_CONN_HEADERS
+                                                or Request.query_params
+                                                is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+                                                or Request.cookies
+                                                is not _DEFAULT_HTTP_CONN_COOKIES
+                                                or Request.path_params
+                                                is not _DEFAULT_HTTP_CONN_PATH_PARAMS
+                                                or not _CAN_FAST_HEADERS
+                                                or Headers is not _DEFAULT_HEADERS
+                                                or _DEFAULT_HEADERS.__init__
+                                                is not _DEFAULT_HEADERS_INIT
+                                                or _STARLETTE_REQ_QP_NS.get("Headers")
+                                                is not _DEFAULT_HEADERS
+                                                or not _CAN_FAST_QUERY_PARAMS
+                                                or _DEFAULT_QUERY_PARAMS.__init__
+                                                is not _DEFAULT_QUERY_PARAMS_INIT
+                                                or _STARLETTE_REQ_QP_NS.get(
+                                                    "QueryParams"
+                                                )
+                                                is not _DEFAULT_QUERY_PARAMS
+                                            ):
+                                                can_use_fused_plan = False
+                                                if not need_all_stacks:
+                                                    if lazy_stacks_box is None:
+                                                        lazy_stacks_box = [
+                                                            mw_stack,
+                                                            request_stack,
+                                                            function_stack,
+                                                        ]
+                                                    (
+                                                        request_stack,
+                                                        function_stack,
+                                                    ) = _materialize_lazy_stacks(
+                                                        request,
+                                                        lazy_stacks_box,
+                                                        mw_context_name
+                                                        if manage_mw_astack
+                                                        else None,
+                                                        active_started_box,
+                                                        body_read_without_headers,
+                                                    )
+                                                    mw_stack = lazy_stacks_box[0]
+                                                    need_all_stacks = True
+                                                    body_read_without_headers = False
+
+                                    errors: list[Any] = []
+                                    solved_values: dict[str, Any] = {}
+                                    solved_pos_args: Sequence[Any] | None = None
+                                    root_pos_call_fn: types.FunctionType | None = None
+                                    root_pos_expected_code: types.CodeType | None = None
+                                    solved_bg: Any = None
+                                    dep_response: Response | None = None
+                                    solved_result: SolvedDependency | None = None
+                                    pos_or_solved: Any = None
+                                    is_coroutine = self.is_coroutine
+                                    embed_body_fields = self.embed_body_fields
+
+                                    if can_use_fused_plan:
+                                        assert cached_plan is not None
+                                        if not cached_plan.is_empty:
+                                            assert request is not None
+                                            if (
+                                                is_coroutine
+                                                and run_endpoint_function
+                                                is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                                                and (
+                                                    r_pos_plan
+                                                    := cached_plan.root.pos_plan
+                                                )
+                                                is not None
+                                                and r_pos_plan.call_fn is dependant.call
+                                                and r_pos_plan.call_fn.__code__
+                                                is r_pos_plan.expected_code
+                                            ):
+                                                root_pos_call_fn = r_pos_plan.call_fn
+                                                root_pos_expected_code = (
+                                                    r_pos_plan.expected_code
+                                                )
+                                            if cached_plan.is_sync_only:
+                                                if root_pos_call_fn is not None:
+                                                    pos_or_solved = _execute_compiled_plan_sync(
+                                                        plan=cached_plan,
+                                                        request=request,
+                                                        body=body,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        embed_body_fields=embed_body_fields,
+                                                        need_dependency_cache=False,
+                                                        want_pos_args=True,
+                                                    )
+                                                else:
+                                                    solved_result = _execute_compiled_plan_sync(
+                                                        plan=cached_plan,
+                                                        request=request,
+                                                        body=body,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        embed_body_fields=embed_body_fields,
+                                                        need_dependency_cache=False,
+                                                    )
+                                                if (
+                                                    solved_result is None
+                                                    and pos_or_solved is None
+                                                ):
+                                                    overrides = (
+                                                        dep_overrides_provider.dependency_overrides
+                                                        if dep_overrides_provider
+                                                        and cached_plan.steps
+                                                        else None
+                                                    )
+                                                    if (
+                                                        (
+                                                            overrides is None
+                                                            or (
+                                                                type(overrides) is dict
+                                                                and not overrides
+                                                            )
+                                                        )
+                                                        and cached_plan.plan_version
+                                                        == _dep_models._DEPENDANT_PLAN_VERSION
+                                                        and (
+                                                            not cached_plan.untracked_lists
+                                                            or _plan_is_valid(
+                                                                cached_plan
+                                                            )
+                                                        )
+                                                    ):
+                                                        if not need_all_stacks:
+                                                            if lazy_stacks_box is None:
+                                                                lazy_stacks_box = [
+                                                                    mw_stack,
+                                                                    request_stack,
+                                                                    function_stack,
+                                                                ]
+                                                        if root_pos_call_fn is not None:
+                                                            pos_or_solved = await _execute_compiled_plan(
+                                                                plan=cached_plan,
+                                                                dependant=dependant,
+                                                                request=request,
+                                                                body=body,
+                                                                background_tasks=None,
+                                                                response=None,
+                                                                overrides=overrides,
+                                                                dependency_overrides_provider=dep_overrides_provider,
+                                                                request_astack=request_stack,
+                                                                function_astack=function_stack,
+                                                                embed_body_fields=embed_body_fields,
+                                                                uses_scopes_cache=None,
+                                                                need_dependency_cache=False,
+                                                                want_pos_args=True,
+                                                                lazy_stacks_box=lazy_stacks_box,
+                                                                lazy_mw_context_name=(
+                                                                    mw_context_name
+                                                                    if manage_mw_astack
+                                                                    else None
+                                                                ),
+                                                                lazy_started_box=active_started_box,
+                                                                lazy_body_no_headers=body_read_without_headers,
+                                                            )
+                                                        else:
+                                                            solved_result = await _execute_compiled_plan(
+                                                                plan=cached_plan,
+                                                                dependant=dependant,
+                                                                request=request,
+                                                                body=body,
+                                                                background_tasks=None,
+                                                                response=None,
+                                                                overrides=overrides,
+                                                                dependency_overrides_provider=dep_overrides_provider,
+                                                                request_astack=request_stack,
+                                                                function_astack=function_stack,
+                                                                embed_body_fields=embed_body_fields,
+                                                                uses_scopes_cache=None,
+                                                                need_dependency_cache=False,
+                                                                lazy_stacks_box=lazy_stacks_box,
+                                                                lazy_mw_context_name=(
+                                                                    mw_context_name
+                                                                    if manage_mw_astack
+                                                                    else None
+                                                                ),
+                                                                lazy_started_box=active_started_box,
+                                                                lazy_body_no_headers=body_read_without_headers,
+                                                            )
+                                                    else:
+                                                        if not need_all_stacks:
+                                                            if lazy_stacks_box is None:
+                                                                lazy_stacks_box = [
+                                                                    mw_stack,
+                                                                    request_stack,
+                                                                    function_stack,
+                                                                ]
+                                                            (
+                                                                request_stack,
+                                                                function_stack,
+                                                            ) = _materialize_lazy_stacks(
+                                                                request,
+                                                                lazy_stacks_box,
+                                                                mw_context_name
+                                                                if manage_mw_astack
+                                                                else None,
+                                                                active_started_box,
+                                                                body_read_without_headers,
+                                                            )
+                                                            mw_stack = lazy_stacks_box[
+                                                                0
+                                                            ]
+                                                        assert request_stack is not None
+                                                        solved_result = await solve_dependencies(
+                                                            request=request,
+                                                            dependant=dependant,
+                                                            body=body,
+                                                            dependency_overrides_provider=dep_overrides_provider,
+                                                            async_exit_stack=request_stack,
+                                                            embed_body_fields=embed_body_fields,
+                                                        )
+                                            else:
+                                                if not need_all_stacks:
+                                                    if lazy_stacks_box is None:
+                                                        lazy_stacks_box = [
+                                                            mw_stack,
+                                                            request_stack,
+                                                            function_stack,
+                                                        ]
+                                                if root_pos_call_fn is not None:
+                                                    pos_or_solved = await _execute_compiled_plan(
+                                                        plan=cached_plan,
+                                                        dependant=dependant,
+                                                        request=request,
+                                                        body=body,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        request_astack=request_stack,
+                                                        function_astack=function_stack,
+                                                        embed_body_fields=embed_body_fields,
+                                                        uses_scopes_cache=None,
+                                                        need_dependency_cache=False,
+                                                        want_pos_args=True,
+                                                        lazy_stacks_box=lazy_stacks_box,
+                                                        lazy_mw_context_name=(
+                                                            mw_context_name
+                                                            if manage_mw_astack
+                                                            else None
+                                                        ),
+                                                        lazy_started_box=active_started_box,
+                                                        lazy_body_no_headers=body_read_without_headers,
+                                                    )
+                                                else:
+                                                    solved_result = await _execute_compiled_plan(
+                                                        plan=cached_plan,
+                                                        dependant=dependant,
+                                                        request=request,
+                                                        body=body,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        request_astack=request_stack,
+                                                        function_astack=function_stack,
+                                                        embed_body_fields=embed_body_fields,
+                                                        uses_scopes_cache=None,
+                                                        need_dependency_cache=False,
+                                                        lazy_stacks_box=lazy_stacks_box,
+                                                        lazy_mw_context_name=(
+                                                            mw_context_name
+                                                            if manage_mw_astack
+                                                            else None
+                                                        ),
+                                                        lazy_started_box=active_started_box,
+                                                        lazy_body_no_headers=body_read_without_headers,
+                                                    )
+                                    else:
+                                        assert request is not None
+                                        assert request_stack is not None
+                                        if _telemetry_api._active_telemetry_count:
+                                            tel_data = get_telemetry_data()
+                                            if tel_data is not None:
+                                                tel_data.request = request
+                                                tel_data.body = (
+                                                    None if body is Undefined else body
+                                                )
+                                            with _operation(
+                                                name="dependencies",
+                                                function=dependant.call,
+                                            ):
+                                                solved_result = await solve_dependencies(
+                                                    request=request,
+                                                    dependant=dependant,
+                                                    body=body,
+                                                    dependency_overrides_provider=dep_overrides_provider,
+                                                    async_exit_stack=request_stack,
+                                                    embed_body_fields=embed_body_fields,
+                                                )
+                                                if tel_data is not None:
+                                                    tel_data.values = (
+                                                        solved_result.values
+                                                    )
+                                                    tel_data.errors = (
+                                                        solved_result.errors
+                                                    )
+                                        else:
+                                            solved_result = await solve_dependencies(
+                                                request=request,
+                                                dependant=dependant,
+                                                body=body,
+                                                dependency_overrides_provider=dep_overrides_provider,
+                                                async_exit_stack=request_stack,
+                                                embed_body_fields=embed_body_fields,
+                                            )
+
+                                    if pos_or_solved is not None:
+                                        if isinstance(pos_or_solved, tuple):
+                                            (
+                                                solved_pos_args,
+                                                _,
+                                                solved_bg,
+                                                dep_response,
+                                            ) = pos_or_solved
+                                        else:
+                                            solved_result = pos_or_solved
+                                    if solved_result is not None:
+                                        solved_values = solved_result.values
+                                        errors = solved_result.errors
+                                        solved_bg = solved_result.background_tasks
+                                        dep_response = solved_result._response
+                                    assert dependant.call
+                                    if errors:
+                                        if request is None:
+                                            request = _create_request_obj(
+                                                scope,
+                                                receive,
+                                                req_send,
+                                                can_fast_create_req,
+                                            )
+                                        validation_error = RequestValidationError(
+                                            errors,
+                                            body=None if body is Undefined else body,
+                                            endpoint_ctx=_get_request_endpoint_context(
+                                                dependant, request
+                                            ),
+                                        )
+                                        _validation_failed(validation_error)
+                                        raise validation_error
+
+                                    # Invoke endpoint
+                                    if (
+                                        solved_pos_args is not None
+                                        and root_pos_call_fn is not None
+                                        and not _telemetry_api._active_telemetry_count
+                                        and run_endpoint_function
+                                        is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                                        and root_pos_call_fn is dependant.call
+                                        and root_pos_call_fn.__code__
+                                        is root_pos_expected_code
+                                    ):
+                                        n_rpa = len(solved_pos_args)
+                                        if n_rpa == 2:
+                                            raw_response = await root_pos_call_fn(
+                                                solved_pos_args[0], solved_pos_args[1]
+                                            )
+                                        elif n_rpa == 3:
+                                            raw_response = await root_pos_call_fn(
+                                                solved_pos_args[0],
+                                                solved_pos_args[1],
+                                                solved_pos_args[2],
+                                            )
+                                        elif n_rpa == 1:
+                                            raw_response = await root_pos_call_fn(
+                                                solved_pos_args[0]
+                                            )
+                                        elif n_rpa == 4:
+                                            raw_response = await root_pos_call_fn(
+                                                solved_pos_args[0],
+                                                solved_pos_args[1],
+                                                solved_pos_args[2],
+                                                solved_pos_args[3],
+                                            )
+                                        elif n_rpa == 0:
+                                            raw_response = await root_pos_call_fn()
+                                        else:
+                                            raw_response = await root_pos_call_fn(
+                                                *solved_pos_args
+                                            )
+                                    else:
+                                        if (
+                                            solved_pos_args is not None
+                                            and root_pos_expected_code is not None
+                                        ):
+                                            solved_values = dict(
+                                                zip(
+                                                    root_pos_expected_code.co_varnames[
+                                                        : len(solved_pos_args)
+                                                    ],
+                                                    solved_pos_args,
+                                                    strict=True,
+                                                )
+                                            )
+                                        if (
+                                            is_coroutine
+                                            and not _telemetry_api._active_telemetry_count
+                                            and run_endpoint_function
+                                            is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                                        ):
+                                            raw_response = (
+                                                await dependant.call(**solved_values)
+                                                if solved_values
+                                                else await dependant.call()
+                                            )
+                                        else:
+                                            raw_response = await run_endpoint_function(
+                                                dependant=dependant,
+                                                values=solved_values,
+                                                is_coroutine=is_coroutine,
+                                            )
+
+                                    if isinstance(raw_response, Response):
+                                        if raw_response.background is None:
+                                            raw_response.background = solved_bg
+                                        response = raw_response
+                                    elif (
+                                        dep_response is None
+                                        and is_coroutine
+                                        and self.skip_static_body_allowed_check
+                                        and not _telemetry_api._active_telemetry_count
+                                        and serialize_response
+                                        is _DEFAULT_SERIALIZE_RESPONSE
+                                    ):
+                                        response_field = self.response_field
+                                        fast_bytes: bytes | None = None
+                                        tried_fast_unannotated = False
+                                        if (
+                                            response_field is None
+                                            and _CAN_FAST_UNANNOTATED_JSON_RESPONSE
+                                            and jsonable_encoder
+                                            is _DEFAULT_JSONABLE_ENCODER
+                                            and self.actual_response_class
+                                            is _DEFAULT_JSON_RESPONSE
+                                            and JSONResponse is _DEFAULT_JSON_RESPONSE
+                                            and JSONResponse.__new__ is object.__new__
+                                            and Response.__init__
+                                            is _DEFAULT_RESPONSE_INIT
+                                            and JSONResponse.__init__
+                                            is _DEFAULT_JSON_RESPONSE_INIT
+                                            and JSONResponse.render
+                                            is _DEFAULT_JSON_RESPONSE_RENDER
+                                            and JSONResponse.init_headers
+                                            is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                            and JSONResponse.__call__
+                                            is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                            and JSONResponse.media_type
+                                            == "application/json"
+                                            and JSONResponse.charset == "utf-8"
+                                            and _STARLETTE_RESPONSES_NS.get("json")
+                                            is json
+                                            and json.dumps is _DEFAULT_JSON_DUMPS
+                                            and json.JSONEncoder
+                                            is _DEFAULT_JSON_ENCODER
+                                            and json.JSONEncoder.__new__
+                                            is object.__new__
+                                            and json.JSONEncoder.__init__
+                                            is _DEFAULT_JSON_ENCODER_INIT
+                                            and json.JSONEncoder.encode
+                                            is _DEFAULT_JSON_ENCODER_ENCODE
+                                            and json.JSONEncoder.iterencode
+                                            is _DEFAULT_JSON_ENCODER_ITERENCODE
+                                            and json.JSONEncoder.default
+                                            is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+                                            and _JSON_ENCODER_NS.get("c_make_encoder")
+                                            is _DEFAULT_C_MAKE_ENCODER
+                                            and _JSON_ENCODER_NS.get(
+                                                "encode_basestring"
+                                            )
+                                            is _DEFAULT_ENCODE_BASESTRING
+                                        ):
+                                            tried_fast_unannotated = True
+                                            fast_bytes = (
+                                                _try_serialize_unannotated_json_bytes(
+                                                    raw_response
+                                                )
+                                            )
+                                        elif (
+                                            response_field is not None
+                                            and self.use_dump_json
+                                            and _CAN_FAST_STREAM_ITEM_FIELD
+                                            and _CAN_FAST_STARLETTE_RESPONSE
+                                            and Response is _DEFAULT_STARLETTE_RESPONSE
+                                            and Response.__new__ is object.__new__
+                                            and Response.__init__
+                                            is _DEFAULT_RESPONSE_INIT
+                                            and Response.render
+                                            is _DEFAULT_STARLETTE_RESPONSE_RENDER
+                                            and Response.init_headers
+                                            is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                            and Response.__call__
+                                            is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                            and type(response_field) is ModelField
+                                            and ModelField.validate
+                                            is _DEFAULT_MODEL_FIELD_VALIDATE
+                                            and ModelField.serialize_json
+                                            is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
+                                            and "validate"
+                                            not in response_field.__dict__
+                                            and "serialize_json"
+                                            not in response_field.__dict__
+                                            and type(response_field._type_adapter)
+                                            is TypeAdapter
+                                            and TypeAdapter.validate_python
+                                            is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                                            and TypeAdapter.dump_json
+                                            is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
+                                            and "validate_python"
+                                            not in response_field._type_adapter.__dict__
+                                            and "dump_json"
+                                            not in response_field._type_adapter.__dict__
+                                        ):
+                                            ta = response_field._type_adapter
+                                            resp_errors: list[dict[str, Any]] | None = (
+                                                None
+                                            )
+                                            try:
+                                                validated_resp = (
+                                                    ta.validator.validate_python(
+                                                        raw_response,
+                                                        from_attributes=True,
+                                                    )
+                                                )
+                                            except ValidationError as exc:
+                                                resp_errors = (
+                                                    _regenerate_error_with_loc(
+                                                        errors=exc.errors(
+                                                            include_url=False
+                                                        ),
+                                                        loc_prefix=_RESPONSE_LOC,
+                                                    )
+                                                )
+                                            if resp_errors is not None:
+                                                if request is None:
+                                                    request = _create_request_obj(
+                                                        scope,
+                                                        receive,
+                                                        req_send,
+                                                        can_fast_create_req,
+                                                    )
+                                                raise ResponseValidationError(
+                                                    errors=resp_errors,
+                                                    body=raw_response,
+                                                    endpoint_ctx=_get_request_endpoint_context(
+                                                        dependant, request
+                                                    ),
+                                                )
+                                            fast_bytes = ta.serializer.to_json(
+                                                validated_resp,
+                                                include=self.response_model_include,
+                                                exclude=self.response_model_exclude,
+                                                by_alias=self.response_model_by_alias,
+                                                exclude_unset=self.response_model_exclude_unset,
+                                                exclude_defaults=self.response_model_exclude_defaults,
+                                                exclude_none=self.response_model_exclude_none,
+                                            )
+                                        if fast_bytes is not None:
+                                            has_fast_inline = True
+                                            fast_inline_status = (
+                                                self.default_status_code
+                                                if self.default_status_code is not None
+                                                else 200
+                                            )
+                                            fast_inline_headers = [
+                                                (
+                                                    b"content-length",
+                                                    str(len(fast_bytes)).encode(
+                                                        "latin-1"
+                                                    ),
+                                                ),
+                                                (b"content-type", b"application/json"),
+                                            ]
+                                            fast_inline_body = fast_bytes
+                                            fast_inline_bg = solved_bg
+                                        else:
+                                            (
+                                                response,
+                                                has_fast_inline,
+                                                fast_inline_status,
+                                                fast_inline_headers,
+                                                fast_inline_body,
+                                                fast_inline_bg,
+                                            ) = await self._serialize_and_build_slow(
+                                                raw_response,
+                                                request,
+                                                dep_response,
+                                                solved_bg,
+                                                scope,
+                                                receive,
+                                                req_send,
+                                                can_fast_create_req,
+                                                tried_fast_unannotated,
+                                            )
+                                    else:
+                                        (
+                                            response,
+                                            has_fast_inline,
+                                            fast_inline_status,
+                                            fast_inline_headers,
+                                            fast_inline_body,
+                                            fast_inline_bg,
+                                        ) = await self._serialize_and_build_slow(
+                                            raw_response,
+                                            request,
+                                            dep_response,
+                                            solved_bg,
+                                            scope,
+                                            receive,
+                                            req_send,
+                                            can_fast_create_req,
+                                        )
+                            except BaseException as exc:
+                                if lazy_stacks_box is not None:
+                                    if function_stack is None:
+                                        function_stack = lazy_stacks_box[2]
+                                    if request_stack is None:
+                                        request_stack = lazy_stacks_box[1]
+                                    if mw_stack is None:
+                                        mw_stack = lazy_stacks_box[0]
+                                if function_stack is not None:
+                                    try:
+                                        fn_has_callbacks = bool(
+                                            function_stack.__dict__["_exit_callbacks"]
+                                        )
+                                    except KeyError:
+                                        fn_has_callbacks = True
+                                    if fn_has_callbacks:
+                                        if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            function_stack,
+                                            type(exc),
+                                            exc,
+                                            exc.__traceback__,
+                                        ):
+                                            raise
+                                    else:
+                                        raise
+                                else:
+                                    raise
+                            else:
+                                if lazy_stacks_box is not None:
+                                    if function_stack is None:
+                                        function_stack = lazy_stacks_box[2]
+                                    if request_stack is None:
+                                        request_stack = lazy_stacks_box[1]
+                                    if mw_stack is None:
+                                        mw_stack = lazy_stacks_box[0]
+                                if function_stack is not None:
+                                    try:
+                                        fn_callbacks = function_stack.__dict__[
+                                            "_exit_callbacks"
+                                        ]
+                                    except KeyError:
+                                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            function_stack, None, None, None
+                                        )
+                                    else:
+                                        if fn_callbacks:
+                                            await _exit_astack_normal_nonempty(
+                                                function_stack, fn_callbacks
+                                            )
+                        finally:
+                            if (
+                                function_stack is not None
+                                or previous_function_astack is not _SCOPE_MISSING
+                            ):
+                                if previous_function_astack is _SCOPE_MISSING:
+                                    scope.pop("fastapi_function_astack", None)
+                                else:
+                                    scope["fastapi_function_astack"] = (
+                                        previous_function_astack
+                                    )
+
+                        if has_fast_inline:
+                            active_started_box[0] = True
+                            await send(
+                                {
+                                    "type": "http.response.start",
+                                    "status": fast_inline_status,
+                                    "headers": fast_inline_headers,
+                                }
+                            )
+                            await send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": fast_inline_body,
+                                }
+                            )
+                            if fast_inline_bg is not None:
+                                await fast_inline_bg()
+                            response_awaited = True
+                        elif response is not _SCOPE_MISSING:
+                            resp_type = type(response)
+                            if (
+                                (
+                                    resp_type is _DEFAULT_STARLETTE_RESPONSE
+                                    or resp_type is _DEFAULT_JSON_RESPONSE
+                                    or resp_type is _DEFAULT_PLAIN_TEXT_RESPONSE
+                                    or resp_type is _DEFAULT_HTML_RESPONSE
+                                )
+                                and resp_type.__call__
+                                is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                and "__call__" not in response.__dict__
+                            ):
+                                active_started_box[0] = True
+                                await send(
+                                    {
+                                        "type": "http.response.start",
+                                        "status": response.status_code,
+                                        "headers": response.raw_headers,
+                                    }
+                                )
+                                await send(
+                                    {
+                                        "type": "http.response.body",
+                                        "body": response.body,
+                                    }
+                                )
+                                bg = response.background
+                                if bg is not None:
+                                    await bg()
+                            elif (
+                                _CAN_FAST_STREAMING_RESPONSE_CALL
+                                and (
+                                    resp_type is _DEFAULT_STREAMING_RESPONSE
+                                    or resp_type is _DEFAULT_EVENT_SOURCE_RESPONSE
+                                )
+                                and resp_type.__call__
+                                is _DEFAULT_STREAMING_RESPONSE_CALL
+                                and resp_type.stream_response
+                                is _DEFAULT_STREAMING_RESPONSE_STREAM
+                                and resp_type.listen_for_disconnect
+                                is _DEFAULT_STREAMING_RESPONSE_LISTEN
+                                and "__call__" not in response.__dict__
+                                and "stream_response" not in response.__dict__
+                                and "listen_for_disconnect" not in response.__dict__
+                                and _STARLETTE_RESPONSES_NS.get(
+                                    "create_collapsing_task_group"
+                                )
+                                is _DEFAULT_CREATE_COLLAPSING_TG
+                                and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
+                                is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
+                                and anyio.create_task_group
+                                is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+                                and _STARLETTE_UTILS_NS.get("anyio") is anyio
+                            ):
+                                if not await _fast_stream_response_http(
+                                    cast(StreamingResponse, response),
+                                    scope,
+                                    receive,
+                                    send,
+                                    active_started_box,
+                                    request_stack,
+                                ):
+                                    if manage_mw_astack and mw_stack is None:
+                                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                        scope[mw_context_name] = mw_stack
+                                    if request_stack is None:
+                                        request_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                        scope["fastapi_inner_astack"] = request_stack
+                                    ts_stream = _FusedTrackedSend(
+                                        send, active_started_box
+                                    )
+                                    if request is not None:
+                                        request._send = ts_stream
+                                    await response(scope, receive, ts_stream)
+                            else:
+                                if manage_mw_astack and mw_stack is None:
+                                    mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                    scope[mw_context_name] = mw_stack
+                                if request_stack is None:
+                                    request_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                    scope["fastapi_inner_astack"] = request_stack
+                                ts_resp = _FusedTrackedSend(send, active_started_box)
+                                if request is not None:
+                                    request._send = ts_resp
+                                await response(scope, receive, ts_resp)
+                            response_awaited = True
+                    except BaseException as exc:
+                        if request_stack is None and lazy_stacks_box is not None:
+                            request_stack = lazy_stacks_box[1]
+                        if request_stack is not None:
+                            try:
+                                req_has_callbacks = bool(
+                                    request_stack.__dict__["_exit_callbacks"]
+                                )
+                            except KeyError:
+                                req_has_callbacks = True
+                            if req_has_callbacks:
+                                if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    request_stack,
+                                    type(exc),
+                                    exc,
+                                    exc.__traceback__,
+                                ):
+                                    raise
+                            else:
+                                raise
+                        else:
+                            raise
+                    else:
+                        if request_stack is None and lazy_stacks_box is not None:
+                            request_stack = lazy_stacks_box[1]
+                        if request_stack is not None:
+                            try:
+                                req_callbacks = request_stack.__dict__[
+                                    "_exit_callbacks"
+                                ]
+                            except KeyError:
+                                await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    request_stack, None, None, None
+                                )
+                            else:
+                                if req_callbacks:
+                                    if (
+                                        type(req_callbacks) is deque
+                                        and len(req_callbacks) == 1
+                                        and not req_callbacks[0][0]
+                                        and type(req_cb := req_callbacks[0][1])
+                                        is types.MethodType
+                                        and req_cb.__func__
+                                        is _DirectAsyncGenBatch.__aexit__
+                                        and type(req_batch := req_cb.__self__)
+                                        is _DirectAsyncGenBatch
+                                        and _GET_CURRENT_EXCEPTION() is None
+                                    ):
+                                        req_callbacks.pop()
+                                        req_batch_exc: BaseException | None = None
+                                        try:
+                                            await req_batch._aexit_fast_no_exc()
+                                        except BaseException as exc:
+                                            req_batch_exc = exc
+                                        if req_batch_exc is not None:
+                                            try:
+                                                if request_stack.__dict__.get(
+                                                    "_exit_callbacks",
+                                                    _SCOPE_MISSING,
+                                                ):
+                                                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                        request_stack,
+                                                        type(req_batch_exc),
+                                                        req_batch_exc,
+                                                        req_batch_exc.__traceback__,
+                                                    ):
+                                                        raise req_batch_exc
+                                                else:
+                                                    raise req_batch_exc
+                                            finally:
+                                                req_batch_exc = None
+                                        elif request_stack.__dict__.get(
+                                            "_exit_callbacks",
+                                            _SCOPE_MISSING,
+                                        ):
+                                            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                request_stack, None, None, None
+                                            )
+                                    else:
+                                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            request_stack, None, None, None
+                                        )
+                    if not response_awaited:
+                        raise FastAPIError(
+                            "Response not awaited. There's a high chance that the "
+                            "application code is raising an exception and a dependency with yield "
+                            "has a block with a bare except, or a block with except Exception, "
+                            "and is not raising the exception again. Read more about it in the "
+                            "docs: https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#dependencies-with-yield-and-except"
+                        )
+                finally:
+                    if (
+                        request_stack is not None
+                        or previous_inner_astack is not _SCOPE_MISSING
+                    ):
+                        if previous_inner_astack is _SCOPE_MISSING:
+                            scope.pop("fastapi_inner_astack", None)
+                        else:
+                            scope["fastapi_inner_astack"] = previous_inner_astack
+            except Exception as exc:
+                handler = None
+                if status_handlers is not None and isinstance(exc, HTTPException):
+                    handler = status_handlers.get(exc.status_code)
+                if handler is None and exception_handlers is not None:
+                    handler = lookup_exc_handler(exception_handlers, exc)
+                if handler is None:
+                    raise exc
+                if manage_mw_astack and mw_stack is None:
+                    if lazy_stacks_box is not None:
+                        mw_stack = lazy_stacks_box[0]
+                    if mw_stack is None:
+                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope[mw_context_name] = mw_stack
+                await self._handle_matched_exception(
+                    exc,
+                    handler,
+                    scope,
+                    receive,
+                    send,
+                    request,
+                    active_started_box,
+                    can_fast_create_req,
+                    body_read_without_headers,
+                )
+        except BaseException as mw_exc:
+            if manage_mw_astack and mw_stack is None and lazy_stacks_box is not None:
+                mw_stack = lazy_stacks_box[0]
+            if mw_stack is not None:
+                try:
+                    mw_has_callbacks = bool(mw_stack.__dict__["_exit_callbacks"])
+                except KeyError:
+                    mw_has_callbacks = True
+                if mw_has_callbacks:
+                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                        mw_stack,
+                        type(mw_exc),
+                        mw_exc,
+                        mw_exc.__traceback__,
+                    ):
+                        raise
+                else:
+                    raise
+            else:
+                raise
+        else:
+            if manage_mw_astack and mw_stack is None and lazy_stacks_box is not None:
+                mw_stack = lazy_stacks_box[0]
+            if mw_stack is not None:
+                try:
+                    mw_callbacks = mw_stack.__dict__["_exit_callbacks"]
+                except KeyError:
+                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(mw_stack, None, None, None)
+                else:
+                    if mw_callbacks:
+                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                            mw_stack, None, None, None
+                        )
+        finally:
+            if manage_mw_astack and (
+                mw_stack is not None or previous_mw_astack is not _SCOPE_MISSING
+            ):
+                if previous_mw_astack is _SCOPE_MISSING:
+                    scope.pop(mw_context_name, None)
+                else:
+                    scope[mw_context_name] = previous_mw_astack
+
+
 def _build_default_api_route_app(route: "APIRoute") -> ASGIApp:
     target = cast(_APIRouteLike, route)
     effective_context = _effective_route_context_var.get()
     if effective_context is not None and effective_context.original_route is route:
         target = cast(_APIRouteLike, effective_context)
+    if route.max_body_size is None:
+        return _FusedAPIRouteApp(
+            dependant=target.dependant,
+            body_field=target.body_field,
+            status_code=target.status_code,
+            response_class=target.response_class,
+            response_field=target.response_field,
+            response_model_include=target.response_model_include,
+            response_model_exclude=target.response_model_exclude,
+            response_model_by_alias=target.response_model_by_alias,
+            response_model_exclude_unset=target.response_model_exclude_unset,
+            response_model_exclude_defaults=target.response_model_exclude_defaults,
+            response_model_exclude_none=target.response_model_exclude_none,
+            dependency_overrides_provider=target.dependency_overrides_provider,
+            embed_body_fields=target._embed_body_fields,
+            strict_content_type=target.strict_content_type,
+            form_limits=route.form_limits,
+            stream_item_field=target.stream_item_field,
+            is_json_stream=target.is_json_stream,
+        ).__call__
     handler = _DEFAULT_GET_REQUEST_HANDLER(
         dependant=target.dependant,
         body_field=target.body_field,
@@ -6901,14 +9249,45 @@ class _EffectiveRouteContext:
                 return self._app
             # Build once per inclusion context, just as APIRoute does for direct routes.
             # Integrations may wrap dependant.call while constructing the handler.
-            token = _effective_route_context_var.set(self)
-            try:
-                built_app = wrap_app_with_body_limit(
-                    request_response(self.original_route.get_route_handler()),
-                    self.max_body_size,
-                )
-            finally:
-                _effective_route_context_var.reset(token)
+            orig = self.original_route
+            if (
+                type(orig) is APIRoute
+                and "get_route_handler" not in orig.__dict__
+                and APIRoute.get_route_handler is _DEFAULT_API_ROUTE_GET_ROUTE_HANDLER
+                and get_request_handler is _DEFAULT_GET_REQUEST_HANDLER
+                and request_response is _DEFAULT_REQUEST_RESPONSE
+                and wrap_app_with_body_limit is _DEFAULT_WRAP_APP_WITH_BODY_LIMIT
+                and self.max_body_size is None
+                and self.dependant is not None
+            ):
+                built_app: ASGIApp = _FusedAPIRouteApp(
+                    dependant=self.dependant,
+                    body_field=self.body_field,
+                    status_code=self.status_code,
+                    response_class=self.response_class,
+                    response_field=self.response_field,
+                    response_model_include=self.response_model_include,
+                    response_model_exclude=self.response_model_exclude,
+                    response_model_by_alias=self.response_model_by_alias,
+                    response_model_exclude_unset=self.response_model_exclude_unset,
+                    response_model_exclude_defaults=self.response_model_exclude_defaults,
+                    response_model_exclude_none=self.response_model_exclude_none,
+                    dependency_overrides_provider=self.dependency_overrides_provider,
+                    embed_body_fields=self._embed_body_fields,
+                    strict_content_type=self.strict_content_type,
+                    form_limits=orig.form_limits,
+                    stream_item_field=self.stream_item_field,
+                    is_json_stream=self.is_json_stream,
+                ).__call__
+            else:
+                token = _effective_route_context_var.set(self)
+                try:
+                    built_app = wrap_app_with_body_limit(
+                        request_response(self.original_route.get_route_handler()),
+                        self.max_body_size,
+                    )
+                finally:
+                    _effective_route_context_var.reset(token)
             self._app = built_app
             return built_app
 
@@ -9881,7 +12260,398 @@ class APIRouter(routing.Router):
         )
         self._mark_routes_changed()
 
+    def _resolve_direct_http(self, scope: Scope) -> ASGIApp | None:
+        if (
+            type(self) is not APIRouter
+            or APIRouter.routes is not _DEFAULT_API_ROUTER_ROUTES
+            or APIRoute.matches is not _DEFAULT_API_ROUTE_MATCHES
+            or routing.Route.matches is not _DEFAULT_STARLETTE_ROUTE_MATCHES
+            or APIRoute.handle is not _DEFAULT_API_ROUTE_HANDLE
+            or get_route_path is not _DEFAULT_GET_ROUTE_PATH
+        ):
+            return None
+        fastapi_scope_val = scope.get(_FASTAPI_SCOPE_KEY)
+        if (
+            isinstance(fastapi_scope_val, dict)
+            and fastapi_scope_val.get(_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY) is not None
+        ):
+            return None
+        routes = self._routes
+        cached_state = self._app_dispatch_state
+        if (
+            cached_state is not None
+            and cached_state.routes_obj is routes
+            and cached_state.version == self._routes_version
+            and cached_state.mutation_version == _route_mutation_version
+            and (
+                not cached_state.has_flattened_included
+                or cached_state.global_version == _global_routes_version
+            )
+        ):
+            guards = cached_state.starlette_route_guards
+            if not guards:
+                state: _AppDispatchState | None = cached_state
+            else:
+                for sr, built_rx in guards:
+                    if sr.path_regex is not built_rx or "matches" in sr.__dict__:
+                        state = self._get_app_dispatch_state(routes)
+                        break
+                else:
+                    state = cached_state
+        else:
+            state = self._get_app_dispatch_state(routes)
+        if state is None:
+            return None
+        if state.has_flattened_included and not (
+            APIRouter.matches is _DEFAULT_API_ROUTER_MATCHES
+            and APIRouter.handle is _DEFAULT_API_ROUTER_HANDLE
+            and APIWebSocketRoute.matches is _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES
+            and routing.WebSocketRoute.matches
+            is _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
+        ):
+            return None
+        if "path" not in scope or "method" not in scope:
+            return None
+        if (
+            _CAN_FAST_GET_ROUTE_PATH
+            and get_route_path is _DEFAULT_GET_ROUTE_PATH
+            and not ("root_path" in scope and scope["root_path"])
+        ):
+            route_path: str = scope["path"]
+        else:
+            if "router" not in scope:
+                scope["router"] = self
+            route_path = get_route_path(scope)
+        method: str = scope["method"]
+
+        direct = state.direct_static_http.get((route_path, method))
+        if direct is not None:
+            (
+                direct_target,
+                direct_is_api,
+                direct_built_regex,
+                direct_priors,
+            ) = direct
+            direct_ok = True
+            if direct_priors:
+                for prior_target in direct_priors:
+                    if isinstance(prior_target, _FlattenedIncludedEntry):
+                        if "matches" in prior_target.original_route.__dict__:
+                            direct_ok = False
+                            break
+                        prior_methods: set[str] | None = (
+                            prior_target.effective_context.methods
+                        )
+                    else:
+                        if "matches" in prior_target.__dict__:
+                            direct_ok = False
+                            break
+                        prior_methods = prior_target.methods
+                    if not prior_methods or method in prior_methods:
+                        direct_ok = False
+                        break
+            if direct_ok:
+                if isinstance(direct_target, _FlattenedIncludedEntry):
+                    flat_entry = direct_target
+                    orig_route = flat_entry.original_route
+                    eff_ctx = flat_entry.effective_context
+                    flat_methods = eff_ctx.methods
+                    if (
+                        type(orig_route) is APIRoute
+                        and "matches" not in orig_route.__dict__
+                        and "handle" not in orig_route.__dict__
+                        and flat_methods
+                        and method in flat_methods
+                    ):
+                        eff_app = eff_ctx._app
+                        if eff_app is None:
+                            if "router" not in scope:
+                                scope["router"] = self
+                            eff_app = eff_ctx.app
+                        if eff_app is not None:
+                            if self.form_limits:
+                                _apply_router_form_limits(scope, self.form_limits)
+                            if "router" not in scope:
+                                scope["router"] = self
+                            if flat_entry.form_limits_chain:
+                                for lim in flat_entry.form_limits_chain:
+                                    _apply_router_form_limits(scope, lim)
+                            existing_params = (
+                                scope["path_params"] if "path_params" in scope else None
+                            )
+                            scope["endpoint"] = eff_ctx.endpoint
+                            scope["path_params"] = (
+                                dict(existing_params) if existing_params else {}
+                            )
+                            scope["route"] = orig_route
+                            if (
+                                "fastapi.telemetry" in scope
+                                and scope["fastapi.telemetry"] is not None
+                            ):
+                                _route_selected(
+                                    scope=scope,
+                                    path=getattr(
+                                        eff_ctx.starlette_route,
+                                        "path_format",
+                                        None,
+                                    )
+                                    or eff_ctx.path_format,
+                                    mount=False,
+                                )
+                            cur_fastapi_scope: Any = (
+                                scope[_FASTAPI_SCOPE_KEY]
+                                if _FASTAPI_SCOPE_KEY in scope
+                                else _SCOPE_MISSING
+                            )
+                            if type(cur_fastapi_scope) is dict:
+                                cur_fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
+                                    flat_entry.owner_router
+                                )
+                                cur_fastapi_scope[
+                                    _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                                ] = eff_ctx
+                            elif cur_fastapi_scope is _SCOPE_MISSING:
+                                scope[_FASTAPI_SCOPE_KEY] = {
+                                    _FASTAPI_INCLUDED_ROUTER_KEY: (
+                                        flat_entry.owner_router
+                                    ),
+                                    _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: eff_ctx,
+                                }
+                            else:
+                                fastapi_scope = _get_fastapi_scope(scope)
+                                fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
+                                    flat_entry.owner_router
+                                )
+                                fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = (
+                                    eff_ctx
+                                )
+                            return eff_app
+                else:
+                    top_route = direct_target
+                    top_methods = top_route.methods
+                    if (
+                        direct_is_api
+                        and type(top_route) is APIRoute
+                        and routing.Route.handle is _DEFAULT_STARLETTE_ROUTE_HANDLE
+                        and "matches" not in top_route.__dict__
+                        and "handle" not in top_route.__dict__
+                        and top_route.path_regex is direct_built_regex
+                        and top_methods
+                        and method in top_methods
+                    ):
+                        if "router" not in scope:
+                            scope["router"] = self
+                        top_app = top_route.app
+                        if self.form_limits:
+                            _apply_router_form_limits(scope, self.form_limits)
+                        existing_params = (
+                            scope["path_params"] if "path_params" in scope else None
+                        )
+                        scope["endpoint"] = top_route.endpoint
+                        scope["path_params"] = (
+                            dict(existing_params) if existing_params else {}
+                        )
+                        scope["route"] = top_route
+                        if (
+                            "fastapi.telemetry" in scope
+                            and scope["fastapi.telemetry"] is not None
+                        ):
+                            _route_selected(
+                                scope=scope,
+                                path=getattr(top_route, "path_format", None),
+                                mount=False,
+                            )
+                        return top_app
+
+        if (
+            "\n" not in route_path
+            and state.direct_single_param_http
+            and route_path not in state.static_http_routes
+            and _CAN_FAST_STRING_CONVERTOR
+            and _DEFAULT_STRING_CONVERTOR.convert is _DEFAULT_STRING_CONVERTOR_CONVERT
+        ):
+            sp_prefix, sp_sep, sp_val = route_path.rpartition("/")
+            if sp_sep and sp_val:
+                sp_direct = state.direct_single_param_http.get((sp_prefix, method))
+                if sp_direct is not None:
+                    (
+                        sp_target,
+                        sp_is_api,
+                        sp_built_regex,
+                        sp_param_name,
+                        sp_param_conv,
+                        sp_priors,
+                    ) = sp_direct
+                    sp_ok = "convert" not in sp_param_conv.__dict__
+                    if sp_ok and sp_priors:
+                        for prior_target in sp_priors:
+                            if isinstance(prior_target, _FlattenedIncludedEntry):
+                                if "matches" in prior_target.original_route.__dict__:
+                                    sp_ok = False
+                                    break
+                                prior_methods_sp: set[str] | None = (
+                                    prior_target.effective_context.methods
+                                )
+                            else:
+                                if "matches" in prior_target.__dict__:
+                                    sp_ok = False
+                                    break
+                                prior_methods_sp = prior_target.methods
+                            if not prior_methods_sp or method in prior_methods_sp:
+                                sp_ok = False
+                                break
+                    if sp_ok:
+                        if isinstance(sp_target, _FlattenedIncludedEntry):
+                            flat_entry = sp_target
+                            orig_route = flat_entry.original_route
+                            eff_ctx = flat_entry.effective_context
+                            flat_methods = eff_ctx.methods
+                            if (
+                                type(orig_route) is APIRoute
+                                and "matches" not in orig_route.__dict__
+                                and "handle" not in orig_route.__dict__
+                                and flat_methods
+                                and method in flat_methods
+                                and type(p_convs := eff_ctx.param_convertors) is dict
+                                and p_convs.get(sp_param_name) is sp_param_conv
+                            ):
+                                eff_app = eff_ctx._app
+                                if eff_app is None:
+                                    if "router" not in scope:
+                                        scope["router"] = self
+                                    eff_app = eff_ctx.app
+                                if eff_app is not None:
+                                    if self.form_limits:
+                                        _apply_router_form_limits(
+                                            scope, self.form_limits
+                                        )
+                                    if "router" not in scope:
+                                        scope["router"] = self
+                                    if flat_entry.form_limits_chain:
+                                        for lim in flat_entry.form_limits_chain:
+                                            _apply_router_form_limits(scope, lim)
+                                    existing_params = (
+                                        scope["path_params"]
+                                        if "path_params" in scope
+                                        else None
+                                    )
+                                    if existing_params:
+                                        sp_pp: dict[str, Any] = dict(existing_params)
+                                        sp_pp[sp_param_name] = sp_val
+                                    else:
+                                        sp_pp = {sp_param_name: sp_val}
+                                    scope["endpoint"] = eff_ctx.endpoint
+                                    scope["path_params"] = sp_pp
+                                    scope["route"] = orig_route
+                                    if (
+                                        "fastapi.telemetry" in scope
+                                        and scope["fastapi.telemetry"] is not None
+                                    ):
+                                        _route_selected(
+                                            scope=scope,
+                                            path=getattr(
+                                                eff_ctx.starlette_route,
+                                                "path_format",
+                                                None,
+                                            )
+                                            or eff_ctx.path_format,
+                                            mount=False,
+                                        )
+                                    sp_fastapi_scope: Any = (
+                                        scope[_FASTAPI_SCOPE_KEY]
+                                        if _FASTAPI_SCOPE_KEY in scope
+                                        else _SCOPE_MISSING
+                                    )
+                                    if type(sp_fastapi_scope) is dict:
+                                        sp_fastapi_scope[
+                                            _FASTAPI_INCLUDED_ROUTER_KEY
+                                        ] = flat_entry.owner_router
+                                        sp_fastapi_scope[
+                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                                        ] = eff_ctx
+                                    elif sp_fastapi_scope is _SCOPE_MISSING:
+                                        scope[_FASTAPI_SCOPE_KEY] = {
+                                            _FASTAPI_INCLUDED_ROUTER_KEY: (
+                                                flat_entry.owner_router
+                                            ),
+                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: (
+                                                eff_ctx
+                                            ),
+                                        }
+                                    else:
+                                        fastapi_scope = _get_fastapi_scope(scope)
+                                        fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
+                                            flat_entry.owner_router
+                                        )
+                                        fastapi_scope[
+                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                                        ] = eff_ctx
+                                    return eff_app
+                        else:
+                            top_route = sp_target
+                            top_methods = top_route.methods
+                            if (
+                                sp_is_api
+                                and type(top_route) is APIRoute
+                                and routing.Route.handle
+                                is _DEFAULT_STARLETTE_ROUTE_HANDLE
+                                and "matches" not in top_route.__dict__
+                                and "handle" not in top_route.__dict__
+                                and top_route.path_regex is sp_built_regex
+                                and top_methods
+                                and method in top_methods
+                                and type(p_convs := top_route.param_convertors) is dict
+                                and p_convs.get(sp_param_name) is sp_param_conv
+                            ):
+                                if "router" not in scope:
+                                    scope["router"] = self
+                                top_app = top_route.app
+                                if self.form_limits:
+                                    _apply_router_form_limits(scope, self.form_limits)
+                                existing_params = (
+                                    scope["path_params"]
+                                    if "path_params" in scope
+                                    else None
+                                )
+                                if existing_params:
+                                    sp_pp = dict(existing_params)
+                                    sp_pp[sp_param_name] = sp_val
+                                else:
+                                    sp_pp = {sp_param_name: sp_val}
+                                scope["endpoint"] = top_route.endpoint
+                                scope["path_params"] = sp_pp
+                                scope["route"] = top_route
+                                if (
+                                    "fastapi.telemetry" in scope
+                                    and scope["fastapi.telemetry"] is not None
+                                ):
+                                    _route_selected(
+                                        scope=scope,
+                                        path=getattr(
+                                            top_route,
+                                            "path_format",
+                                            None,
+                                        ),
+                                        mount=False,
+                                    )
+                                return top_app
+        return None
+
     async def app(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope["type"]
+        assert scope_type in ("http", "websocket", "lifespan")
+
+        if scope_type == "http":
+            direct_app = self._resolve_direct_http(scope)
+            if direct_app is not None:
+                await direct_app(scope, receive, send)
+                return
+
+        await self._app_after_direct_miss(scope, receive, send)
+
+    async def _app_after_direct_miss(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> None:
         scope_type = scope["type"]
         assert scope_type in ("http", "websocket", "lifespan")
 
@@ -9968,373 +12738,7 @@ class APIRouter(routing.Router):
                     else:
                         route_path = get_route_path(scope)
                     method: str = scope["method"]
-                    direct = state.direct_static_http.get((route_path, method))
-                    if direct is not None:
-                        (
-                            direct_target,
-                            direct_is_api,
-                            direct_built_regex,
-                            direct_priors,
-                        ) = direct
-                        direct_ok = True
-                        if direct_priors:
-                            for prior_target in direct_priors:
-                                if isinstance(prior_target, _FlattenedIncludedEntry):
-                                    if (
-                                        "matches"
-                                        in prior_target.original_route.__dict__
-                                    ):
-                                        direct_ok = False
-                                        break
-                                    prior_methods: set[str] | None = (
-                                        prior_target.effective_context.methods
-                                    )
-                                else:
-                                    if "matches" in prior_target.__dict__:
-                                        direct_ok = False
-                                        break
-                                    prior_methods = prior_target.methods
-                                if not prior_methods or method in prior_methods:
-                                    direct_ok = False
-                                    break
-                        if direct_ok:
-                            if isinstance(direct_target, _FlattenedIncludedEntry):
-                                flat_entry = direct_target
-                                orig_route = flat_entry.original_route
-                                eff_ctx = flat_entry.effective_context
-                                flat_methods = eff_ctx.methods
-                                if (
-                                    "matches" not in orig_route.__dict__
-                                    and flat_methods
-                                    and method in flat_methods
-                                ):
-                                    if flat_entry.form_limits_chain:
-                                        for lim in flat_entry.form_limits_chain:
-                                            _apply_router_form_limits(scope, lim)
-                                    existing_params = (
-                                        scope["path_params"]
-                                        if "path_params" in scope
-                                        else None
-                                    )
-                                    scope["endpoint"] = eff_ctx.endpoint
-                                    scope["path_params"] = (
-                                        dict(existing_params) if existing_params else {}
-                                    )
-                                    scope["route"] = orig_route
-                                    if (
-                                        "fastapi.telemetry" in scope
-                                        and scope["fastapi.telemetry"] is not None
-                                    ):
-                                        _route_selected(
-                                            scope=scope,
-                                            path=getattr(
-                                                eff_ctx.starlette_route,
-                                                "path_format",
-                                                None,
-                                            )
-                                            or eff_ctx.path_format,
-                                            mount=False,
-                                        )
-                                    cur_fastapi_scope: Any = (
-                                        scope[_FASTAPI_SCOPE_KEY]
-                                        if _FASTAPI_SCOPE_KEY in scope
-                                        else _SCOPE_MISSING
-                                    )
-                                    if type(cur_fastapi_scope) is dict:
-                                        cur_fastapi_scope[
-                                            _FASTAPI_INCLUDED_ROUTER_KEY
-                                        ] = flat_entry.owner_router
-                                        cur_fastapi_scope[
-                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
-                                        ] = eff_ctx
-                                    elif cur_fastapi_scope is _SCOPE_MISSING:
-                                        scope[_FASTAPI_SCOPE_KEY] = {
-                                            _FASTAPI_INCLUDED_ROUTER_KEY: (
-                                                flat_entry.owner_router
-                                            ),
-                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: (
-                                                eff_ctx
-                                            ),
-                                        }
-                                    else:
-                                        fastapi_scope = _get_fastapi_scope(scope)
-                                        fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
-                                            flat_entry.owner_router
-                                        )
-                                        fastapi_scope[
-                                            _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
-                                        ] = eff_ctx
-                                    if (
-                                        type(orig_route) is APIRoute
-                                        and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
-                                        and "handle" not in orig_route.__dict__
-                                    ):
-                                        eff_app = eff_ctx._app
-                                        if eff_app is None:
-                                            eff_app = eff_ctx.app
-                                        assert eff_app is not None
-                                        await eff_app(scope, receive, send)
-                                        return
-                                    await orig_route.handle(scope, receive, send)
-                                    return
-                            else:
-                                top_route = direct_target
-                                top_methods = top_route.methods
-                                if (
-                                    "matches" not in top_route.__dict__
-                                    and top_route.path_regex is direct_built_regex
-                                    and top_methods
-                                    and method in top_methods
-                                ):
-                                    existing_params = (
-                                        scope["path_params"]
-                                        if "path_params" in scope
-                                        else None
-                                    )
-                                    scope["endpoint"] = top_route.endpoint
-                                    scope["path_params"] = (
-                                        dict(existing_params) if existing_params else {}
-                                    )
-                                    if direct_is_api:
-                                        scope["route"] = top_route
-                                    if (
-                                        "fastapi.telemetry" in scope
-                                        and scope["fastapi.telemetry"] is not None
-                                    ):
-                                        _route_selected(
-                                            scope=scope,
-                                            path=getattr(
-                                                top_route, "path_format", None
-                                            ),
-                                            mount=False,
-                                        )
-                                    if (
-                                        direct_is_api
-                                        and type(top_route) is APIRoute
-                                        and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
-                                        and routing.Route.handle
-                                        is _DEFAULT_STARLETTE_ROUTE_HANDLE
-                                        and "handle" not in top_route.__dict__
-                                    ):
-                                        await top_route.app(scope, receive, send)
-                                        return
-                                    await top_route.handle(scope, receive, send)
-                                    return
                     if "\n" not in route_path:
-                        if (
-                            state.direct_single_param_http
-                            and route_path not in state.static_http_routes
-                            and _CAN_FAST_STRING_CONVERTOR
-                            and _DEFAULT_STRING_CONVERTOR.convert
-                            is _DEFAULT_STRING_CONVERTOR_CONVERT
-                        ):
-                            sp_prefix, sp_sep, sp_val = route_path.rpartition("/")
-                            if sp_sep and sp_val:
-                                sp_direct = state.direct_single_param_http.get(
-                                    (sp_prefix, method)
-                                )
-                                if sp_direct is not None:
-                                    (
-                                        sp_target,
-                                        sp_is_api,
-                                        sp_built_regex,
-                                        sp_param_name,
-                                        sp_param_conv,
-                                        sp_priors,
-                                    ) = sp_direct
-                                    sp_ok = "convert" not in sp_param_conv.__dict__
-                                    if sp_ok and sp_priors:
-                                        for prior_target in sp_priors:
-                                            if isinstance(
-                                                prior_target, _FlattenedIncludedEntry
-                                            ):
-                                                if (
-                                                    "matches"
-                                                    in prior_target.original_route.__dict__
-                                                ):
-                                                    sp_ok = False
-                                                    break
-                                                prior_methods_sp: set[str] | None = (
-                                                    prior_target.effective_context.methods
-                                                )
-                                            else:
-                                                if "matches" in prior_target.__dict__:
-                                                    sp_ok = False
-                                                    break
-                                                prior_methods_sp = prior_target.methods
-                                            if (
-                                                not prior_methods_sp
-                                                or method in prior_methods_sp
-                                            ):
-                                                sp_ok = False
-                                                break
-                                    if sp_ok:
-                                        if isinstance(
-                                            sp_target, _FlattenedIncludedEntry
-                                        ):
-                                            flat_entry = sp_target
-                                            orig_route = flat_entry.original_route
-                                            eff_ctx = flat_entry.effective_context
-                                            flat_methods = eff_ctx.methods
-                                            if (
-                                                "matches" not in orig_route.__dict__
-                                                and flat_methods
-                                                and method in flat_methods
-                                                and type(
-                                                    p_convs := eff_ctx.param_convertors
-                                                )
-                                                is dict
-                                                and p_convs.get(sp_param_name)
-                                                is sp_param_conv
-                                            ):
-                                                if flat_entry.form_limits_chain:
-                                                    for (
-                                                        lim
-                                                    ) in flat_entry.form_limits_chain:
-                                                        _apply_router_form_limits(
-                                                            scope, lim
-                                                        )
-                                                existing_params = (
-                                                    scope["path_params"]
-                                                    if "path_params" in scope
-                                                    else None
-                                                )
-                                                if existing_params:
-                                                    sp_pp: dict[str, Any] = dict(
-                                                        existing_params
-                                                    )
-                                                    sp_pp[sp_param_name] = sp_val
-                                                else:
-                                                    sp_pp = {sp_param_name: sp_val}
-                                                scope["endpoint"] = eff_ctx.endpoint
-                                                scope["path_params"] = sp_pp
-                                                scope["route"] = orig_route
-                                                if (
-                                                    "fastapi.telemetry" in scope
-                                                    and scope["fastapi.telemetry"]
-                                                    is not None
-                                                ):
-                                                    _route_selected(
-                                                        scope=scope,
-                                                        path=getattr(
-                                                            eff_ctx.starlette_route,
-                                                            "path_format",
-                                                            None,
-                                                        )
-                                                        or eff_ctx.path_format,
-                                                        mount=False,
-                                                    )
-                                                sp_fastapi_scope: Any = (
-                                                    scope[_FASTAPI_SCOPE_KEY]
-                                                    if _FASTAPI_SCOPE_KEY in scope
-                                                    else _SCOPE_MISSING
-                                                )
-                                                if type(sp_fastapi_scope) is dict:
-                                                    sp_fastapi_scope[
-                                                        _FASTAPI_INCLUDED_ROUTER_KEY
-                                                    ] = flat_entry.owner_router
-                                                    sp_fastapi_scope[
-                                                        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
-                                                    ] = eff_ctx
-                                                elif sp_fastapi_scope is _SCOPE_MISSING:
-                                                    scope[_FASTAPI_SCOPE_KEY] = {
-                                                        _FASTAPI_INCLUDED_ROUTER_KEY: (
-                                                            flat_entry.owner_router
-                                                        ),
-                                                        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: (
-                                                            eff_ctx
-                                                        ),
-                                                    }
-                                                else:
-                                                    fastapi_scope = _get_fastapi_scope(
-                                                        scope
-                                                    )
-                                                    fastapi_scope[
-                                                        _FASTAPI_INCLUDED_ROUTER_KEY
-                                                    ] = flat_entry.owner_router
-                                                    fastapi_scope[
-                                                        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
-                                                    ] = eff_ctx
-                                                if (
-                                                    type(orig_route) is APIRoute
-                                                    and APIRoute.handle
-                                                    is _DEFAULT_API_ROUTE_HANDLE
-                                                    and "handle"
-                                                    not in orig_route.__dict__
-                                                ):
-                                                    eff_app = eff_ctx._app
-                                                    if eff_app is None:
-                                                        eff_app = eff_ctx.app
-                                                    assert eff_app is not None
-                                                    await eff_app(scope, receive, send)
-                                                    return
-                                                await orig_route.handle(
-                                                    scope, receive, send
-                                                )
-                                                return
-                                        else:
-                                            top_route = sp_target
-                                            top_methods = top_route.methods
-                                            if (
-                                                "matches" not in top_route.__dict__
-                                                and top_route.path_regex
-                                                is sp_built_regex
-                                                and top_methods
-                                                and method in top_methods
-                                                and type(
-                                                    p_convs
-                                                    := top_route.param_convertors
-                                                )
-                                                is dict
-                                                and p_convs.get(sp_param_name)
-                                                is sp_param_conv
-                                            ):
-                                                existing_params = (
-                                                    scope["path_params"]
-                                                    if "path_params" in scope
-                                                    else None
-                                                )
-                                                if existing_params:
-                                                    sp_pp = dict(existing_params)
-                                                    sp_pp[sp_param_name] = sp_val
-                                                else:
-                                                    sp_pp = {sp_param_name: sp_val}
-                                                scope["endpoint"] = top_route.endpoint
-                                                scope["path_params"] = sp_pp
-                                                if sp_is_api:
-                                                    scope["route"] = top_route
-                                                if (
-                                                    "fastapi.telemetry" in scope
-                                                    and scope["fastapi.telemetry"]
-                                                    is not None
-                                                ):
-                                                    _route_selected(
-                                                        scope=scope,
-                                                        path=getattr(
-                                                            top_route,
-                                                            "path_format",
-                                                            None,
-                                                        ),
-                                                        mount=False,
-                                                    )
-                                                if (
-                                                    sp_is_api
-                                                    and type(top_route) is APIRoute
-                                                    and APIRoute.handle
-                                                    is _DEFAULT_API_ROUTE_HANDLE
-                                                    and routing.Route.handle
-                                                    is _DEFAULT_STARLETTE_ROUTE_HANDLE
-                                                    and "handle"
-                                                    not in top_route.__dict__
-                                                ):
-                                                    await top_route.app(
-                                                        scope, receive, send
-                                                    )
-                                                    return
-                                                await top_route.handle(
-                                                    scope, receive, send
-                                                )
-                                                return
                         best_full_idx: int | None = None
                         best_full_route: routing.Route | None = None
                         best_full_flat: _FlattenedIncludedEntry | None = None
@@ -14750,6 +17154,7 @@ class APIRouter(routing.Router):
         return decorator
 
 
+_DEFAULT_API_ROUTER_APP = APIRouter.app
 _DEFAULT_API_ROUTER_MATCHES = APIRouter.matches
 _DEFAULT_API_ROUTER_HANDLE = APIRouter.handle
 _DEFAULT_API_ROUTER_ROUTES = APIRouter.routes

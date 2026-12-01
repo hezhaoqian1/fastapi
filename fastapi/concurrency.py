@@ -521,7 +521,7 @@ def _exit_cleanup_scope_fast(
 
 def _get_fast_asyncio_unscoped_host(
     request_scope: Any,
-    request_stack: AsyncExitStack,
+    request_stack: AsyncExitStack | None,
 ) -> tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]] | None:
     if (
         _CAN_FAST_ASYNCIO_CANCEL_SCOPE_LIFECYCLE
@@ -591,7 +591,8 @@ def _get_fast_asyncio_unscoped_host(
                             )
                             req_cs = (
                                 cleanup_scopes.get(request_stack)
-                                if type(cleanup_scopes) is dict
+                                if request_stack is not None
+                                and type(cleanup_scopes) is dict
                                 else None
                             )
                             if (

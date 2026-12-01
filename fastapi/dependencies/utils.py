@@ -12,6 +12,7 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
+    Awaitable,
     Callable,
     Generator,
     Iterable,
@@ -163,6 +164,7 @@ from starlette.datastructures import (
 )
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import Response
+from starlette.types import Message, Send
 from starlette.websockets import WebSocket
 from typing_inspection.typing_objects import is_typealiastype
 
@@ -7173,6 +7175,9 @@ class _CompiledSolvePlan:
     untracked_lists: tuple[tuple[list[Any], tuple[Any, ...]], ...]
     is_empty: bool
     is_sync_only: bool
+    exposes_connection_to_user: bool
+    has_function_gen: bool
+    has_request_gen: bool
 
 
 _UNCOMPILABLE_PLAN = object()
@@ -7574,6 +7579,30 @@ def _compile_solve_plan(
     is_sync_only = all(step.fast_security is not None for step in steps_tuple) and (
         r_body is None or r_fast_single_body is not None
     )
+    exposes_connection_to_user = bool(
+        r_http
+        or r_req
+        or r_ws
+        or any(
+            step.fast_security is None
+            and (
+                step.http_connection_param_name is not None
+                or step.request_param_name is not None
+                or step.websocket_param_name is not None
+            )
+            for step in steps_tuple
+        )
+    )
+    has_function_gen = any(
+        step.use_function_stack
+        and (step.call_kind == _CALL_GEN or step.call_kind == _CALL_ASYNC_GEN)
+        for step in steps_tuple
+    )
+    has_request_gen = any(
+        not step.use_function_stack
+        and (step.call_kind == _CALL_GEN or step.call_kind == _CALL_ASYNC_GEN)
+        for step in steps_tuple
+    )
     root_pos_plan = _compile_pos_call_plan(
         call=root_dependant.call,
         named_deps=root_named,
@@ -7661,6 +7690,9 @@ def _compile_solve_plan(
         untracked_lists=tuple(untracked_lists),
         is_empty=is_empty,
         is_sync_only=is_sync_only,
+        exposes_connection_to_user=exposes_connection_to_user,
+        has_function_gen=has_function_gen,
+        has_request_gen=has_request_gen,
     )
 
 
@@ -7840,6 +7872,56 @@ async def _resume_from_plan_bailout(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+class _FusedTrackedSend:
+    __slots__ = ("_send", "_started_box", "started")
+
+    def __init__(self, send: Send, started_box: list[bool] | None) -> None:
+        self._send = send
+        self._started_box = started_box
+        self.started = False
+
+    def __call__(self, message: Message) -> Awaitable[None]:
+        if message["type"] == "http.response.start":
+            self.started = True
+            if self._started_box is not None:
+                self._started_box[0] = True
+        return self._send(message)
+
+
+if sys.version_info >= (3, 12):
+    inspect.markcoroutinefunction(_FusedTrackedSend.__call__)
+
+
+def _materialize_lazy_stacks(
+    request: Request | WebSocket,
+    lazy_stacks_box: list[AsyncExitStack | None],
+    lazy_mw_context_name: str | None,
+    lazy_started_box: list[bool] | None,
+    lazy_body_no_headers: bool,
+) -> tuple[AsyncExitStack, AsyncExitStack]:
+    scope = request.scope
+    mw_stack = lazy_stacks_box[0]
+    if lazy_mw_context_name is not None and mw_stack is None:
+        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+        lazy_stacks_box[0] = mw_stack
+        scope[lazy_mw_context_name] = mw_stack
+    request_astack = lazy_stacks_box[1]
+    if request_astack is None:
+        request_astack = _DEFAULT_ASYNC_EXIT_STACK()
+        lazy_stacks_box[1] = request_astack
+        scope["fastapi_inner_astack"] = request_astack
+    function_astack = lazy_stacks_box[2]
+    if function_astack is None:
+        function_astack = _DEFAULT_ASYNC_EXIT_STACK()
+        lazy_stacks_box[2] = function_astack
+        scope["fastapi_function_astack"] = function_astack
+    if isinstance(request, Request) and type(request._send) is not _FusedTrackedSend:
+        request._send = _FusedTrackedSend(request._send, lazy_started_box)
+    if lazy_body_no_headers and "_headers" not in request.__dict__:
+        _ = request.headers
+    return request_astack, function_astack
+
+
 @overload
 async def _execute_compiled_plan(
     *,
@@ -7851,12 +7933,16 @@ async def _execute_compiled_plan(
     response: Response | None,
     overrides: Any | None,
     dependency_overrides_provider: Any | None,
-    request_astack: AsyncExitStack,
-    function_astack: AsyncExitStack,
+    request_astack: AsyncExitStack | None,
+    function_astack: AsyncExitStack | None,
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
     need_dependency_cache: bool = True,
     want_pos_args: Literal[False] = False,
+    lazy_stacks_box: list[AsyncExitStack | None] | None = None,
+    lazy_mw_context_name: str | None = None,
+    lazy_started_box: list[bool] | None = None,
+    lazy_body_no_headers: bool = False,
 ) -> SolvedDependency: ...
 
 
@@ -7871,12 +7957,16 @@ async def _execute_compiled_plan(
     response: Response | None,
     overrides: Any | None,
     dependency_overrides_provider: Any | None,
-    request_astack: AsyncExitStack,
-    function_astack: AsyncExitStack,
+    request_astack: AsyncExitStack | None,
+    function_astack: AsyncExitStack | None,
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
     need_dependency_cache: bool = True,
     want_pos_args: Literal[True],
+    lazy_stacks_box: list[AsyncExitStack | None] | None = None,
+    lazy_mw_context_name: str | None = None,
+    lazy_started_box: list[bool] | None = None,
+    lazy_body_no_headers: bool = False,
 ) -> SolvedDependency | _PosSolvedTuple: ...
 
 
@@ -7890,12 +7980,16 @@ async def _execute_compiled_plan(
     response: Response | None,
     overrides: Any | None,
     dependency_overrides_provider: Any | None,
-    request_astack: AsyncExitStack,
-    function_astack: AsyncExitStack,
+    request_astack: AsyncExitStack | None,
+    function_astack: AsyncExitStack | None,
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
     need_dependency_cache: bool = True,
     want_pos_args: bool = False,
+    lazy_stacks_box: list[AsyncExitStack | None] | None = None,
+    lazy_mw_context_name: str | None = None,
+    lazy_started_box: list[bool] | None = None,
+    lazy_body_no_headers: bool = False,
 ) -> SolvedDependency | _PosSolvedTuple:
     steps = plan.steps
     dependency_cache: dict[DependencyCacheKey, Any] | None = (
@@ -7962,6 +8056,19 @@ async def _execute_compiled_plan(
                     else:
                         agen = call_fn(*(slots[s] for s in pos))
                     if (
+                        request_astack is None
+                        or (step.use_function_stack and function_astack is None)
+                    ) and lazy_stacks_box is not None:
+                        request_astack, function_astack = _materialize_lazy_stacks(
+                            request,
+                            lazy_stacks_box,
+                            lazy_mw_context_name,
+                            lazy_started_box,
+                            lazy_body_no_headers,
+                        )
+                        lazy_stacks_box = None
+                    assert request_astack is not None
+                    if (
                         not step.use_function_stack
                         and req_batch is not None
                         and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
@@ -8027,6 +8134,7 @@ async def _execute_compiled_plan(
                             if step.use_function_stack
                             else request_astack
                         )
+                        assert use_stack is not None
                         prep = _prepare_direct_async_gen_batch(
                             request.scope,
                             request_astack,
@@ -8103,6 +8211,15 @@ async def _execute_compiled_plan(
             if fast_sec.uses_raw_headers:
                 if cached_raw_h is _MISSING:
                     cached_raw_h = _get_raw_headers_fast(request)
+                if cached_raw_h is None and lazy_stacks_box is not None:
+                    request_astack, function_astack = _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        lazy_started_box,
+                        lazy_body_no_headers,
+                    )
+                    lazy_stacks_box = None
                 handled_sec, solved_sec = fast_sec.solver(
                     fast_sec, request, cached_raw_h
                 )
@@ -8111,6 +8228,24 @@ async def _execute_compiled_plan(
                     fast_handled = True
                     keep_raw_h = cached_raw_h is not None
             else:
+                if lazy_stacks_box is not None and (
+                    (
+                        fast_sec.kind == _FAST_SEC_COOKIE
+                        and not _can_get_cookies_fast(request)
+                    )
+                    or (
+                        fast_sec.kind == _FAST_SEC_QUERY
+                        and not _can_get_query_param_value_fast(request)
+                    )
+                ):
+                    request_astack, function_astack = _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        lazy_started_box,
+                        lazy_body_no_headers,
+                    )
+                    lazy_stacks_box = None
                 handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
                 # Non-header security schemes may invoke patched query_params/cookies
                 # getters that mutate request.scope["headers"] or request._headers.
@@ -8153,6 +8288,20 @@ async def _execute_compiled_plan(
                         )
                         if handled_h:
                             if h_errs is not None:
+                                if lazy_stacks_box is not None:
+                                    (
+                                        request_astack,
+                                        function_astack,
+                                    ) = _materialize_lazy_stacks(
+                                        request,
+                                        lazy_stacks_box,
+                                        lazy_mw_context_name,
+                                        lazy_started_box,
+                                        lazy_body_no_headers,
+                                    )
+                                    lazy_stacks_box = None
+                                assert request_astack is not None
+                                assert function_astack is not None
                                 if dependency_cache is None:
                                     dependency_cache = {
                                         steps[i].cache_key: slots[i] for i in range(idx)
@@ -8201,11 +8350,25 @@ async def _execute_compiled_plan(
                     if call_kind == _CALL_CORO:
                         solved = await raw_res
                     else:
+                        if (
+                            request_astack is None
+                            or (step.use_function_stack and function_astack is None)
+                        ) and lazy_stacks_box is not None:
+                            request_astack, function_astack = _materialize_lazy_stacks(
+                                request,
+                                lazy_stacks_box,
+                                lazy_mw_context_name,
+                                lazy_started_box,
+                                lazy_body_no_headers,
+                            )
+                            lazy_stacks_box = None
+                        assert request_astack is not None
                         use_stack = (
                             function_astack
                             if step.use_function_stack
                             else request_astack
                         )
+                        assert use_stack is not None
                         solved = await _enter_direct_async_gen_batched(
                             raw_res,
                             request.scope,
@@ -8241,6 +8404,20 @@ async def _execute_compiled_plan(
                     )
                     if handled_h:
                         if h_errs is not None:
+                            if lazy_stacks_box is not None:
+                                (
+                                    request_astack,
+                                    function_astack,
+                                ) = _materialize_lazy_stacks(
+                                    request,
+                                    lazy_stacks_box,
+                                    lazy_mw_context_name,
+                                    lazy_started_box,
+                                    lazy_body_no_headers,
+                                )
+                                lazy_stacks_box = None
+                            assert request_astack is not None
+                            assert function_astack is not None
                             if dependency_cache is None:
                                 dependency_cache = {
                                     steps[i].cache_key: slots[i] for i in range(idx)
@@ -8297,11 +8474,28 @@ async def _execute_compiled_plan(
                         if call_kind == _CALL_CORO:
                             solved = await raw_res
                         else:
+                            if (
+                                request_astack is None
+                                or (step.use_function_stack and function_astack is None)
+                            ) and lazy_stacks_box is not None:
+                                (
+                                    request_astack,
+                                    function_astack,
+                                ) = _materialize_lazy_stacks(
+                                    request,
+                                    lazy_stacks_box,
+                                    lazy_mw_context_name,
+                                    lazy_started_box,
+                                    lazy_body_no_headers,
+                                )
+                                lazy_stacks_box = None
+                            assert request_astack is not None
                             use_stack = (
                                 function_astack
                                 if step.use_function_stack
                                 else request_astack
                             )
+                            assert use_stack is not None
                             solved = await _enter_direct_async_gen_batched(
                                 raw_res,
                                 request.scope,
@@ -8350,6 +8544,17 @@ async def _execute_compiled_plan(
                 )
                 if pos_handled:
                     if pos_errs is not None:
+                        if lazy_stacks_box is not None:
+                            request_astack, function_astack = _materialize_lazy_stacks(
+                                request,
+                                lazy_stacks_box,
+                                lazy_mw_context_name,
+                                lazy_started_box,
+                                lazy_body_no_headers,
+                            )
+                            lazy_stacks_box = None
+                        assert request_astack is not None
+                        assert function_astack is not None
                         if dependency_cache is None:
                             dependency_cache = {
                                 steps[i].cache_key: slots[i] for i in range(idx)
@@ -8388,11 +8593,25 @@ async def _execute_compiled_plan(
                     if call_kind == _CALL_CORO:
                         solved = await raw_res
                     else:
+                        if (
+                            request_astack is None
+                            or (step.use_function_stack and function_astack is None)
+                        ) and lazy_stacks_box is not None:
+                            request_astack, function_astack = _materialize_lazy_stacks(
+                                request,
+                                lazy_stacks_box,
+                                lazy_mw_context_name,
+                                lazy_started_box,
+                                lazy_body_no_headers,
+                            )
+                            lazy_stacks_box = None
+                        assert request_astack is not None
                         use_stack = (
                             function_astack
                             if step.use_function_stack
                             else request_astack
                         )
+                        assert use_stack is not None
                         solved = await _enter_direct_async_gen_batched(
                             raw_res,
                             request.scope,
@@ -8403,6 +8622,22 @@ async def _execute_compiled_plan(
                     fast_handled = True
 
         if not fast_handled:
+            if lazy_stacks_box is not None and (
+                step.fast_security is not None
+                or step.call_kind == _CALL_GEN
+                or step.call_kind == _CALL_ASYNC_GEN
+                or step.http_connection_param_name is not None
+                or step.request_param_name is not None
+                or step.websocket_param_name is not None
+            ):
+                request_astack, function_astack = _materialize_lazy_stacks(
+                    request,
+                    lazy_stacks_box,
+                    lazy_mw_context_name,
+                    lazy_started_box,
+                    lazy_body_no_headers,
+                )
+                lazy_stacks_box = None
             named_deps = step.named_deps
             vals: dict[str, Any] | None
             if step.is_pure_dep_only:
@@ -8589,6 +8824,17 @@ async def _execute_compiled_plan(
                             )
                         )
                 if errs is not None:
+                    if lazy_stacks_box is not None:
+                        request_astack, function_astack = _materialize_lazy_stacks(
+                            request,
+                            lazy_stacks_box,
+                            lazy_mw_context_name,
+                            lazy_started_box,
+                            lazy_body_no_headers,
+                        )
+                        lazy_stacks_box = None
+                    assert request_astack is not None
+                    assert function_astack is not None
                     if dependency_cache is None:
                         dependency_cache = {
                             steps[i].cache_key: slots[i] for i in range(idx)
@@ -8617,15 +8863,17 @@ async def _execute_compiled_plan(
             if call_kind == _CALL_CORO:
                 solved = await (call(**vals) if vals else call())
             elif call_kind == _CALL_ASYNC_GEN:
+                assert request_astack is not None
+                use_stack = (
+                    function_astack if step.use_function_stack else request_astack
+                )
+                assert use_stack is not None
                 if (
                     _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
                     and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
                     and _dep_models.asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
                 ):
                     agen = call(**vals) if vals else call()
-                    use_stack = (
-                        function_astack if step.use_function_stack else request_astack
-                    )
                     solved = await _enter_direct_async_gen_batched(
                         agen,
                         request.scope,
@@ -8634,9 +8882,6 @@ async def _execute_compiled_plan(
                         AsyncExitStack,
                     )
                 else:
-                    use_stack = (
-                        function_astack if step.use_function_stack else request_astack
-                    )
                     step_rt = _get_dependant_runtime_cache(
                         dependant=step.dep,
                         uses_scopes_cache=uses_scopes_cache,
@@ -8652,6 +8897,7 @@ async def _execute_compiled_plan(
                 use_stack = (
                     function_astack if step.use_function_stack else request_astack
                 )
+                assert use_stack is not None
                 step_rt = _get_dependant_runtime_cache(
                     dependant=step.dep,
                     uses_scopes_cache=uses_scopes_cache,
@@ -8687,6 +8933,17 @@ async def _execute_compiled_plan(
             or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
             or (has_untracked and not _plan_is_valid(plan))
         ):
+            if lazy_stacks_box is not None:
+                request_astack, function_astack = _materialize_lazy_stacks(
+                    request,
+                    lazy_stacks_box,
+                    lazy_mw_context_name,
+                    lazy_started_box,
+                    lazy_body_no_headers,
+                )
+                lazy_stacks_box = None
+            assert request_astack is not None
+            assert function_astack is not None
             if dependency_cache is None:
                 dependency_cache = {
                     steps[i].cache_key: slots[i] for i in range(idx + 1)

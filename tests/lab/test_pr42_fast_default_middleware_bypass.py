@@ -181,8 +181,9 @@ def test_pr42_cprofile_eliminates_default_middleware_wrapper_frames() -> None:
         "wrap_app": 0,
         "astack_mw": 0,
         "router_call": 0,
-        # 50 requests * (Request.__init__ + HTTPConnection.__init__) = 100 (down from 200)
-        "request_init": 100,
+        # PR #42 cut Request.__init__ + HTTPConnection.__init__ from 200 to 100;
+        # PR #57 fused direct HTTP dispatch eliminates Request.__init__ completely (0).
+        "request_init": 0,
     }, counts
 
 

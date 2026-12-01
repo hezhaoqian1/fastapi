@@ -16,8 +16,10 @@ Locks exact upstream/pre-PR#57 behavior BEFORE any production edits across:
 """
 
 import asyncio
+import cProfile
 import gc
 import inspect
+import pstats
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from contextlib import AsyncExitStack
@@ -1132,3 +1134,928 @@ def test_pr57_concurrency_streaming_disconnect_and_gc_lifecycle() -> None:
     gc.collect()
     alive = sum(1 for r in refs if r() is not None)
     assert alive == 0, f"Expected 0 leaked FastAPI apps, found {alive}"
+
+
+def test_pr57_cprofile_zero_wrapper_dispatch_and_minimal_stacks() -> None:
+    """Verify PR #57 eliminates APIRouter.app, _StartedSend.__call__, Request.__init__,
+    and unused AsyncExitStack.__init__ on fused direct HTTP routes (including included
+    routers, Pydantic body/response routes, request-scoped async-gen DB deps, and
+    chunked streaming routes).
+    """
+
+    class _ItemIn(BaseModel):
+        name: str
+        qty: int
+
+    class _ItemOut(BaseModel):
+        id: int
+        name: str
+        qty: int
+
+    async def _get_db() -> AsyncIterator[str]:
+        yield "db_conn"
+
+    app = FastAPI()
+    api = APIRouter(prefix="/v1")
+
+    @api.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @api.post("/items/{item_id}", response_model=_ItemOut)
+    async def create_item(item_id: int, payload: _ItemIn) -> _ItemOut:
+        return _ItemOut(id=item_id, name=payload.name, qty=payload.qty)
+
+    @api.get("/users/{user_id}")
+    async def get_user(
+        user_id: int, db: str = Depends(_get_db)
+    ) -> dict[str, int | str]:
+        return {"user_id": user_id, "db": db}
+
+    @api.get("/chunks")
+    async def raw_chunks() -> StreamingResponse:
+        async def _gen() -> AsyncIterator[bytes]:
+            for i in range(5):
+                yield f"chunk-{i}\n".encode()
+
+        return StreamingResponse(_gen(), media_type="text/plain")
+
+    app.include_router(api)
+
+    def _collect_counts(prof: cProfile.Profile) -> dict[str, int]:
+        pstats_obj: Any = pstats.Stats(prof)
+        stats: dict[Any, Any] = pstats_obj.stats
+        counts = {
+            "router_app": 0,
+            "started_send_call": 0,
+            "request_init": 0,
+            "astack_init": 0,
+            "response_init": 0,
+        }
+        for (filename, _line, funcname), stat_val in stats.items():
+            ncalls = stat_val[1]
+            norm = filename.replace("\\", "/")
+            if norm.endswith("fastapi/routing.py") and funcname == "app":
+                counts["router_app"] += ncalls
+            elif norm.endswith("fastapi/applications.py") and funcname == "__call__":
+                # Only count _StartedSend.__call__ (FastAPI.__call__ is 1/req)
+                pass
+            if norm.endswith("starlette/requests.py") and funcname == "__init__":
+                counts["request_init"] += ncalls
+            elif norm.endswith("contextlib.py") and funcname == "__init__":
+                counts["astack_init"] += ncalls
+            elif norm.endswith("starlette/responses.py") and funcname == "__init__":
+                counts["response_init"] += ncalls
+        # Distinguish _StartedSend.__call__ specifically by line number
+        started_send_line = routing_mod.__name__  # keep import used
+        assert started_send_line
+        import fastapi.applications as app_mod
+
+        started_line = inspect.getsourcelines(app_mod._StartedSend.__call__)[1]
+        for (filename, line, funcname), stat_val in stats.items():
+            norm = filename.replace("\\", "/")
+            if (
+                norm.endswith("fastapi/applications.py")
+                and funcname == "__call__"
+                and line == started_line
+            ):
+                counts["started_send_call"] += stat_val[1]
+        return counts
+
+    async def _profile_scenario() -> dict[str, dict[str, int]]:
+        # Warm all 4 routes (populates dispatch tables + compiled solve plans)
+        st, _, b, _ = await _asgi_request(app, "/v1/health")
+        assert st == 200 and b == b'{"status":"ok"}'
+        st, _, b, _ = await _asgi_request(
+            app,
+            "/v1/items/7",
+            method="POST",
+            body=b'{"name":"book","qty":2}',
+            headers=[(b"content-type", b"application/json")],
+        )
+        assert st == 200 and b == b'{"id":7,"name":"book","qty":2}'
+        st, _, b, _ = await _asgi_request(app, "/v1/users/9")
+        assert st == 200 and b == b'{"user_id":9,"db":"db_conn"}'
+        st, _, b, _ = await _asgi_request(app, "/v1/chunks")
+        assert st == 200 and b.count(b"chunk-") == 5
+
+        out: dict[str, dict[str, int]] = {}
+
+        # 1. Pure parameterless JSON route: 0 stacks, 0 Request.__init__, 0 _StartedSend, 0 Response.__init__
+        prof1 = cProfile.Profile()
+        prof1.enable()
+        try:
+            for _ in range(30):
+                st, _, b, _ = await _asgi_request(app, "/v1/health")
+                assert st == 200 and b == b'{"status":"ok"}'
+        finally:
+            prof1.disable()
+        out["health"] = _collect_counts(prof1)
+
+        # 2. POST body + path param + response_model: 0 stacks, 0 Request.__init__, 0 _StartedSend, 0 Response.__init__
+        prof2 = cProfile.Profile()
+        prof2.enable()
+        try:
+            for i in range(30):
+                st, _, b, _ = await _asgi_request(
+                    app,
+                    f"/v1/items/{i}",
+                    method="POST",
+                    body=b'{"name":"pen","qty":3}',
+                    headers=[(b"content-type", b"application/json")],
+                )
+                assert st == 200
+        finally:
+            prof2.disable()
+        out["create_item"] = _collect_counts(prof2)
+
+        # 3. Request-scoped async-gen DB dep: 1 AsyncExitStack/req (down from 3), 0 Request.__init__, 0 _StartedSend
+        prof3 = cProfile.Profile()
+        prof3.enable()
+        try:
+            for i in range(30):
+                st, _, b, _ = await _asgi_request(app, f"/v1/users/{i}")
+                assert st == 200
+        finally:
+            prof3.disable()
+        out["get_user_db"] = _collect_counts(prof3)
+
+        # 4. Chunked StreamingResponse: 0 _StartedSend.__call__ across 30*5 chunks, 0 Request.__init__, 0 stacks
+        prof4 = cProfile.Profile()
+        prof4.enable()
+        try:
+            for _ in range(20):
+                st, _, b, _ = await _asgi_request(app, "/v1/chunks")
+                assert st == 200 and b.count(b"chunk-") == 5
+        finally:
+            prof4.disable()
+        out["raw_chunks"] = _collect_counts(prof4)
+
+        return out
+
+    results = asyncio.run(_profile_scenario())
+    assert results["health"] == {
+        "router_app": 0,
+        "started_send_call": 0,
+        "request_init": 0,
+        "astack_init": 0,
+        "response_init": 0,
+    }, results["health"]
+    assert results["create_item"] == {
+        "router_app": 0,
+        "started_send_call": 0,
+        "request_init": 0,
+        "astack_init": 0,
+        "response_init": 0,
+    }, results["create_item"]
+    assert results["get_user_db"] == {
+        "router_app": 0,
+        "started_send_call": 0,
+        "request_init": 0,
+        "astack_init": 30,  # 1 request_stack per request (down from 90)
+        "response_init": 0,
+    }, results["get_user_db"]
+    assert results["raw_chunks"]["router_app"] == 0, results["raw_chunks"]
+    assert results["raw_chunks"]["started_send_call"] == 0, results["raw_chunks"]
+    assert results["raw_chunks"]["request_init"] == 0, results["raw_chunks"]
+    assert results["raw_chunks"]["astack_init"] == 0, results["raw_chunks"]
+
+
+def test_pr57_gate2_pass1_adversarial_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED->GREEN regression tests locking all 7 Gate-2 Pass-1 findings:
+    1. Async TOCTOU across await request._receive() (dependency_overrides,
+       solve_dependencies, telemetry, dependant mutation).
+    2. Lazy-materialized AsyncExitStack unwind safety even when user code pops
+       or overwrites scope['fastapi_*_astack'].
+    3. Monkeypatches on Request.{headers,query_params,cookies,path_params} and
+       Headers.__init__ see all 3 AsyncExitStacks in scope.
+    4. Patching fastapi.routing.AsyncExitStack alone (leaving middleware stack
+       untouched) instantiates exactly 2 spy stacks, not 3.
+    5. Patching fastapi.routing.get_route_path runs inside AsyncExitStackMiddleware
+       after scope['router'] is set, called exactly once on both hit and miss.
+    6. Malformed ASGI body message returns 400 (not unhandled KeyError/TypeError).
+    7. Unannotated JSON bailout calls _try_serialize_unannotated_json_bytes once.
+    """
+    from fastapi import Header
+    from starlette.datastructures import Headers as StarletteHeaders
+
+    # --- Finding 1: Async TOCTOU across await request._receive() ---
+    class _Item(BaseModel):
+        v: int
+
+    app1 = FastAPI()
+
+    async def _real_dep() -> str:
+        return "real"
+
+    async def _fake_dep() -> str:
+        return "fake"
+
+    @app1.post("/toctou")
+    async def _ep_toctou(item: _Item, d: str = Depends(_real_dep)) -> dict[str, Any]:
+        return {"v": item.v, "d": d}
+
+    # Warm compiled plan on request #1
+    st0, _, b0, _ = asyncio.run(
+        _asgi_request(
+            app1,
+            "/toctou",
+            method="POST",
+            body=b'{"v":1}',
+            headers=[(b"content-type", b"application/json")],
+        )
+    )
+    assert st0 == 200 and b0 == b'{"v":1,"d":"real"}'
+
+    async def _run_toctou() -> tuple[int, bytes]:
+        sent: list[MutableMapping[str, Any]] = []
+        sent_body = False
+
+        async def _mutating_receive() -> MutableMapping[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                app1.dependency_overrides[_real_dep] = _fake_dep
+                return {
+                    "type": "http.request",
+                    "body": b'{"v":2}',
+                    "more_body": False,
+                }
+            return {"type": "http.disconnect"}
+
+        async def _capture_send(msg: MutableMapping[str, Any]) -> None:
+            sent.append(msg)
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/toctou",
+            "raw_path": b"/toctou",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        await app1(scope, _mutating_receive, _capture_send)
+        st = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        return st, body
+
+    try:
+        st_t, body_t = asyncio.run(_run_toctou())
+        assert st_t == 200
+        assert body_t == b'{"v":2,"d":"fake"}'
+    finally:
+        app1.dependency_overrides.clear()
+
+    # --- Finding 2: Scope mutation after lazy stack materialization must still unwind ---
+    app2 = FastAPI()
+    yield_closed: list[str] = []
+
+    async def _dep_a() -> str:
+        app2.dependency_overrides[_dep_b] = _override_b
+        return "a"
+
+    async def _dep_b() -> str:
+        return "b"
+
+    async def _override_b(request: Request) -> AsyncIterator[str]:
+        try:
+            yield "ob"
+        finally:
+            yield_closed.append("closed_b")
+
+    @app2.get("/scope-clobber")
+    async def _ep_clobber(
+        a: str = Depends(_dep_a),
+        b: str = Depends(_dep_b),
+    ) -> dict[str, str]:
+        return {"a": a, "b": b}
+
+    # Warm compiled plan without override active
+    app2.dependency_overrides.clear()
+    st_w2, _, b_w2, _ = asyncio.run(_asgi_request(app2, "/scope-clobber"))
+    assert st_w2 == 200 and b_w2 == b'{"a":"a","b":"ob"}'
+    assert yield_closed == ["closed_b"]
+    app2.dependency_overrides.clear()
+    yield_closed.clear()
+
+    # Now override_b clobbers scope["fastapi_inner_astack"] and scope["fastapi_function_astack"]
+    async def _override_b_clobber(request: Request) -> AsyncIterator[str]:
+        request.scope["fastapi_inner_astack"] = "corrupted"
+        request.scope.pop("fastapi_function_astack", None)
+        try:
+            yield "clobbered"
+        finally:
+            yield_closed.append("closed_clobber")
+
+    app2b = FastAPI()
+
+    async def _dep_a_trigger() -> str:
+        app2b.dependency_overrides[_dep_b] = _override_b_clobber
+        return "a2"
+
+    @app2b.get("/scope-clobber2")
+    async def _ep_clobber2(
+        a: str = Depends(_dep_a_trigger),
+        b: str = Depends(_dep_b),
+    ) -> dict[str, str]:
+        return {"a": a, "b": b}
+
+    # Warm once (populates compiled plan on request #1), then reset overrides
+    # so request #2 enters with overrides empty -> lazy stacks -> mid-request override!
+    app2b.dependency_overrides.clear()
+    st_c1, _, _, _ = asyncio.run(_asgi_request(app2b, "/scope-clobber2"))
+    assert st_c1 == 200
+    app2b.dependency_overrides.clear()
+    yield_closed.clear()
+
+    st_c2, _, b_c2, _ = asyncio.run(_asgi_request(app2b, "/scope-clobber2"))
+    assert st_c2 == 200 and b_c2 == b'{"a":"a2","b":"clobbered"}'
+    assert yield_closed == ["closed_clobber"]
+
+    # --- Finding 3: Monkeypatches on Request.headers & Headers.__init__ see all 3 stacks ---
+    app3 = FastAPI()
+
+    @app3.get("/hdr")
+    async def _ep_hdr(x_tok: str = Header()) -> dict[str, str]:
+        return {"tok": x_tok}
+
+    # Warm compiled plan
+    st_h0, _, b_h0, _ = asyncio.run(
+        _asgi_request(app3, "/hdr", headers=[(b"x-tok", b"abc")])
+    )
+    assert st_h0 == 200 and b_h0 == b'{"tok":"abc"}'
+
+    orig_req_headers = Request.headers
+    seen_req_hdr_stacks: list[tuple[bool, bool, bool]] = []
+
+    def _spy_req_headers(self: Request) -> StarletteHeaders:
+        seen_req_hdr_stacks.append(
+            (
+                isinstance(self.scope.get("fastapi_middleware_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_inner_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_function_astack"), AsyncExitStack),
+            )
+        )
+        assert orig_req_headers.fget is not None
+        return orig_req_headers.fget(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Request, "headers", property(_spy_req_headers))
+        st_h1, _, b_h1, _ = asyncio.run(
+            _asgi_request(app3, "/hdr", headers=[(b"x-tok", b"xyz")])
+        )
+    assert st_h1 == 200 and b_h1 == b'{"tok":"xyz"}'
+    assert seen_req_hdr_stacks == [(True, True, True)]
+
+    orig_headers_init = StarletteHeaders.__init__
+    seen_hdr_init_stacks: list[tuple[bool, bool, bool]] = []
+
+    def _spy_headers_init(
+        self: StarletteHeaders,
+        headers: Any = None,
+        raw: Any = None,
+        scope: Any = None,
+    ) -> None:
+        if scope is not None:
+            seen_hdr_init_stacks.append(
+                (
+                    isinstance(scope.get("fastapi_middleware_astack"), AsyncExitStack),
+                    isinstance(scope.get("fastapi_inner_astack"), AsyncExitStack),
+                    isinstance(scope.get("fastapi_function_astack"), AsyncExitStack),
+                )
+            )
+        orig_headers_init(self, headers=headers, raw=raw, scope=scope)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(StarletteHeaders, "__init__", _spy_headers_init)
+        st_h2, _, b_h2, _ = asyncio.run(
+            _asgi_request(app3, "/hdr", headers=[(b"x-tok", b"qwe")])
+        )
+    assert st_h2 == 200 and b_h2 == b'{"tok":"qwe"}'
+    assert seen_hdr_init_stacks == [(True, True, True)]
+
+    # --- Finding 4: Patching fastapi.routing.AsyncExitStack alone must NOT use it for mw_stack ---
+    app4 = FastAPI()
+
+    @app4.get("/spy-stack")
+    async def _ep_spy_stack(request: Request) -> dict[str, str]:
+        return {"mw": type(request.scope["fastapi_middleware_astack"]).__name__}
+
+    # Warm
+    st_s0, _, _, _ = asyncio.run(_asgi_request(app4, "/spy-stack"))
+    assert st_s0 == 200
+
+    # (a) Plain subclass fails upstream `assert isinstance(file_stack, AsyncExitStack)`
+    # because mw_stack comes from fastapi.middleware.asyncexitstack.AsyncExitStack.
+    class _PlainRoutingSub(AsyncExitStack):
+        pass
+
+    with monkeypatch.context() as mp:
+        mp.setattr(routing_mod, "AsyncExitStack", _PlainRoutingSub)
+        with pytest.raises(AssertionError, match="fastapi_middleware_astack"):
+            asyncio.run(_asgi_request(app4, "/spy-stack"))
+
+    # (b) isinstance-compatible subclass sees mw_stack as real AsyncExitStack
+    # and instantiates exactly 2 routing stacks (request + function), not 3.
+    spy_count = 0
+
+    from abc import ABCMeta
+
+    class _CompatStackMeta(ABCMeta):
+        def __instancecheck__(cls, instance: Any) -> bool:
+            return isinstance(instance, AsyncExitStack)
+
+    class _RoutingOnlySpyStack(AsyncExitStack, metaclass=_CompatStackMeta):
+        def __init__(self) -> None:
+            nonlocal spy_count
+            spy_count += 1
+            super().__init__()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(routing_mod, "AsyncExitStack", _RoutingOnlySpyStack)
+        st_s1, _, b_s1, _ = asyncio.run(_asgi_request(app4, "/spy-stack"))
+    assert st_s1 == 200 and b_s1 == b'{"mw":"AsyncExitStack"}'
+    assert spy_count == 2
+
+    # --- Finding 5: Patched get_route_path runs inside mw_stack after scope["router"] once ---
+    app5 = FastAPI()
+
+    @app5.get("/grp-hit")
+    async def _ep_grp() -> dict[str, int]:
+        return {"ok": 1}
+
+    @app5.get("/multi/{a}/sub/{b}")
+    async def _ep_multi(a: int, b: int) -> dict[str, int]:
+        return {"a": a, "b": b}
+
+    # Warm
+    assert asyncio.run(_asgi_request(app5, "/grp-hit"))[0] == 200
+
+    orig_grp = routing_mod.get_route_path
+    grp_calls: list[tuple[str, bool, bool]] = []
+
+    def _spy_grp(scope: Any) -> str:
+        res = orig_grp(scope)
+        grp_calls.append(
+            (
+                res,
+                "fastapi_middleware_astack" in scope,
+                "router" in scope,
+            )
+        )
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(routing_mod, "get_route_path", _spy_grp)
+        assert asyncio.run(_asgi_request(app5, "/grp-hit"))[0] == 200
+        assert asyncio.run(_asgi_request(app5, "/multi/1/sub/2"))[0] == 200
+        assert asyncio.run(_asgi_request(app5, "/does-not-exist"))[0] == 404
+    assert grp_calls == [
+        ("/grp-hit", True, True),
+        ("/multi/1/sub/2", True, True),
+        ("/does-not-exist", True, True),
+        ("/does-not-exist", True, True),
+    ]
+
+    # --- Finding 6: Malformed ASGI body message returns 400 instead of 500 ---
+    app6 = FastAPI()
+
+    @app6.post("/malformed-body")
+    async def _ep_malformed(item: _Item) -> dict[str, int]:
+        return {"v": item.v}
+
+    # Warm
+    assert (
+        asyncio.run(
+            _asgi_request(
+                app6,
+                "/malformed-body",
+                method="POST",
+                body=b'{"v":1}',
+                headers=[(b"content-type", b"application/json")],
+            )
+        )[0]
+        == 200
+    )
+
+    async def _send_malformed(msg: MutableMapping[str, Any]) -> tuple[int, bytes]:
+        sent: list[MutableMapping[str, Any]] = []
+
+        async def _bad_receive() -> MutableMapping[str, Any]:
+            return msg
+
+        async def _cap_send(m: MutableMapping[str, Any]) -> None:
+            sent.append(m)
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/malformed-body",
+            "raw_path": b"/malformed-body",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        await app6(scope, _bad_receive, _cap_send)
+        st = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        return st, body
+
+    st_m1, b_m1 = asyncio.run(_send_malformed({}))
+    assert st_m1 == 400 and b"There was an error parsing the body" in b_m1
+    st_m2, b_m2 = asyncio.run(_send_malformed({"type": "http.request", "body": 123}))
+    assert st_m2 == 400 and b"There was an error parsing the body" in b_m2
+
+    # --- Finding 7: Unannotated JSON bailout calls _try_serialize_unannotated_json_bytes once ---
+    app7 = FastAPI()
+
+    @app7.get("/bailout-unannotated", response_model=None)
+    async def _ep_bailout() -> Any:
+        return {"m": _Item(v=9)}
+
+    # Warm
+    assert asyncio.run(_asgi_request(app7, "/bailout-unannotated"))[0] == 200
+
+    orig_try_ser = routing_mod._try_serialize_unannotated_json_bytes
+    try_ser_calls = 0
+
+    def _spy_try_ser(obj: Any) -> bytes | None:
+        nonlocal try_ser_calls
+        try_ser_calls += 1
+        return orig_try_ser(obj)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(routing_mod, "_try_serialize_unannotated_json_bytes", _spy_try_ser)
+        st_b7, _, b_b7, _ = asyncio.run(_asgi_request(app7, "/bailout-unannotated"))
+    assert st_b7 == 200 and b_b7 == b'{"m":{"v":9}}'
+    assert try_ser_calls == 1
+
+
+def test_pr57_gate2_pass2_adversarial_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression tests locking all 6 Gate-2 Pass-2 findings:
+    1. Patched Request.__init__ runs AFTER mw_stack is entered in scope and can push callbacks.
+    2. Async TOCTOU across await receive() for Request.json, Request.headers, Request.query_params
+       (both single-chunk and multi-chunk bodies).
+    3. Python 3.11+ parity: route.app is a bound coroutine method (types.MethodType),
+       inspect.iscoroutinefunction(route.app) is True, and iscoroutinefunction(_FusedAPIRouteApp) is False.
+    4. Multi-chunk invalid JSON in _read_body_slow materializes request._headers before raising.
+    5. Stale dep_response snapshot in use_dump_json fast path when @model_serializer mutates
+       response.status_code (201 / 204).
+    6. Early exception in _resolve_direct_http (malformed root_path) sees scope["router"] set.
+    """
+    import types
+
+    from fastapi.exceptions import RequestValidationError
+    from pydantic import model_serializer
+    from starlette.datastructures import Headers as StarletteHeaders
+    from starlette.datastructures import QueryParams as StarletteQueryParams
+
+    # --- Finding 1: Patched Request.__init__ runs inside mw_stack ---
+    app1 = FastAPI()
+
+    @app1.get("/ping")
+    async def _ping() -> dict[str, int]:
+        return {"ok": 1}
+
+    assert asyncio.run(_asgi_request(app1, "/ping"))[0] == 200
+
+    orig_req_init = Request.__init__
+    seen_mw_in_init: list[bool] = []
+    mw_callbacks_ran: list[str] = []
+
+    def _spy_req_init(self: Request, scope: Any, *args: Any, **kwargs: Any) -> None:
+        mw_s = scope.get("fastapi_middleware_astack")
+        seen_mw_in_init.append(isinstance(mw_s, AsyncExitStack))
+        if isinstance(mw_s, AsyncExitStack):
+            mw_s.callback(mw_callbacks_ran.append, "from_req_init")
+        orig_req_init(self, scope, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Request, "__init__", _spy_req_init)
+        st1, _, b1, _ = asyncio.run(_asgi_request(app1, "/ping"))
+    assert st1 == 200 and b1 == b'{"ok":1}'
+    assert seen_mw_in_init == [True]
+    assert mw_callbacks_ran == ["from_req_init"]
+
+    # --- Finding 2: Async TOCTOU across await receive() for Request.json / headers / query_params ---
+    class _Item2(BaseModel):
+        v: int
+
+    app2 = FastAPI()
+
+    @app2.post("/toctou-json")
+    async def _ep_toctou_json(item: _Item2) -> dict[str, int]:
+        return {"v": item.v}
+
+    @app2.post("/toctou-qp")
+    async def _ep_toctou_qp(item: _Item2, q: str) -> dict[str, Any]:
+        return {"v": item.v, "q": q}
+
+    # Warm both compiled plans
+    assert (
+        asyncio.run(
+            _asgi_request(
+                app2,
+                "/toctou-json",
+                method="POST",
+                body=b'{"v":1}',
+                headers=[(b"content-type", b"application/json")],
+            )
+        )[0]
+        == 200
+    )
+    assert (
+        asyncio.run(
+            _asgi_request(
+                app2,
+                "/toctou-qp",
+                method="POST",
+                extra_scope={"query_string": b"q=orig"},
+                body=b'{"v":1}',
+                headers=[(b"content-type", b"application/json")],
+            )
+        )[0]
+        == 200
+    )
+
+    async def _run_raw_chunks(
+        app: FastAPI,
+        path: str,
+        chunks: list[tuple[bytes, bool]],
+        on_first_chunk: Callable[[], None],
+        query_string: bytes = b"",
+    ) -> tuple[int, bytes]:
+        sent: list[MutableMapping[str, Any]] = []
+        idx = 0
+
+        async def _recv() -> MutableMapping[str, Any]:
+            nonlocal idx
+            if idx < len(chunks):
+                if idx == 0:
+                    on_first_chunk()
+                data, more = chunks[idx]
+                idx += 1
+                return {"type": "http.request", "body": data, "more_body": more}
+            return {"type": "http.disconnect"}
+
+        async def _send(m: MutableMapping[str, Any]) -> None:
+            sent.append(m)
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": query_string,
+            "headers": [(b"content-type", b"application/json")],
+        }
+        await app(scope, _recv, _send)
+        st = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        return st, body
+
+    # (2a) Single-chunk + multi-chunk Request.json patched during await receive()
+    seen_json_stacks: list[tuple[bool, bool, bool]] = []
+
+    async def _patched_json(self: Request) -> Any:
+        seen_json_stacks.append(
+            (
+                isinstance(self.scope.get("fastapi_middleware_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_inner_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_function_astack"), AsyncExitStack),
+            )
+        )
+        return {"v": 999}
+
+    for chunks_case in [
+        [(b'{"v":1}', False)],
+        [(b'{"v":', True), (b"1}", False)],
+    ]:
+        seen_json_stacks.clear()
+        with monkeypatch.context() as mp:
+
+            def _patch_json(m: pytest.MonkeyPatch = mp) -> None:
+                m.setattr(Request, "json", _patched_json)
+
+            st_j, b_j = asyncio.run(
+                _run_raw_chunks(app2, "/toctou-json", chunks_case, _patch_json)
+            )
+        assert st_j == 200 and b_j == b'{"v":999}'
+        assert seen_json_stacks == [(True, True, True)]
+
+    # (2b) Single-chunk + multi-chunk Request.headers patched during await receive()
+    orig_req_hdrs = Request.headers
+    seen_hdr_toctou: list[tuple[bool, bool, bool]] = []
+
+    def _spy_hdr_toctou(self: Request) -> StarletteHeaders:
+        seen_hdr_toctou.append(
+            (
+                isinstance(self.scope.get("fastapi_middleware_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_inner_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_function_astack"), AsyncExitStack),
+            )
+        )
+        assert orig_req_hdrs.fget is not None
+        return orig_req_hdrs.fget(self)
+
+    for chunks_case in [
+        [(b'{"v":2}', False)],
+        [(b'{"v":', True), (b"2}", False)],
+    ]:
+        seen_hdr_toctou.clear()
+        with monkeypatch.context() as mp:
+
+            def _patch_hdr(m: pytest.MonkeyPatch = mp) -> None:
+                m.setattr(Request, "headers", property(_spy_hdr_toctou))
+
+            st_h, b_h = asyncio.run(
+                _run_raw_chunks(app2, "/toctou-json", chunks_case, _patch_hdr)
+            )
+        assert st_h == 200 and b_h == b'{"v":2}'
+        assert seen_hdr_toctou and all(x == (True, True, True) for x in seen_hdr_toctou)
+
+    # (2c) Request.query_params patched during await receive() on POST + query param route
+    seen_qp_toctou: list[tuple[bool, bool, bool]] = []
+
+    def _spy_qp_toctou(self: Request) -> StarletteQueryParams:
+        seen_qp_toctou.append(
+            (
+                isinstance(self.scope.get("fastapi_middleware_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_inner_astack"), AsyncExitStack),
+                isinstance(self.scope.get("fastapi_function_astack"), AsyncExitStack),
+            )
+        )
+        return StarletteQueryParams("q=mutated")
+
+    with monkeypatch.context() as mp:
+
+        def _patch_qp(m: pytest.MonkeyPatch = mp) -> None:
+            m.setattr(Request, "query_params", property(_spy_qp_toctou))
+
+        st_q, b_q = asyncio.run(
+            _run_raw_chunks(
+                app2,
+                "/toctou-qp",
+                [(b'{"v":3}', False)],
+                _patch_qp,
+                query_string=b"q=orig",
+            )
+        )
+    assert st_q == 200 and b_q == b'{"v":3,"q":"mutated"}'
+    assert seen_qp_toctou == [(True, True, True)]
+
+    # --- Finding 3: Python 3.11+ coroutine function parity ---
+    app3 = FastAPI()
+    sub3 = APIRouter(prefix="/sub")
+
+    @app3.get("/top")
+    async def _ep_top3() -> dict[str, int]:
+        return {"t": 1}
+
+    @sub3.get("/inc")
+    async def _ep_inc3() -> dict[str, int]:
+        return {"i": 1}
+
+    app3.include_router(sub3)
+    top_route3 = next(
+        r for r in app3.routes if isinstance(r, APIRoute) and r.path == "/top"
+    )
+    assert type(top_route3.app) is types.MethodType
+    assert inspect.iscoroutinefunction(top_route3.app)
+    assert not inspect.iscoroutinefunction(routing_mod._FusedAPIRouteApp)
+    # Trigger included route dispatch & check its effective context app too
+    assert asyncio.run(_asgi_request(app3, "/sub/inc"))[0] == 200
+
+    # --- Finding 4: Multi-chunk invalid JSON materializes request._headers ---
+    app4 = FastAPI()
+    handler_saw_headers: list[bool] = []
+
+    @app4.exception_handler(RequestValidationError)
+    async def _rve_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        handler_saw_headers.append("_headers" in request.__dict__)
+        return JSONResponse({"err": "invalid"}, status_code=422)
+
+    @app4.post("/mc-invalid")
+    async def _ep_mc(item: _Item2) -> dict[str, int]:
+        return {"v": item.v}
+
+    # Warm compiled plan
+    assert (
+        asyncio.run(
+            _asgi_request(
+                app4,
+                "/mc-invalid",
+                method="POST",
+                body=b'{"v":1}',
+                headers=[(b"content-type", b"application/json")],
+            )
+        )[0]
+        == 200
+    )
+
+    st_mc, b_mc = asyncio.run(
+        _run_raw_chunks(
+            app4,
+            "/mc-invalid",
+            [(b'{"v":', True), (b"broken}", False)],
+            lambda: None,
+        )
+    )
+    assert st_mc == 422 and b_mc == b'{"err":"invalid"}'
+    assert handler_saw_headers == [True]
+
+    # --- Finding 5: Stale dep_response snapshot in use_dump_json fast path ---
+    active_resp_ref: list[Response | None] = [None]
+    target_status_ref: list[int] = [201]
+
+    class _MutOut(BaseModel):
+        x: int
+
+        @model_serializer
+        def _ser(self) -> dict[str, int]:
+            resp = active_resp_ref[0]
+            if resp is not None:
+                resp.status_code = target_status_ref[0]
+            return {"x": self.x}
+
+    app5 = FastAPI()
+
+    @app5.get("/mut-out", response_model=_MutOut)
+    async def _ep_mut_out(response: Response) -> _MutOut:
+        active_resp_ref[0] = response
+        return _MutOut(x=7)
+
+    target_status_ref[0] = 201
+    st_m201, _, b_m201, _ = asyncio.run(_asgi_request(app5, "/mut-out"))
+    assert st_m201 == 201 and b_m201 == b'{"x":7}'
+
+    target_status_ref[0] = 204
+    st_m204, _, b_m204, _ = asyncio.run(_asgi_request(app5, "/mut-out"))
+    assert st_m204 == 204 and b_m204 == b""
+
+    # --- Finding 6: Early exception inside _resolve_direct_http sees scope["router"] ---
+    app6 = FastAPI()
+    seen_router_in_exc: list[bool] = []
+
+    @app6.exception_handler(TypeError)
+    async def _exc6(request: Request, exc: TypeError) -> JSONResponse:
+        seen_router_in_exc.append(request.scope.get("router") is app6.router)
+        return JSONResponse({"caught": type(exc).__name__}, status_code=500)
+
+    @app6.get("/r6")
+    async def _ep_r6() -> dict[str, int]:
+        return {"ok": 1}
+
+    assert asyncio.run(_asgi_request(app6, "/r6"))[0] == 200
+
+    async def _run_bad_root_path() -> tuple[int, bytes]:
+        sent: list[MutableMapping[str, Any]] = []
+
+        async def _recv() -> MutableMapping[str, Any]:
+            return {"type": "http.disconnect"}
+
+        async def _send(m: MutableMapping[str, Any]) -> None:
+            sent.append(m)
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/r6",
+            "raw_path": b"/r6",
+            "root_path": 123,
+            "query_string": b"",
+            "headers": [],
+        }
+        await app6(scope, _recv, _send)
+        st = next(m["status"] for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        return st, body
+
+    st6, _ = asyncio.run(_run_bad_root_path())
+    assert st6 == 500
+    assert seen_router_in_exc == [True]
