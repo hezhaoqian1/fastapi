@@ -172,6 +172,8 @@ from fastapi.utils import (
     is_body_allowed_for_status_code,
 )
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import SchemaSerializer as _PydanticSchemaSerializer
+from pydantic_core import core_schema as _pydantic_core_schema
 from starlette import routing
 from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import get_route_path, is_async_callable
@@ -578,6 +580,10 @@ _RICH_JSON_CONVERTERS: dict[type[Any], Callable[[Any], Any]] = {
     ipaddress.IPv6Network: str,
 }
 _RICH_JSON_CONVERTER_GET = _RICH_JSON_CONVERTERS.get
+_DATETIME_CLS = datetime.datetime
+_DATETIME_ISOFORMAT: Any = datetime.datetime.isoformat
+_UUID_CLS = uuid.UUID
+_DECIMAL_CLS = Decimal
 _RICH_JSON_SEQ_TYPES: frozenset[type[Any]] = frozenset((set, frozenset, deque))
 _ENUM_VALUE_PROP: Any = Enum.__dict__["value"]
 _ENUM_VALUE_IS_DATA_DESCRIPTOR: bool = any(
@@ -589,13 +595,21 @@ _DC_ATTR_MISSING: Any = object()
 _JSON_PREP_BAILOUT: Any = object()
 _DC_FORBIDDEN_BASES = (BaseModel, dict, list, tuple, str, int, float)
 # WeakKeyDictionary mapping a dataclass type to:
-#   (id(dc_fields_map), raw_keys, field_names, can_fast, is_slotted, no_cls_attrs)
-# Values hold only primitive ints, bools, and str tuples (never referencing cls,
-# Field objects, or descriptors) so dynamically created dataclass types are
-# always garbage-collected cleanly.
+#   (id(dc_fields_map), raw_keys, field_names, can_fast, is_slotted, no_cls_attrs, forbidden_cls_keys)
+# Values hold only primitive ints, bools, and str tuples/frozensets (never
+# referencing cls, Field objects, or descriptors) so dynamically created
+# dataclass types are always garbage-collected cleanly.
 _fast_dc_json_cache: weakref.WeakKeyDictionary[
     type[Any],
-    tuple[int, tuple[str, ...], tuple[str, ...], bool, bool, bool],
+    tuple[
+        int,
+        tuple[str, ...],
+        tuple[str, ...],
+        bool,
+        bool,
+        bool,
+        frozenset[str],
+    ],
 ] = weakref.WeakKeyDictionary()
 _fast_dc_json_lock = threading.Lock()
 
@@ -756,10 +770,7 @@ def _get_fast_dc_json_meta(
         cached_is_slotted = cached[4]
         mro = cls.__mro__
         if cached_can_fast and cached[5] and len(mro) == 2:
-            cls_dict = cls.__dict__
-            if "__getattr__" not in cls_dict and not any(
-                n in cls_dict for n in cached_names
-            ):
+            if cls.__dict__.keys().isdisjoint(cached[6]):
                 return cached_names, True, False
         elif cached_can_fast and _dc_descriptor_layout_matches(
             cls, mro[:-1], cached_names, cached_is_slotted
@@ -800,11 +811,9 @@ def _get_fast_dc_json_meta(
             can_fast = False
     is_slotted = can_fast and all_member_slots
     no_cls_attrs = False
+    forbidden_cls_keys: frozenset[str] = frozenset((*field_names, "__getattr__"))
     if can_fast and not is_slotted and len(mro) == 2:
-        cls_dict = cls.__dict__
-        no_cls_attrs = "__getattr__" not in cls_dict and all(
-            n not in cls_dict for n in field_names
-        )
+        no_cls_attrs = cls.__dict__.keys().isdisjoint(forbidden_cls_keys)
     entry = (
         fields_id,
         raw_keys,
@@ -812,6 +821,7 @@ def _get_fast_dc_json_meta(
         can_fast,
         is_slotted,
         no_cls_attrs,
+        forbidden_cls_keys,
     )
     with _fast_dc_json_lock:
         try:
@@ -843,6 +853,468 @@ def _is_safe_fast_enum_type(cls: type[Any]) -> bool:
     return value_attr is _ENUM_VALUE_PROP
 
 
+def _prepare_dict_list_json_value(
+    obj: list[Any],
+    next_depth: int,
+    ctx: list[Any],
+) -> Any:
+    _type = type
+    _str = str
+    _int = int
+    _float = float
+    _dict = dict
+    _list = list
+    _len = len
+    _map = map
+    pure = _PURE_JSON_PRIMITIVES
+    _issuperset = _PURE_JSON_ISSUPERSET
+    _rich_get = _RICH_JSON_CONVERTER_GET
+    _dt_cls = _DATETIME_CLS
+    _dt_iso = _DATETIME_ISOFORMAT
+    _uuid_cls = _UUID_CLS
+    _dec_cls = _DECIMAL_CLS
+
+    sub_next_depth = next_depth + 1
+    can_sub_dict = sub_next_depth < 32
+    out_ld: list[Any] | None = None
+    allow_rich = ctx[0]
+    last_enum_t: Any = None
+    for idx, item in enumerate(obj):
+        it = _type(item)
+        if it is _dict:
+            sub_out: dict[str, Any] | None = None
+            for k, v in item.items():
+                if _type(k) is not _str or (k and k[0] == "_" and k.startswith("_sa")):
+                    return _JSON_PREP_BAILOUT
+                vt = _type(v)
+                if vt in pure:
+                    continue
+                if vt is _list:
+                    if not v:
+                        continue
+                    lv = _len(v)
+                    if _type(v[0]) in pure and (
+                        lv == 1
+                        or (
+                            _type(v[1]) in pure
+                            and (lv == 2 or (_type(v[2]) in pure and lv == 3))
+                        )
+                        or (lv > 3 and _issuperset(_map(_type, v)))
+                    ):
+                        continue
+                    if isinstance(v[0], BaseModel):
+                        ctx[2] = True
+                        return _JSON_PREP_BAILOUT
+                    nv = _prepare_json_response_value(v, sub_next_depth, ctx)
+                    allow_rich = ctx[0]
+                elif vt is _dict:
+                    if not v:
+                        continue
+                    if can_sub_dict:
+                        flat_pure = True
+                        for sk, sv in v.items():
+                            if (
+                                _type(sk) is not _str
+                                or (sk and sk[0] == "_" and sk.startswith("_sa"))
+                                or _type(sv) not in pure
+                            ):
+                                flat_pure = False
+                                break
+                        if flat_pure:
+                            continue
+                    nv = _prepare_json_response_value(v, sub_next_depth, ctx)
+                    allow_rich = ctx[0]
+                else:
+                    if allow_rich is None:
+                        allow_rich = _encoders_by_type_is_default()
+                        ctx[0] = allow_rich
+                    if not allow_rich:
+                        if isinstance(v, BaseModel):
+                            ctx[2] = True
+                        return _JSON_PREP_BAILOUT
+                    if vt is _dt_cls:
+                        nv = _dt_iso(v)
+                    elif vt is _uuid_cls:
+                        nv = _str(v)
+                    elif vt is _dec_cls:
+                        exp = v.as_tuple().exponent
+                        nv = _int(v) if _type(exp) is _int and exp >= 0 else _float(v)
+                    elif vt is last_enum_t:
+                        try:
+                            ev = v.__dict__["_value_"]
+                        except KeyError:
+                            return _JSON_PREP_BAILOUT
+                        if _type(ev) in pure:
+                            nv = ev
+                        else:
+                            nv = _prepare_json_response_value(
+                                ev, sub_next_depth + 1, ctx
+                            )
+                    else:
+                        conv = _rich_get(vt)
+                        if conv is not None:
+                            nv = conv(v)
+                        elif isinstance(v, BaseModel):
+                            ctx[2] = True
+                            return _JSON_PREP_BAILOUT
+                        else:
+                            nv = _prepare_json_response_value(v, sub_next_depth, ctx)
+                            if (
+                                nv is not _JSON_PREP_BAILOUT
+                                and ctx[1] is not None
+                                and ctx[1].get(vt) == 1
+                            ):
+                                last_enum_t = vt
+                if nv is _JSON_PREP_BAILOUT:
+                    return _JSON_PREP_BAILOUT
+                if nv is not v:
+                    if sub_out is None:
+                        sub_out = item.copy()
+                    sub_out[k] = nv
+            if sub_out is not None:
+                if out_ld is None:
+                    out_ld = obj.copy()
+                out_ld[idx] = sub_out
+        elif it in pure:
+            continue
+        else:
+            nv = _prepare_json_response_value(item, next_depth, ctx)
+            allow_rich = ctx[0]
+            if nv is _JSON_PREP_BAILOUT:
+                return _JSON_PREP_BAILOUT
+            if nv is not item:
+                if out_ld is None:
+                    out_ld = obj.copy()
+                out_ld[idx] = nv
+    return obj if out_ld is None else out_ld
+
+
+def _prepare_dataclass_list_json_value(
+    obj: list[Any],
+    first_t: type[Any],
+    fnames: tuple[str, ...],
+    n_fields: int,
+    next_depth: int,
+    ctx: list[Any],
+    type_cache: dict[type[Any], Any],
+) -> Any:
+    _type = type
+    _str = str
+    _int = int
+    _float = float
+    _dict = dict
+    _list = list
+    _len = len
+    _map = map
+    pure = _PURE_JSON_PRIMITIVES
+    _issuperset = _PURE_JSON_ISSUPERSET
+    _rich_get = _RICH_JSON_CONVERTER_GET
+    _dt_cls = _DATETIME_CLS
+    _dt_iso = _DATETIME_ISOFORMAT
+    _uuid_cls = _UUID_CLS
+    _dec_cls = _DECIMAL_CLS
+
+    dc_next_depth = next_depth + 1
+    can_sub_dc_list = dc_next_depth + 1 < 32
+    can_nested_dc = dc_next_depth < 32
+    out_dc_list: list[Any] = []
+    append = out_dc_list.append
+    last_enum_t: Any = None
+    last_sub_dc_t: Any = None
+    last_sub_dc_fnames: tuple[str, ...] = ()
+    last_sub_dc_n = 0
+    last_nested_dc_t: Any = None
+    last_nested_dc_fnames: tuple[str, ...] = ()
+    likely_converts = False
+    for item in obj:
+        if _type(item) is first_t:
+            d = item.__dict__
+            if likely_converts:
+                dc_built: dict[str, Any] = {}
+                key_ok = True
+                for k in fnames:
+                    try:
+                        v = d[k]
+                    except KeyError:
+                        key_ok = False
+                        break
+                    vt = _type(v)
+                    if vt in pure:
+                        dc_built[k] = v
+                        continue
+                    if vt is _dt_cls:
+                        dc_built[k] = _dt_iso(v)
+                        continue
+                    if vt is _uuid_cls:
+                        dc_built[k] = _str(v)
+                        continue
+                    if vt is _dec_cls:
+                        exp = v.as_tuple().exponent
+                        dc_built[k] = (
+                            _int(v) if _type(exp) is _int and exp >= 0 else _float(v)
+                        )
+                        continue
+                    if vt is last_enum_t:
+                        try:
+                            ev = v.__dict__["_value_"]
+                        except KeyError:
+                            return _JSON_PREP_BAILOUT
+                        if _type(ev) in pure:
+                            dc_built[k] = ev
+                        else:
+                            nv = _prepare_json_response_value(
+                                ev, dc_next_depth + 1, ctx
+                            )
+                            if nv is _JSON_PREP_BAILOUT:
+                                return _JSON_PREP_BAILOUT
+                            dc_built[k] = nv
+                        continue
+                    if vt is _list:
+                        if not v:
+                            dc_built[k] = v
+                            continue
+                        lv = _len(v)
+                        if _type(v[0]) in pure and (
+                            lv == 1
+                            or (
+                                _type(v[1]) in pure
+                                and (lv == 2 or (_type(v[2]) in pure and lv == 3))
+                            )
+                            or (lv > 3 and _issuperset(_map(_type, v)))
+                        ):
+                            dc_built[k] = v
+                            continue
+                        if can_sub_dc_list:
+                            st0 = _type(v[0])
+                            if st0 is not last_sub_dc_t and (
+                                st0 not in pure
+                                and st0 is not _dict
+                                and st0 is not _list
+                                and st0 is not tuple
+                                and _rich_get(st0) is None
+                            ):
+                                sm = type_cache.get(st0)
+                                if sm is None:
+                                    sd_map = getattr(
+                                        st0,
+                                        "__dataclass_fields__",
+                                        _DC_ATTR_MISSING,
+                                    )
+                                    if (
+                                        sd_map is not _DC_ATTR_MISSING
+                                        and not isinstance(v[0], type)
+                                        and _type(sd_map) is _dict
+                                    ):
+                                        sfn, scf, ssl = _get_fast_dc_json_meta(
+                                            st0, sd_map
+                                        )
+                                        sm = (sfn, ssl, _len(sfn)) if scf else False
+                                        type_cache[st0] = sm
+                                if isinstance(sm, tuple) and not sm[1] and sm[2] > 0:
+                                    last_sub_dc_t = st0
+                                    last_sub_dc_fnames = sm[0]
+                                    last_sub_dc_n = sm[2]
+                            if st0 is last_sub_dc_t:
+                                sub_list: list[Any] = []
+                                sub_append = sub_list.append
+                                for sub_item in v:
+                                    if _type(sub_item) is last_sub_dc_t:
+                                        sd = sub_item.__dict__
+                                        if (
+                                            _len(sd) == last_sub_dc_n
+                                            and tuple(sd) == last_sub_dc_fnames
+                                        ):
+                                            sd_out: dict[str, Any] | None = None
+                                            sd_ok = True
+                                            for sk, sv in sd.items():
+                                                svt = _type(sv)
+                                                if svt in pure:
+                                                    continue
+                                                if svt is _dt_cls:
+                                                    snv: Any = _dt_iso(sv)
+                                                elif svt is _uuid_cls:
+                                                    snv = _str(sv)
+                                                elif svt is _dec_cls:
+                                                    sexp = sv.as_tuple().exponent
+                                                    snv = (
+                                                        _int(sv)
+                                                        if _type(sexp) is _int
+                                                        and sexp >= 0
+                                                        else _float(sv)
+                                                    )
+                                                else:
+                                                    sd_ok = False
+                                                    break
+                                                if sd_out is None:
+                                                    sd_out = sd.copy()
+                                                sd_out[sk] = snv
+                                            if sd_ok:
+                                                sub_append(
+                                                    sd if sd_out is None else sd_out
+                                                )
+                                                continue
+                                    snv_fb = _prepare_json_response_value(
+                                        sub_item,
+                                        dc_next_depth + 1,
+                                        ctx,
+                                    )
+                                    if snv_fb is _JSON_PREP_BAILOUT:
+                                        return _JSON_PREP_BAILOUT
+                                    sub_append(snv_fb)
+                                dc_built[k] = sub_list
+                                continue
+                        nv = _prepare_json_response_value(v, dc_next_depth, ctx)
+                        if nv is _JSON_PREP_BAILOUT:
+                            return _JSON_PREP_BAILOUT
+                        dc_built[k] = nv
+                        continue
+                    if can_nested_dc and vt is last_nested_dc_t:
+                        nd = v.__dict__
+                        nd_built: dict[str, Any] = {}
+                        nd_ok = True
+                        for nk in last_nested_dc_fnames:
+                            try:
+                                nv_i = nd[nk]
+                            except KeyError:
+                                nd_ok = False
+                                break
+                            nvt = _type(nv_i)
+                            if nvt in pure:
+                                nd_built[nk] = nv_i
+                            elif nvt is _dt_cls:
+                                nd_built[nk] = _dt_iso(nv_i)
+                            elif nvt is _uuid_cls:
+                                nd_built[nk] = _str(nv_i)
+                            elif nvt is _dec_cls:
+                                nexp = nv_i.as_tuple().exponent
+                                nd_built[nk] = (
+                                    _int(nv_i)
+                                    if _type(nexp) is _int and nexp >= 0
+                                    else _float(nv_i)
+                                )
+                            elif nvt is last_enum_t:
+                                try:
+                                    nev = nv_i.__dict__["_value_"]
+                                except KeyError:
+                                    return _JSON_PREP_BAILOUT
+                                if _type(nev) in pure:
+                                    nd_built[nk] = nev
+                                else:
+                                    nd_ok = False
+                                    break
+                            else:
+                                nd_ok = False
+                                break
+                        if nd_ok:
+                            dc_built[k] = nd_built
+                            continue
+                    conv = _rich_get(vt)
+                    if conv is not None:
+                        dc_built[k] = conv(v)
+                    else:
+                        nv = _prepare_json_response_value(v, dc_next_depth, ctx)
+                        if nv is _JSON_PREP_BAILOUT:
+                            return _JSON_PREP_BAILOUT
+                        tc_entry = type_cache.get(vt)
+                        if tc_entry == 1:
+                            last_enum_t = vt
+                        elif (
+                            can_nested_dc
+                            and isinstance(tc_entry, tuple)
+                            and not tc_entry[1]
+                            and tc_entry[2] > 0
+                        ):
+                            last_nested_dc_t = vt
+                            last_nested_dc_fnames = tc_entry[0]
+                        dc_built[k] = nv
+                if key_ok:
+                    append(dc_built)
+                    continue
+            elif _len(d) == n_fields and tuple(d) == fnames:
+                dc_out: dict[str, Any] | None = None
+                for k, v in d.items():
+                    vt = _type(v)
+                    if vt in pure:
+                        continue
+                    if vt is _dt_cls:
+                        nv = _dt_iso(v)
+                    elif vt is _uuid_cls:
+                        nv = _str(v)
+                    elif vt is _dec_cls:
+                        exp = v.as_tuple().exponent
+                        nv = _int(v) if _type(exp) is _int and exp >= 0 else _float(v)
+                    elif vt is last_enum_t:
+                        try:
+                            ev = v.__dict__["_value_"]
+                        except KeyError:
+                            return _JSON_PREP_BAILOUT
+                        if _type(ev) in pure:
+                            nv = ev
+                        else:
+                            nv = _prepare_json_response_value(
+                                ev, dc_next_depth + 1, ctx
+                            )
+                            if nv is _JSON_PREP_BAILOUT:
+                                return _JSON_PREP_BAILOUT
+                    elif vt is _list:
+                        if not v:
+                            continue
+                        lv = _len(v)
+                        if _type(v[0]) in pure and (
+                            lv == 1
+                            or (
+                                _type(v[1]) in pure
+                                and (lv == 2 or (_type(v[2]) in pure and lv == 3))
+                            )
+                            or (lv > 3 and _issuperset(_map(_type, v)))
+                        ):
+                            continue
+                        nv = _prepare_json_response_value(v, dc_next_depth, ctx)
+                        if nv is _JSON_PREP_BAILOUT:
+                            return _JSON_PREP_BAILOUT
+                        if can_sub_dc_list:
+                            st0 = _type(v[0])
+                            sm0 = type_cache.get(st0)
+                            if isinstance(sm0, tuple) and not sm0[1] and sm0[2] > 0:
+                                last_sub_dc_t = st0
+                                last_sub_dc_fnames = sm0[0]
+                                last_sub_dc_n = sm0[2]
+                    else:
+                        conv = _rich_get(vt)
+                        if conv is not None:
+                            nv = conv(v)
+                        else:
+                            nv = _prepare_json_response_value(v, dc_next_depth, ctx)
+                            if nv is _JSON_PREP_BAILOUT:
+                                return _JSON_PREP_BAILOUT
+                            tc_entry = type_cache.get(vt)
+                            if tc_entry == 1:
+                                last_enum_t = vt
+                            elif (
+                                can_nested_dc
+                                and isinstance(tc_entry, tuple)
+                                and not tc_entry[1]
+                                and tc_entry[2] > 0
+                            ):
+                                last_nested_dc_t = vt
+                                last_nested_dc_fnames = tc_entry[0]
+                    if nv is not v:
+                        if dc_out is None:
+                            dc_out = d.copy()
+                        dc_out[k] = nv
+                if dc_out is not None:
+                    likely_converts = True
+                    append(dc_out)
+                else:
+                    append(d)
+                continue
+        nv = _prepare_json_response_value(item, next_depth, ctx)
+        if nv is _JSON_PREP_BAILOUT:
+            return _JSON_PREP_BAILOUT
+        append(nv)
+    return out_dc_list
+
+
 def _prepare_json_response_value(
     obj: Any,
     depth: int,
@@ -850,12 +1322,14 @@ def _prepare_json_response_value(
 ) -> Any:
     """Single-pass copy-on-write preparation for sound pure-C JSON encoding.
 
-    ``ctx`` is a 2-element per-call state list ``[allow_rich, type_cache]``:
+    ``ctx`` is a 3-element per-call state list ``[allow_rich, type_cache, has_model]``:
     - ``ctx[0]``: ``None`` (lazily checks ``_encoders_by_type_is_default()`` on
       first non-pure value), ``True`` (rich stdlib/dataclass/Enum enabled), or
       ``False`` (pure JSON only).
     - ``ctx[1]``: lazily created per-call ``dict[type, Any]`` caching dataclass
       and Enum metadata across homogeneous payloads.
+    - ``ctx[2]``: ``True`` if bailout was caused by encountering a ``BaseModel``
+      (enabling direct envelope byte assembly without altering the bailout sentinel).
 
     Returns a pure-JSON object graph (exact ``str``/``int``/``float``/``bool``/
     ``None``/``dict``/``list``/``tuple``, depth < 32, no ``_sa*`` keys) sharing
@@ -879,10 +1353,21 @@ def _prepare_json_response_value(
             if vt in pure:
                 continue
             if vt is list:
-                if not v or (
-                    type(v[0]) in pure and _PURE_JSON_ISSUPERSET(map(type, v))
+                if not v:
+                    continue
+                lv = len(v)
+                if type(v[0]) in pure and (
+                    lv == 1
+                    or (
+                        type(v[1]) in pure
+                        and (lv == 2 or (type(v[2]) in pure and lv == 3))
+                    )
+                    or (lv > 3 and _PURE_JSON_ISSUPERSET(map(type, v)))
                 ):
                     continue
+                if isinstance(v[0], BaseModel):
+                    ctx[2] = True
+                    return _JSON_PREP_BAILOUT
                 nv = _prepare_json_response_value(v, next_depth, ctx)
             elif vt is dict:
                 if not v:
@@ -910,6 +1395,9 @@ def _prepare_json_response_value(
                     if not allow_rich:
                         return _JSON_PREP_BAILOUT
                     nv = conv(v)
+                elif isinstance(v, BaseModel):
+                    ctx[2] = True
+                    return _JSON_PREP_BAILOUT
                 else:
                     nv = _prepare_json_response_value(v, next_depth, ctx)
             if nv is _JSON_PREP_BAILOUT:
@@ -923,91 +1411,30 @@ def _prepare_json_response_value(
     if obj_type is list:
         if not obj:
             return obj
-        first_t = type(obj[0])
+        first = obj[0]
+        first_t = type(first)
         if first_t in pure:
-            if _PURE_JSON_ISSUPERSET(map(type, obj)):
+            lobj = len(obj)
+            if (
+                lobj == 1
+                or (
+                    type(obj[1]) in pure
+                    and (lobj == 2 or (type(obj[2]) in pure and lobj == 3))
+                )
+                or (lobj > 3 and _PURE_JSON_ISSUPERSET(map(type, obj)))
+            ):
                 return obj
         elif first_t is dict and next_depth < 32:
-            sub_next_depth = next_depth + 1
-            out_ld: list[Any] | None = None
-            for idx, item in enumerate(obj):
-                it = type(item)
-                if it is dict:
-                    sub_out: dict[str, Any] | None = None
-                    for k, v in item.items():
-                        if type(k) is not str or (
-                            k and k[0] == "_" and k.startswith("_sa")
-                        ):
-                            return _JSON_PREP_BAILOUT
-                        vt = type(v)
-                        if vt in pure:
-                            continue
-                        if vt is list:
-                            if not v or (
-                                type(v[0]) in pure
-                                and _PURE_JSON_ISSUPERSET(map(type, v))
-                            ):
-                                continue
-                            nv = _prepare_json_response_value(v, sub_next_depth, ctx)
-                        elif vt is dict:
-                            if not v:
-                                continue
-                            if sub_next_depth < 32:
-                                flat_pure = True
-                                for sk, sv in v.items():
-                                    if (
-                                        type(sk) is not str
-                                        or (
-                                            sk and sk[0] == "_" and sk.startswith("_sa")
-                                        )
-                                        or type(sv) not in pure
-                                    ):
-                                        flat_pure = False
-                                        break
-                                if flat_pure:
-                                    continue
-                            nv = _prepare_json_response_value(v, sub_next_depth, ctx)
-                        else:
-                            conv = _RICH_JSON_CONVERTER_GET(vt)
-                            if conv is not None:
-                                allow_rich = ctx[0]
-                                if allow_rich is None:
-                                    allow_rich = _encoders_by_type_is_default()
-                                    ctx[0] = allow_rich
-                                if not allow_rich:
-                                    return _JSON_PREP_BAILOUT
-                                nv = conv(v)
-                            else:
-                                nv = _prepare_json_response_value(
-                                    v, sub_next_depth, ctx
-                                )
-                        if nv is _JSON_PREP_BAILOUT:
-                            return _JSON_PREP_BAILOUT
-                        if nv is not v:
-                            if sub_out is None:
-                                sub_out = item.copy()
-                            sub_out[k] = nv
-                    if sub_out is not None:
-                        if out_ld is None:
-                            out_ld = obj.copy()
-                        out_ld[idx] = sub_out
-                elif it in pure:
-                    continue
-                else:
-                    nv = _prepare_json_response_value(item, next_depth, ctx)
-                    if nv is _JSON_PREP_BAILOUT:
-                        return _JSON_PREP_BAILOUT
-                    if nv is not item:
-                        if out_ld is None:
-                            out_ld = obj.copy()
-                        out_ld[idx] = nv
-            return obj if out_ld is None else out_ld
+            return _prepare_dict_list_json_value(obj, next_depth, ctx)
         elif (
             first_t is not list
             and first_t is not tuple
             and next_depth < 32
             and _RICH_JSON_CONVERTER_GET(first_t) is None
         ):
+            if isinstance(first, BaseModel):
+                ctx[2] = True
+                return _JSON_PREP_BAILOUT
             allow_rich = ctx[0]
             if allow_rich is None:
                 allow_rich = _encoders_by_type_is_default()
@@ -1024,7 +1451,7 @@ def _prepare_json_response_value(
                     first_t, "__dataclass_fields__", _DC_ATTR_MISSING
                 )
                 if dc_fields_map is not _DC_ATTR_MISSING and not isinstance(
-                    obj[0], type
+                    first, type
                 ):
                     if type(dc_fields_map) is dict:
                         fnames, can_fast, is_slotted = _get_fast_dc_json_meta(
@@ -1040,47 +1467,15 @@ def _prepare_json_response_value(
                         type_cache[first_t] = False
                         return _JSON_PREP_BAILOUT
             if isinstance(dc_meta, tuple) and not dc_meta[1] and dc_meta[2] > 0:
-                fnames, _, n_fields = dc_meta
-                dc_next_depth = next_depth + 1
-                out_dc_list: list[Any] = []
-                append = out_dc_list.append
-                for item in obj:
-                    if type(item) is first_t:
-                        d = item.__dict__
-                        if len(d) == n_fields and tuple(d) == fnames:
-                            dc_out: dict[str, Any] | None = None
-                            for k, v in d.items():
-                                vt = type(v)
-                                if vt in pure:
-                                    continue
-                                if vt is list and (
-                                    not v
-                                    or (
-                                        type(v[0]) in pure
-                                        and _PURE_JSON_ISSUPERSET(map(type, v))
-                                    )
-                                ):
-                                    continue
-                                conv = _RICH_JSON_CONVERTER_GET(vt)
-                                if conv is not None:
-                                    nv = conv(v)
-                                else:
-                                    nv = _prepare_json_response_value(
-                                        v, dc_next_depth, ctx
-                                    )
-                                    if nv is _JSON_PREP_BAILOUT:
-                                        return _JSON_PREP_BAILOUT
-                                if nv is not v:
-                                    if dc_out is None:
-                                        dc_out = d.copy()
-                                    dc_out[k] = nv
-                            append(d if dc_out is None else dc_out)
-                            continue
-                    nv = _prepare_json_response_value(item, next_depth, ctx)
-                    if nv is _JSON_PREP_BAILOUT:
-                        return _JSON_PREP_BAILOUT
-                    append(nv)
-                return out_dc_list
+                return _prepare_dataclass_list_json_value(
+                    obj,
+                    first_t,
+                    dc_meta[0],
+                    dc_meta[2],
+                    next_depth,
+                    ctx,
+                    type_cache,
+                )
 
         out_list: list[Any] | None = None
         for idx, item in enumerate(obj):
@@ -1107,7 +1502,16 @@ def _prepare_json_response_value(
         return obj if out_list is None else out_list
 
     if obj_type is tuple:
-        if not obj or (type(obj[0]) in pure and _PURE_JSON_ISSUPERSET(map(type, obj))):
+        if not obj:
+            return obj
+        lt = len(obj)
+        if type(obj[0]) in pure and (
+            lt == 1
+            or (
+                type(obj[1]) in pure and (lt == 2 or (type(obj[2]) in pure and lt == 3))
+            )
+            or (lt > 3 and _PURE_JSON_ISSUPERSET(map(type, obj)))
+        ):
             return obj
         out_t: list[Any] | None = None
         for idx, item in enumerate(obj):
@@ -1133,12 +1537,24 @@ def _prepare_json_response_value(
                 out_t[idx] = nv
         return obj if out_t is None else out_t
 
+    if isinstance(obj, BaseModel):
+        ctx[2] = True
+        return _JSON_PREP_BAILOUT
+
     allow_rich = ctx[0]
     if allow_rich is None:
         allow_rich = _encoders_by_type_is_default()
         ctx[0] = allow_rich
     if not allow_rich:
         return _JSON_PREP_BAILOUT
+
+    if obj_type is _DATETIME_CLS:
+        return _DATETIME_ISOFORMAT(obj)
+    if obj_type is _UUID_CLS:
+        return str(obj)
+    if obj_type is _DECIMAL_CLS:
+        exp = obj.as_tuple().exponent
+        return int(obj) if type(exp) is int and exp >= 0 else float(obj)
 
     conv = _RICH_JSON_CONVERTER_GET(obj_type)
     if conv is not None:
@@ -1181,7 +1597,7 @@ def _prepare_json_response_value(
                 return _JSON_PREP_BAILOUT
             cached = (field_names, is_slotted, len(field_names))
             type_cache[obj_type] = cached
-        elif isinstance(obj, Enum) and not isinstance(obj, BaseModel):
+        elif isinstance(obj, Enum):
             if _is_safe_fast_enum_type(obj_type):
                 cached = 1
                 type_cache[obj_type] = cached
@@ -1196,8 +1612,9 @@ def _prepare_json_response_value(
         return _JSON_PREP_BAILOUT
 
     if not isinstance(cached, tuple):
-        ev = obj.__dict__.get("_value_", _DC_ATTR_MISSING)
-        if ev is _DC_ATTR_MISSING:
+        try:
+            ev = obj.__dict__["_value_"]
+        except KeyError:
             return _JSON_PREP_BAILOUT
         evt = type(ev)
         if evt in pure:
@@ -1218,18 +1635,37 @@ def _prepare_json_response_value(
                 vt = type(v)
                 if vt in pure:
                     continue
-                if vt is list and (
-                    not v
-                    or (type(v[0]) in pure and _PURE_JSON_ISSUPERSET(map(type, v)))
-                ):
-                    continue
-                conv = _RICH_JSON_CONVERTER_GET(vt)
-                if conv is not None:
-                    nv = conv(v)
-                else:
+                if vt is _DATETIME_CLS:
+                    nv = _DATETIME_ISOFORMAT(v)
+                elif vt is _UUID_CLS:
+                    nv = str(v)
+                elif vt is _DECIMAL_CLS:
+                    exp = v.as_tuple().exponent
+                    nv = int(v) if type(exp) is int and exp >= 0 else float(v)
+                elif vt is list:
+                    if not v:
+                        continue
+                    lv = len(v)
+                    if type(v[0]) in pure and (
+                        lv == 1
+                        or (
+                            type(v[1]) in pure
+                            and (lv == 2 or (type(v[2]) in pure and lv == 3))
+                        )
+                        or (lv > 3 and _PURE_JSON_ISSUPERSET(map(type, v)))
+                    ):
+                        continue
                     nv = _prepare_json_response_value(v, next_depth, ctx)
                     if nv is _JSON_PREP_BAILOUT:
                         return _JSON_PREP_BAILOUT
+                else:
+                    conv = _RICH_JSON_CONVERTER_GET(vt)
+                    if conv is not None:
+                        nv = conv(v)
+                    else:
+                        nv = _prepare_json_response_value(v, next_depth, ctx)
+                        if nv is _JSON_PREP_BAILOUT:
+                            return _JSON_PREP_BAILOUT
                 if nv is not v:
                     if dc_out is None:
                         dc_out = d.copy()
@@ -1243,6 +1679,13 @@ def _prepare_json_response_value(
             vt = type(v)
             if vt in pure:
                 dc_res[name] = v
+            elif vt is _DATETIME_CLS:
+                dc_res[name] = _DATETIME_ISOFORMAT(v)
+            elif vt is _UUID_CLS:
+                dc_res[name] = str(v)
+            elif vt is _DECIMAL_CLS:
+                exp = v.as_tuple().exponent
+                dc_res[name] = int(v) if type(exp) is int and exp >= 0 else float(v)
             else:
                 conv = _RICH_JSON_CONVERTER_GET(vt)
                 if conv is not None:
@@ -1262,6 +1705,13 @@ def _prepare_json_response_value(
         vt = type(v)
         if vt in pure:
             dc_sres[name] = v
+        elif vt is _DATETIME_CLS:
+            dc_sres[name] = _DATETIME_ISOFORMAT(v)
+        elif vt is _UUID_CLS:
+            dc_sres[name] = str(v)
+        elif vt is _DECIMAL_CLS:
+            exp = v.as_tuple().exponent
+            dc_sres[name] = int(v) if type(exp) is int and exp >= 0 else float(v)
         else:
             conv = _RICH_JSON_CONVERTER_GET(vt)
             if conv is not None:
@@ -1342,20 +1792,26 @@ _SAFE_JSON_LEAF_SCHEMA_TYPES = frozenset(
         "bytes",
     )
 )
+# Stateless Rust list[Any] serializer used for homogeneous BaseModel lists whose
+# model_config uses default JSON serialization settings. Holds zero references
+# to any user BaseModel class so dynamically created models are always GC-collected.
+_LIST_ANY_TO_JSON: Any = _PydanticSchemaSerializer(
+    _pydantic_core_schema.list_schema(_pydantic_core_schema.any_schema())
+).to_json
 # Weakref-keyed cache mapping a BaseModel subclass to:
-#   (id(core_schema), id(serializer), can_direct_to_json, float_field_names)
+#   (id(core_schema), id(serializer), can_direct_to_json, float_field_names, can_any_list_to_json)
 # Values hold only primitive ints/bools/str tuples (never referencing cls,
 # core_schema, or serializer) so dynamically created and self-referential
 # BaseModel classes are always garbage-collected cleanly.
 _base_model_to_json_cache: weakref.WeakKeyDictionary[
-    type[Any], tuple[int, int, bool, tuple[str, ...]]
+    type[Any], tuple[int, int, bool, tuple[str, ...], bool]
 ] = weakref.WeakKeyDictionary()
 _base_model_to_json_lock = threading.Lock()
 
 
 def _is_pure_json_response_value(obj: Any, depth: int = 0) -> bool:
     return (
-        _prepare_json_response_value(obj, depth, [False, None])
+        _prepare_json_response_value(obj, depth, [False, None, False])
         is not _JSON_PREP_BAILOUT
     )
 
@@ -1368,6 +1824,7 @@ def _schema_is_direct_to_json_safe(
     allow_float: bool,
     top_level_model: bool,
     float_fields: list[str],
+    default_ser_config: list[bool],
     field_name: str | None = None,
     depth: int = 0,
 ) -> bool:
@@ -1408,6 +1865,7 @@ def _schema_is_direct_to_json_safe(
             allow_float=allow_float,
             top_level_model=top_level_model,
             float_fields=float_fields,
+            default_ser_config=default_ser_config,
             field_name=field_name,
             depth=depth + 1,
         )
@@ -1429,6 +1887,7 @@ def _schema_is_direct_to_json_safe(
             allow_float=allow_float,
             top_level_model=top_level_model,
             float_fields=float_fields,
+            default_ser_config=default_ser_config,
             field_name=field_name,
             depth=depth + 1,
         )
@@ -1440,6 +1899,7 @@ def _schema_is_direct_to_json_safe(
             allow_float=allow_float,
             top_level_model=False,
             float_fields=float_fields,
+            default_ser_config=default_ser_config,
             field_name=field_name,
             depth=depth + 1,
         )
@@ -1454,6 +1914,7 @@ def _schema_is_direct_to_json_safe(
             allow_float=False,
             top_level_model=False,
             float_fields=float_fields,
+            default_ser_config=default_ser_config,
             depth=depth + 1,
         )
     if stype == "tuple":
@@ -1468,6 +1929,7 @@ def _schema_is_direct_to_json_safe(
                 allow_float=False,
                 top_level_model=False,
                 float_fields=float_fields,
+                default_ser_config=default_ser_config,
                 depth=depth + 1,
             )
             for sub in items_schema
@@ -1485,6 +1947,7 @@ def _schema_is_direct_to_json_safe(
                 allow_float=allow_float,
                 top_level_model=False,
                 float_fields=float_fields,
+                default_ser_config=default_ser_config,
                 field_name=field_name,
                 depth=depth + 1,
             ):
@@ -1502,6 +1965,7 @@ def _schema_is_direct_to_json_safe(
                 allow_float=False,
                 top_level_model=False,
                 float_fields=float_fields,
+                default_ser_config=default_ser_config,
                 depth=depth + 1,
             )
             for sub in choices_map.values()
@@ -1512,11 +1976,21 @@ def _schema_is_direct_to_json_safe(
         sub_cls = schema.get("cls")
         if not isinstance(sub_cls, type) or not issubclass(sub_cls, BaseModel):
             return False
+        mc = sub_cls.model_config
         if (
             sub_cls.model_dump is not _DEFAULT_BASE_MODEL_DUMP
-            or sub_cls.model_config.get("extra", "ignore") == "allow"
+            or mc.get("extra", "ignore") == "allow"
+            or bool(mc.get("polymorphic_serialization", False))
+            or bool(mc.get("json_encoders"))
         ):
             return False
+        if default_ser_config[0] and (
+            mc.get("ser_json_timedelta", "iso8601") != "iso8601"
+            or mc.get("ser_json_temporal", "iso8601") != "iso8601"
+            or mc.get("ser_json_bytes", "utf8") != "utf8"
+            or mc.get("ser_json_inf_nan", "null") != "null"
+        ):
+            default_ser_config[0] = False
         decorators = getattr(sub_cls, "__pydantic_decorators__", None)
         if decorators is None or (
             decorators.field_serializers or decorators.model_serializers
@@ -1555,6 +2029,7 @@ def _schema_is_direct_to_json_safe(
                 allow_float=top_level_model,
                 top_level_model=False,
                 float_fields=float_fields,
+                default_ser_config=default_ser_config,
                 field_name=fname if top_level_model else None,
                 depth=depth + 1,
             ):
@@ -1563,17 +2038,22 @@ def _schema_is_direct_to_json_safe(
     return False
 
 
-def _get_base_model_to_json_info(cls: type[BaseModel]) -> tuple[bool, tuple[str, ...]]:
+def _get_base_model_to_json_info(
+    cls: type[BaseModel],
+) -> tuple[bool, tuple[str, ...], bool]:
     if (
         not _CAN_FAST_BASE_MODEL_TO_JSON
         or BaseModel.model_dump is not _DEFAULT_BASE_MODEL_DUMP
         or cls.model_dump is not _DEFAULT_BASE_MODEL_DUMP
     ):
-        return False, ()
+        return False, (), False
     core_schema = getattr(cls, "__pydantic_core_schema__", None)
     serializer = getattr(cls, "__pydantic_serializer__", None)
-    if not isinstance(core_schema, dict) or serializer is None:
-        return False, ()
+    if (
+        not isinstance(core_schema, dict)
+        or type(serializer) is not _PydanticSchemaSerializer
+    ):
+        return False, (), False
     cs_id = id(core_schema)
     ser_id = id(serializer)
     with _base_model_to_json_lock:
@@ -1582,8 +2062,9 @@ def _get_base_model_to_json_info(cls: type[BaseModel]) -> tuple[bool, tuple[str,
         except TypeError:
             cached = None
     if cached is not None and cached[0] == cs_id and cached[1] == ser_id:
-        return cached[2], cached[3]
+        return cached[2], cached[3], cached[4]
     float_fields: list[str] = []
+    default_ser_config: list[bool] = [True]
     can_to_json = _schema_is_direct_to_json_safe(
         core_schema,
         {},
@@ -1591,15 +2072,351 @@ def _get_base_model_to_json_info(cls: type[BaseModel]) -> tuple[bool, tuple[str,
         allow_float=True,
         top_level_model=True,
         float_fields=float_fields,
+        default_ser_config=default_ser_config,
     )
     float_tuple = tuple(float_fields)
-    entry = (cs_id, ser_id, can_to_json, float_tuple)
+    can_any_list = can_to_json and default_ser_config[0]
+    entry = (cs_id, ser_id, can_to_json, float_tuple, can_any_list)
     with _base_model_to_json_lock:
         try:
             _base_model_to_json_cache[cls] = entry
         except TypeError:
             pass
-    return can_to_json, float_tuple
+    return can_to_json, float_tuple, can_any_list
+
+
+def _try_serialize_single_base_model_bytes(obj: BaseModel) -> bytes | None:
+    obj_cls = type(obj)
+    can_to_json, float_fields, _ = _get_base_model_to_json_info(obj_cls)
+    if not can_to_json:
+        return None
+    obj_dict = obj.__dict__
+    if (
+        "model_dump" in obj_dict
+        or "__pydantic_serializer__" in obj_dict
+        or obj.__pydantic_extra__
+    ):
+        return None
+    if float_fields:
+        for fn in float_fields:
+            fv = obj_dict.get(fn)
+            if isinstance(fv, float) and not math.isfinite(fv):
+                return None
+    try:
+        raw_bytes: bytes = obj_cls.__pydantic_serializer__.to_json(
+            obj, by_alias=True, warnings="error"
+        )
+    except ValueError:
+        return None
+    if b'"_sa' in raw_bytes:
+        return None
+    return raw_bytes
+
+
+def _try_serialize_base_model_list_bytes(raw_list: list[Any]) -> bytes | None:
+    n_items = len(raw_list)
+    if n_items == 0:
+        return b"[]"
+    first = raw_list[0]
+    if n_items == 1:
+        chunk = _try_serialize_single_base_model_bytes(first)
+        if chunk is None:
+            return None
+        return b"[" + chunk + b"]"
+    first_cls = type(first)
+    can_to_json, float_fields, can_any_list = _get_base_model_to_json_info(first_cls)
+    if not can_to_json:
+        return None
+    if can_any_list:
+        if float_fields:
+            if len(float_fields) == 1:
+                f0 = float_fields[0]
+                for item in raw_list:
+                    if type(item) is not first_cls:
+                        return None
+                    item_dict = item.__dict__
+                    if (
+                        "model_dump" in item_dict
+                        or "__pydantic_serializer__" in item_dict
+                        or item.__pydantic_extra__
+                    ):
+                        return None
+                    fv = item_dict.get(f0)
+                    if isinstance(fv, float) and not math.isfinite(fv):
+                        return None
+            else:
+                for item in raw_list:
+                    if type(item) is not first_cls:
+                        return None
+                    item_dict = item.__dict__
+                    if (
+                        "model_dump" in item_dict
+                        or "__pydantic_serializer__" in item_dict
+                        or item.__pydantic_extra__
+                    ):
+                        return None
+                    for fn in float_fields:
+                        fv = item_dict.get(fn)
+                        if isinstance(fv, float) and not math.isfinite(fv):
+                            return None
+        else:
+            for item in raw_list:
+                if type(item) is not first_cls:
+                    return None
+                item_dict = item.__dict__
+                if (
+                    "model_dump" in item_dict
+                    or "__pydantic_serializer__" in item_dict
+                    or item.__pydantic_extra__
+                ):
+                    return None
+        try:
+            raw_bytes: bytes = _LIST_ANY_TO_JSON(
+                raw_list, by_alias=True, warnings="error"
+            )
+        except ValueError:
+            return None
+        if b'"_sa' in raw_bytes:
+            return None
+        return raw_bytes
+    to_json = first_cls.__pydantic_serializer__.to_json
+    parts: list[bytes] = []
+    append = parts.append
+    try:
+        if float_fields:
+            for item in raw_list:
+                if type(item) is not first_cls:
+                    return None
+                item_dict = item.__dict__
+                if (
+                    "model_dump" in item_dict
+                    or "__pydantic_serializer__" in item_dict
+                    or item.__pydantic_extra__
+                ):
+                    return None
+                for fn in float_fields:
+                    fv = item_dict.get(fn)
+                    if isinstance(fv, float) and not math.isfinite(fv):
+                        return None
+                chunk_i: bytes = to_json(item, by_alias=True, warnings="error")
+                if b'"_sa' in chunk_i:
+                    return None
+                append(chunk_i)
+        else:
+            for item in raw_list:
+                if type(item) is not first_cls:
+                    return None
+                item_dict = item.__dict__
+                if (
+                    "model_dump" in item_dict
+                    or "__pydantic_serializer__" in item_dict
+                    or item.__pydantic_extra__
+                ):
+                    return None
+                chunk_i = to_json(item, by_alias=True, warnings="error")
+                if b'"_sa' in chunk_i:
+                    return None
+                append(chunk_i)
+    except ValueError:
+        return None
+    return b"[" + b",".join(parts) + b"]"
+
+
+def _try_serialize_model_envelope_bytes(
+    obj: Any,
+    depth: int,
+    ctx: list[Any],
+    try_bulk: bool = True,
+) -> bytes | None:
+    if depth >= 32:
+        return None
+    _type = type
+    _str = str
+    _int = int
+    _float = float
+    _dict = dict
+    _list = list
+    _encode_str = _DEFAULT_ENCODE_BASESTRING
+    _c_encode = _C_HTTP_JSON_ENCODE_PURE
+    _dt_cls = _DATETIME_CLS
+    _dt_iso = _DATETIME_ISOFORMAT
+    _uuid_cls = _UUID_CLS
+    _dec_cls = _DECIMAL_CLS
+    obj_type = _type(obj)
+    next_depth = depth + 1
+
+    if obj_type is _dict:
+        if not obj:
+            return b"{}"
+        parts: list[bytes] = []
+        append = parts.append
+        allow_rich = ctx[0]
+        try:
+            for k, v in obj.items():
+                if _type(k) is not _str or (k and k[0] == "_" and k.startswith("_sa")):
+                    return None
+                kb: bytes = _encode_str(k).encode("utf-8")
+                vt = _type(v)
+                vb: bytes | None
+                if v is None:
+                    vb = b"null"
+                elif vt is _str:
+                    vb = _encode_str(v).encode("utf-8")
+                elif vt is _int:
+                    try:
+                        vb = _str(v).encode("ascii")
+                    except ValueError:
+                        return None
+                elif v is True:
+                    vb = b"true"
+                elif v is False:
+                    vb = b"false"
+                elif vt is _float:
+                    if not math.isfinite(v):
+                        return None
+                    vb = repr(v).encode("ascii")
+                elif isinstance(v, BaseModel):
+                    vb = _try_serialize_single_base_model_bytes(v)
+                elif vt is _list:
+                    if not v:
+                        vb = b"[]"
+                    elif isinstance(v[0], BaseModel):
+                        vb = _try_serialize_base_model_list_bytes(v)
+                        if vb is None:
+                            vb = _try_serialize_model_envelope_bytes(
+                                v, next_depth, ctx, False
+                            )
+                            allow_rich = ctx[0]
+                    else:
+                        sub_ctx: list[Any] = [allow_rich, ctx[1], False]
+                        prep_v = _prepare_json_response_value(v, next_depth, sub_ctx)
+                        allow_rich = sub_ctx[0]
+                        ctx[0] = allow_rich
+                        ctx[1] = sub_ctx[1]
+                        if prep_v is _JSON_PREP_BAILOUT:
+                            if sub_ctx[2]:
+                                vb = _try_serialize_model_envelope_bytes(
+                                    v, next_depth, ctx, False
+                                )
+                                allow_rich = ctx[0]
+                            else:
+                                return None
+                        else:
+                            try:
+                                vb = "".join(_c_encode(prep_v, 0)).encode("utf-8")
+                            except ValueError:
+                                return None
+                elif vt is _dict:
+                    if not v:
+                        vb = b"{}"
+                    else:
+                        vb = _try_serialize_model_envelope_bytes(v, next_depth, ctx)
+                        allow_rich = ctx[0]
+                else:
+                    if allow_rich is None:
+                        allow_rich = _encoders_by_type_is_default()
+                        ctx[0] = allow_rich
+                    if not allow_rich:
+                        return None
+                    if vt is _dt_cls:
+                        vb = _encode_str(_dt_iso(v)).encode("utf-8")
+                    elif vt is _uuid_cls:
+                        vb = _encode_str(_str(v)).encode("utf-8")
+                    elif vt is _dec_cls:
+                        exp = v.as_tuple().exponent
+                        if _type(exp) is _int and exp >= 0:
+                            try:
+                                vb = _str(_int(v)).encode("ascii")
+                            except ValueError:
+                                return None
+                        else:
+                            try:
+                                df = _float(v)
+                            except ValueError:
+                                return None
+                            if not math.isfinite(df):
+                                return None
+                            vb = repr(df).encode("ascii")
+                    else:
+                        sub_ctx = [allow_rich, ctx[1], False]
+                        prep_v = _prepare_json_response_value(v, next_depth, sub_ctx)
+                        allow_rich = sub_ctx[0]
+                        ctx[0] = allow_rich
+                        ctx[1] = sub_ctx[1]
+                        if prep_v is _JSON_PREP_BAILOUT:
+                            return None
+                        if _type(prep_v) is _str:
+                            vb = _encode_str(prep_v).encode("utf-8")
+                        else:
+                            try:
+                                vb = "".join(_c_encode(prep_v, 0)).encode("utf-8")
+                            except ValueError:
+                                return None
+                if vb is None:
+                    return None
+                append(kb + b":" + vb)
+        except UnicodeEncodeError:
+            return None
+        return b"{" + b",".join(parts) + b"}"
+
+    if obj_type is _list:
+        if not obj:
+            return b"[]"
+        if try_bulk and isinstance(obj[0], BaseModel):
+            bulk = _try_serialize_base_model_list_bytes(obj)
+            if bulk is not None:
+                return bulk
+        l_parts: list[bytes] = []
+        l_append = l_parts.append
+        try:
+            for item in obj:
+                it = _type(item)
+                ib: bytes | None
+                if item is None:
+                    ib = b"null"
+                elif it is _str:
+                    ib = _encode_str(item).encode("utf-8")
+                elif it is _int:
+                    try:
+                        ib = _str(item).encode("ascii")
+                    except ValueError:
+                        return None
+                elif item is True:
+                    ib = b"true"
+                elif item is False:
+                    ib = b"false"
+                elif it is _float:
+                    if not math.isfinite(item):
+                        return None
+                    ib = repr(item).encode("ascii")
+                elif isinstance(item, BaseModel):
+                    ib = _try_serialize_single_base_model_bytes(item)
+                elif it is _dict or it is _list:
+                    ib = _try_serialize_model_envelope_bytes(item, next_depth, ctx)
+                else:
+                    sub_ctx = [ctx[0], ctx[1], False]
+                    prep_i = _prepare_json_response_value(item, next_depth, sub_ctx)
+                    ctx[0] = sub_ctx[0]
+                    ctx[1] = sub_ctx[1]
+                    if prep_i is _JSON_PREP_BAILOUT:
+                        return None
+                    if _type(prep_i) is _str:
+                        ib = _encode_str(prep_i).encode("utf-8")
+                    else:
+                        try:
+                            ib = "".join(_c_encode(prep_i, 0)).encode("utf-8")
+                        except ValueError:
+                            return None
+                if ib is None:
+                    return None
+                l_append(ib)
+        except UnicodeEncodeError:
+            return None
+        return b"[" + b",".join(l_parts) + b"]"
+
+    if isinstance(obj, BaseModel):
+        return _try_serialize_single_base_model_bytes(obj)
+    return None
 
 
 def _try_serialize_unannotated_json_bytes(raw_response: Any) -> bytes | None:
@@ -1620,72 +2437,22 @@ def _try_serialize_unannotated_json_bytes(raw_response: Any) -> bytes | None:
     if resp_type is list:
         if not raw_response:
             return b"[]"
-        first = raw_response[0]
-        if isinstance(first, BaseModel):
-            first_cls = type(first)
-            can_to_json, float_fields = _get_base_model_to_json_info(first_cls)
-            if not can_to_json:
-                return None
-            to_json = first_cls.__pydantic_serializer__.to_json
-            parts: list[bytes] = []
-            try:
-                if float_fields:
-                    for item in raw_response:
-                        if (
-                            type(item) is not first_cls
-                            or "model_dump" in item.__dict__
-                            or item.__pydantic_extra__
-                        ):
-                            return None
-                        item_dict = item.__dict__
-                        for fn in float_fields:
-                            fv = item_dict.get(fn)
-                            if isinstance(fv, float) and not math.isfinite(fv):
-                                return None
-                        chunk = to_json(item, by_alias=True, warnings="error")
-                        if b'"_sa' in chunk:
-                            return None
-                        parts.append(chunk)
-                else:
-                    for item in raw_response:
-                        if (
-                            type(item) is not first_cls
-                            or "model_dump" in item.__dict__
-                            or item.__pydantic_extra__
-                        ):
-                            return None
-                        chunk = to_json(item, by_alias=True, warnings="error")
-                        if b'"_sa' in chunk:
-                            return None
-                        parts.append(chunk)
-            except ValueError:
-                return None
-            return b"[" + b",".join(parts) + b"]"
+        if isinstance(raw_response[0], BaseModel):
+            bulk = _try_serialize_base_model_list_bytes(raw_response)
+            if bulk is not None:
+                return bulk
+            if _C_HTTP_JSON_ENCODE_PURE is not None:
+                return _try_serialize_model_envelope_bytes(
+                    raw_response, 0, [None, None, True], False
+                )
+            return None
     elif isinstance(raw_response, BaseModel):
-        can_to_json, float_fields = _get_base_model_to_json_info(resp_type)
-        if (
-            not can_to_json
-            or "model_dump" in raw_response.__dict__
-            or raw_response.__pydantic_extra__
-        ):
-            return None
-        if float_fields:
-            obj_dict = raw_response.__dict__
-            for fn in float_fields:
-                fv = obj_dict.get(fn)
-                if isinstance(fv, float) and not math.isfinite(fv):
-                    return None
-        try:
-            raw_bytes: bytes = resp_type.__pydantic_serializer__.to_json(
-                raw_response, by_alias=True, warnings="error"
-            )
-        except ValueError:
-            return None
-        if b'"_sa' in raw_bytes:
-            return None
-        return raw_bytes
-    prepared = _prepare_json_response_value(raw_response, 0, [None, None])
+        return _try_serialize_single_base_model_bytes(raw_response)
+    ctx: list[Any] = [None, None, False]
+    prepared = _prepare_json_response_value(raw_response, 0, ctx)
     if prepared is _JSON_PREP_BAILOUT:
+        if ctx[2] and _C_HTTP_JSON_ENCODE_PURE is not None:
+            return _try_serialize_model_envelope_bytes(raw_response, 0, ctx)
         return None
     if _C_HTTP_JSON_ENCODE_PURE is not None:
         if type(prepared) is str:
@@ -1710,7 +2477,7 @@ def _try_serialize_stream_json_bytes(data: Any) -> bytes | None:
         return b"{}"
     if data_type is list and not data:
         return b"[]"
-    prepared = _prepare_json_response_value(data, 0, [None, None])
+    prepared = _prepare_json_response_value(data, 0, [None, None, False])
     if prepared is _JSON_PREP_BAILOUT:
         return None
     if type(prepared) is str:

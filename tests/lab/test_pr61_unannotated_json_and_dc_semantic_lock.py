@@ -16,6 +16,7 @@ Locks exact pre-PR#61 behavior BEFORE any production edits across:
 from __future__ import annotations
 
 import asyncio
+import cProfile
 import dataclasses
 import datetime
 import decimal
@@ -698,5 +699,371 @@ def test_pr61_pure_json_short_list_and_subclass_traps_parity(
         st, _, body = await _run_asgi(app, "/pure")
         assert st == 200 and body == b'[{"a":1,"b":["x","y","z"]}]'
         assert len(seen_dumps) == 1
+
+    asyncio.run(_scenario())
+
+
+def test_pr61_cprofile_structural_and_serializer_override_lock() -> None:
+    """Lock zero cellvars, instance/class __pydantic_serializer__ overrides, and cProfile fast paths."""
+    assert routing_mod._prepare_json_response_value.__code__.co_cellvars == ()
+    assert routing_mod._prepare_dict_list_json_value.__code__.co_cellvars == ()
+    assert routing_mod._prepare_dataclass_list_json_value.__code__.co_cellvars == ()
+    assert routing_mod._try_serialize_unannotated_json_bytes.__code__.co_cellvars == ()
+    assert routing_mod._try_serialize_model_envelope_bytes.__code__.co_cellvars == ()
+    assert routing_mod._try_serialize_base_model_list_bytes.__code__.co_cellvars == ()
+    assert routing_mod._try_serialize_single_base_model_bytes.__code__.co_cellvars == ()
+    assert routing_mod._get_fast_dc_json_meta.__code__.co_cellvars == ()
+
+    async def _scenario() -> None:
+        # 6A: Instance-level __pydantic_serializer__ override (single, list, envelope)
+        class _FakeSer:
+            def to_json(self, *a: Any, **kw: Any) -> bytes:
+                return b'{"fake":1}'
+
+            def to_python(self, *a: Any, **kw: Any) -> dict[str, int]:
+                return {"fake": 1}
+
+        m_ser = _ItemOut(item_id=8, name="ser")
+        m_ser.__dict__["__pydantic_serializer__"] = _FakeSer()
+        m_norm = _ItemOut(item_id=1, name="ok")
+
+        payload_box: list[Any] = [None]
+        app = FastAPI()
+
+        @app.get("/override")
+        async def _ep_ovr():
+            return payload_box[0]
+
+        for payload in (m_ser, [m_norm, m_ser], {"a": m_norm, "b": m_ser}):
+            payload_box[0] = payload
+            expected = _expected_json_bytes(payload)
+            st, _, body = await _run_asgi(app, "/override")
+            assert st == 200 and body == expected
+
+        # 6A2: polymorphic_serialization & json_encoders with NaN must raise ValueError (not null)
+        class _PolyBase(BaseModel):
+            model_config = ConfigDict(polymorphic_serialization=True)
+            x: int
+
+        class _PolySub(_PolyBase):
+            y: float
+
+        class _PolyWrap(BaseModel):
+            model_config = ConfigDict(polymorphic_serialization=True)
+            child: _PolyBase
+
+        poly_nan = _PolyWrap(child=_PolySub(x=1, y=float("nan")))
+        for payload in (poly_nan, [poly_nan], {"w": poly_nan}):
+            payload_box[0] = payload
+            with pytest.raises(ValueError):
+                await _run_asgi(app, "/override")
+
+        with pytest.warns(DeprecationWarning):
+
+            class _JsonEncCustom(BaseModel):
+                model_config = ConfigDict(
+                    json_encoders={int: lambda v: {"_sa_secret": v, "v": v + 1}}
+                )
+                a: int
+
+        jenc = _JsonEncCustom(a=1)
+        for payload in (jenc, [jenc], {"j": jenc}):
+            payload_box[0] = payload
+            expected = _expected_json_bytes(payload)
+            st, _, body = await _run_asgi(app, "/override")
+            assert st == 200 and body == expected
+            assert b"_sa_secret" not in body
+
+        # 6B: cProfile structural verification across all 5 unannotated archetypes
+        models_20 = [_ItemOut(item_id=i, name=f"m-{i}") for i in range(20)]
+        env_20 = {"ok": True, "count": 20, "items": models_20}
+        dc_20 = [
+            _ProductDC(
+                id=i,
+                sku=f"SKU-{i:04d}",
+                price=_PriceDC(amount=decimal.Decimal("19.95"), currency="USD"),
+                active=i % 2 == 0,
+                status=_StatusEnum.ACTIVE,
+                tags=[_TagDC("fast", 1), _TagDC("hot", 2)],
+                created_at=_NOW,
+                uid=_UID,
+            )
+            for i in range(20)
+        ]
+        rich_20 = [
+            {
+                "id": i,
+                "uid": _UID,
+                "ts": _NOW,
+                "amt": decimal.Decimal("19.95"),
+                "st": _StatusEnum.ACTIVE,
+                "meta": {"ok": True},
+            }
+            for i in range(20)
+        ]
+        plain_50 = [
+            {
+                "id": i,
+                "name": f"item-{i}",
+                "tags": ["a", "b", "c"],
+                "meta": {"region": "us-east", "tier": i % 3},
+            }
+            for i in range(50)
+        ]
+
+        @app.get("/p-models")
+        async def _ep_pm():
+            return models_20
+
+        @app.get("/p-env")
+        async def _ep_pe():
+            return env_20
+
+        @app.get("/p-dc")
+        async def _ep_pd():
+            return dc_20
+
+        @app.get("/p-rich")
+        async def _ep_pr():
+            return rich_20
+
+        @app.get("/p-plain")
+        async def _ep_pp():
+            return plain_50
+
+        async def _profile(path: str, n: int = 30) -> dict[str, int]:
+            for _ in range(3):
+                st, _, _ = await _run_asgi(app, path)
+                assert st == 200
+            prof = cProfile.Profile()
+            prof.enable()
+            for _ in range(n):
+                st, _, _ = await _run_asgi(app, path)
+                assert st == 200
+            prof.disable()
+            counts: dict[str, int] = {}
+            for e in prof.getstats():
+                code = e.code
+                key = code if isinstance(code, str) else code.co_qualname
+                counts[key] = counts.get(key, 0) + e.callcount
+            return counts
+
+        c_models = await _profile("/p-models", 30)
+        assert (
+            c_models.get(
+                "<method 'to_json' of 'pydantic_core._pydantic_core.SchemaSerializer' objects>",
+                0,
+            )
+            == 30
+        )
+        assert c_models.get("jsonable_encoder", 0) == 0
+
+        c_env = await _profile("/p-env", 30)
+        assert (
+            c_env.get(
+                "<method 'to_json' of 'pydantic_core._pydantic_core.SchemaSerializer' objects>",
+                0,
+            )
+            == 30
+        )
+        assert c_env.get("jsonable_encoder", 0) == 0
+        assert c_env.get("_encode_sequence", 0) == 0
+
+        c_dc = await _profile("/p-dc", 30)
+        assert c_dc.get("decimal_encoder", 0) == 0
+        # 1 outer + at most 3 warm-up subcalls on item 0 per request (down from 41/req = 1230!)
+        assert c_dc.get("_prepare_json_response_value", 0) <= 150
+
+        c_rich = await _profile("/p-rich", 30)
+        assert c_rich.get("decimal_encoder", 0) == 0
+        # 1 outer + 1 enum warm-up on item 0 per request (down from 21/req = 630!)
+        assert c_rich.get("_prepare_json_response_value", 0) <= 60
+
+        c_plain = await _profile("/p-plain", 30)
+        assert c_plain.get("<method 'issuperset' of 'frozenset' objects>", 0) == 0
+
+    asyncio.run(_scenario())
+
+
+def test_pr61_gate2_pass1_adversarial_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED->GREEN locks for Gate-2 Pass-1 findings:
+    1. Lone surrogates in model envelopes preserve upstream exception type & model_dump() side-effect order.
+    2. Heterogeneous / fallback list[BaseModel] invokes _try_serialize_base_model_list_bytes only once.
+    3. Coverage locks: len>=2 nested BaseModel subclass stripping & Decimal fields under _LIST_ANY_TO_JSON,
+       Decimal('sNaN'), and base-class MRO (len(mro) > 2) dataclass @property / __getattr__ invalidation.
+    """
+
+    async def _scenario() -> None:
+        payload_box: list[Any] = [None]
+        app = FastAPI()
+
+        @app.get("/g2")
+        async def _ep_g2():
+            return payload_box[0]
+
+        # Finding 1A: Lone surrogate before invalid UTF-8 bytes must raise UnicodeDecodeError (not UnicodeEncodeError)
+        payload_box[0] = {
+            "m": _ItemOut(item_id=1, name="ok"),
+            "s": "\ud800",
+            "bad_bytes": b"\xff",
+        }
+        with pytest.raises(UnicodeDecodeError):
+            await _run_asgi(app, "/g2")
+
+        # Finding 1B: Lone surrogate in dict value / dict key / list item / Enum value must still invoke sibling model_dump()
+        class _CustomSideEffectError(RuntimeError):
+            pass
+
+        dump_calls: list[int] = []
+
+        class _SideEffectModel(BaseModel):
+            x: int = 1
+
+            def model_dump(self, *a: Any, **kw: Any) -> dict[str, Any]:
+                dump_calls.append(1)
+                return {"x": self.x}
+
+        class _BoomModel(BaseModel):
+            x: int = 1
+
+            def model_dump(self, *a: Any, **kw: Any) -> dict[str, Any]:
+                raise _CustomSideEffectError("boom-before-render")
+
+        class _SurrogateEnum(enum.Enum):
+            S = "\ud800"
+
+        surrogate_side_effect_payloads: list[Any] = [
+            {"s": "\ud800", "m": _SideEffectModel()},
+            {"\ud800": 1, "m": _SideEffectModel()},
+            ["\ud800", _SideEffectModel()],
+            {"e": _SurrogateEnum.S, "m": _SideEffectModel()},
+            {
+                "m": _ItemOut(item_id=1, name="ok"),
+                "s": "\ud800",
+                "m2": _SideEffectModel(),
+            },
+            [_ItemOut(item_id=1, name="ok"), "\ud800", _SideEffectModel()],
+            [_ItemOut(item_id=1, name="ok"), _SurrogateEnum.S, _SideEffectModel()],
+        ]
+        for pl in surrogate_side_effect_payloads:
+            dump_calls.clear()
+            payload_box[0] = pl
+            with pytest.raises(UnicodeEncodeError):
+                await _run_asgi(app, "/g2")
+            assert len(dump_calls) == 1
+
+        # Custom model_dump exception after lone surrogate must raise the custom exception, NOT UnicodeEncodeError
+        for pl in (
+            {"s": "\ud800", "m": _BoomModel()},
+            {"\ud800": 1, "m": _BoomModel()},
+            ["\ud800", _BoomModel()],
+            {"e": _SurrogateEnum.S, "m": _BoomModel()},
+        ):
+            payload_box[0] = pl
+            with pytest.raises(_CustomSideEffectError, match="boom-before-render"):
+                await _run_asgi(app, "/g2")
+
+        # Finding 2: Heterogeneous list[BaseModel] calls _try_serialize_base_model_list_bytes only once
+        orig_bulk = routing_mod._try_serialize_base_model_list_bytes
+        bulk_calls: list[int] = []
+
+        def _spy_bulk(raw_list: list[Any]) -> bytes | None:
+            bulk_calls.append(1)
+            return orig_bulk(raw_list)
+
+        monkeypatch.setattr(
+            routing_mod, "_try_serialize_base_model_list_bytes", _spy_bulk
+        )
+        for het in (
+            [_ItemOut(item_id=1, name="a"), _OtherModel(label="b", count=2)],
+            {"items": [_ItemOut(item_id=1, name="a"), _OtherModel(label="b", count=2)]},
+        ):
+            bulk_calls.clear()
+            payload_box[0] = het
+            expected = _expected_json_bytes(het)
+            st, _, body = await _run_asgi(app, "/g2")
+            assert st == 200 and body == expected
+            assert len(bulk_calls) == 1
+        monkeypatch.undo()
+
+        # Finding 3A: len >= 2 nested BaseModel subclass stripping under _LIST_ANY_TO_JSON
+        nested_sub_list = [
+            _ItemOut(item_id=1, name="a", sub=_ItemSubExtra(code="s1")),
+            _ItemOut(item_id=2, name="b", sub=_ItemSubExtra(code="s2")),
+            _ItemOut(item_id=3, name="c", sub=_ItemSubExtra(code="s3")),
+        ]
+        payload_box[0] = nested_sub_list
+        expected_nsl = _expected_json_bytes(nested_sub_list)
+        assert b"hidden_sub" not in expected_nsl
+        st, _, body = await _run_asgi(app, "/g2")
+        assert st == 200 and body == expected_nsl
+
+        # Finding 3B: len >= 2 list[BaseModel] with Decimal fields (JSON string parity under _LIST_ANY_TO_JSON)
+        class _DecModel(BaseModel):
+            amt: decimal.Decimal
+            label: str
+
+        dec_models = [
+            _DecModel(amt=decimal.Decimal("19.95"), label="a"),
+            _DecModel(amt=decimal.Decimal("0.00"), label="b"),
+            _DecModel(amt=decimal.Decimal("100"), label="c"),
+        ]
+        payload_box[0] = dec_models
+        expected_dm = _expected_json_bytes(dec_models)
+        assert b'"19.95"' in expected_dm
+        st, _, body = await _run_asgi(app, "/g2")
+        assert st == 200 and body == expected_dm
+
+        # Finding 3C: Decimal('sNaN') raises ValueError in rich dicts & dataclasses
+        payload_box[0] = [{"d": decimal.Decimal("sNaN")}]
+        with pytest.raises(ValueError):
+            await _run_asgi(app, "/g2")
+        payload_box[0] = [
+            _PriceDC(amount=decimal.Decimal("1.50"), currency="USD"),
+            _PriceDC(amount=decimal.Decimal("sNaN"), currency="USD"),
+        ]
+        with pytest.raises(ValueError):
+            await _run_asgi(app, "/g2")
+
+        # Finding 3D: Base-class MRO (len(mro) > 2) dynamic @property & __getattr__ invalidation
+        @dataclasses.dataclass
+        class _BaseDC:
+            val: int = 1
+
+        @dataclasses.dataclass
+        class _ChildDC(_BaseDC):
+            tag: str = "a"
+
+        assert len(_ChildDC.__mro__) > 2
+        payload_box[0] = [_ChildDC(val=10, tag="x"), _ChildDC(val=20, tag="y")]
+        st, _, body = await _run_asgi(app, "/g2")
+        assert st == 200 and body == b'[{"val":10,"tag":"x"},{"val":20,"tag":"y"}]'
+
+        base_any: Any = _BaseDC
+        base_any.val = property(lambda self: 777)
+        st, _, body = await _run_asgi(app, "/g2")
+        assert st == 200 and body == b'[{"val":777,"tag":"x"},{"val":777,"tag":"y"}]'
+
+        @dataclasses.dataclass
+        class _BaseDC2:
+            k: int = 1
+
+        @dataclasses.dataclass
+        class _ChildDC2(_BaseDC2):
+            m: str = "ok"
+
+        c2_a = _ChildDC2(k=1, m="ok")
+        c2_b = _ChildDC2(k=2, m="ok")
+        payload_box[0] = [c2_a, c2_b]
+        st, _, body = await _run_asgi(app, "/g2")
+        assert st == 200 and body == b'[{"k":1,"m":"ok"},{"k":2,"m":"ok"}]'
+
+        del c2_b.k
+        base2_any: Any = _BaseDC2
+        base2_any.__getattr__ = lambda self, name: 888 if name == "k" else None
+        st, _, body = await _run_asgi(app, "/g2")
+        assert st == 200 and body == _expected_json_bytes([c2_a, c2_b])
 
     asyncio.run(_scenario())
