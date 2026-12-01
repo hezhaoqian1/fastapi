@@ -11,14 +11,50 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.status import WS_1008_POLICY_VIOLATION
 
-_VALIDATION_JSON_ENCODE = json.JSONEncoder(
+_VALIDATION_JSON_ENCODER = json.JSONEncoder(
     ensure_ascii=False,
     allow_nan=False,
     indent=None,
     separators=(",", ":"),
-).encode
+)
+_VALIDATION_JSON_ENCODE = _VALIDATION_JSON_ENCODER.encode
 _DEFAULT_JSON_DUMPS = json.dumps
 _DEFAULT_JSON_ENCODER = json.JSONEncoder
+_DEFAULT_JSON_ENCODER_INIT: Any = json.JSONEncoder.__init__
+_DEFAULT_JSON_ENCODER_ENCODE: Any = json.JSONEncoder.encode
+_DEFAULT_JSON_ENCODER_ITERENCODE: Any = json.JSONEncoder.iterencode
+_DEFAULT_JSON_ENCODER_DEFAULT_METHOD: Any = json.JSONEncoder.default
+_DEFAULT_JSON_ENCODER_DEFAULT: Any = _VALIDATION_JSON_ENCODER.default
+_JSON_ENCODER_NS: dict[str, Any] = (
+    _DEFAULT_JSON_ENCODER_ITERENCODE.__globals__
+    if isinstance(_DEFAULT_JSON_ENCODER_ITERENCODE, types.FunctionType)
+    else {}
+)
+_DEFAULT_C_MAKE_ENCODER: Any = _JSON_ENCODER_NS.get("c_make_encoder")
+_DEFAULT_ENCODE_BASESTRING: Any = _JSON_ENCODER_NS.get("encode_basestring")
+_CAN_FAST_C_VALIDATION_JSON: bool = (
+    isinstance(_DEFAULT_C_MAKE_ENCODER, type)
+    and getattr(_DEFAULT_C_MAKE_ENCODER, "__module__", None) == "_json"
+    and getattr(_DEFAULT_C_MAKE_ENCODER, "__qualname__", None) == "Encoder"
+    and isinstance(_DEFAULT_ENCODE_BASESTRING, types.BuiltinFunctionType)
+    and getattr(_DEFAULT_ENCODE_BASESTRING, "__module__", None) == "_json"
+    and getattr(_DEFAULT_ENCODE_BASESTRING, "__qualname__", None) == "encode_basestring"
+)
+_C_VALIDATION_JSON_ENCODE: Any = (
+    _DEFAULT_C_MAKE_ENCODER(
+        None,
+        _DEFAULT_JSON_ENCODER_DEFAULT,
+        _DEFAULT_ENCODE_BASESTRING,
+        None,
+        ":",
+        ",",
+        False,
+        False,
+        False,
+    )
+    if _CAN_FAST_C_VALIDATION_JSON
+    else None
+)
 _DEFAULT_JSON_RESPONSE = JSONResponse
 _DEFAULT_RESPONSE_INIT: Any = Response.__init__
 _DEFAULT_JSON_RESPONSE_INIT: Any = JSONResponse.__init__
@@ -44,6 +80,23 @@ _CAN_FAST_VALIDATION_JSON_RESPONSE: bool = (
     and not hasattr(_DEFAULT_JSON_DUMPS, "__wrapped__")
     and json.JSONEncoder.__module__ == "json.encoder"
     and json.JSONEncoder.__qualname__ == "JSONEncoder"
+    and json.JSONEncoder.__new__ is object.__new__
+    and isinstance(_DEFAULT_JSON_ENCODER_INIT, types.FunctionType)
+    and _DEFAULT_JSON_ENCODER_INIT.__module__ == "json.encoder"
+    and _DEFAULT_JSON_ENCODER_INIT.__qualname__ == "JSONEncoder.__init__"
+    and not hasattr(_DEFAULT_JSON_ENCODER_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_JSON_ENCODER_ENCODE, types.FunctionType)
+    and _DEFAULT_JSON_ENCODER_ENCODE.__module__ == "json.encoder"
+    and _DEFAULT_JSON_ENCODER_ENCODE.__qualname__ == "JSONEncoder.encode"
+    and not hasattr(_DEFAULT_JSON_ENCODER_ENCODE, "__wrapped__")
+    and isinstance(_DEFAULT_JSON_ENCODER_ITERENCODE, types.FunctionType)
+    and _DEFAULT_JSON_ENCODER_ITERENCODE.__module__ == "json.encoder"
+    and _DEFAULT_JSON_ENCODER_ITERENCODE.__qualname__ == "JSONEncoder.iterencode"
+    and not hasattr(_DEFAULT_JSON_ENCODER_ITERENCODE, "__wrapped__")
+    and isinstance(_DEFAULT_JSON_ENCODER_DEFAULT_METHOD, types.FunctionType)
+    and _DEFAULT_JSON_ENCODER_DEFAULT_METHOD.__module__ == "json.encoder"
+    and _DEFAULT_JSON_ENCODER_DEFAULT_METHOD.__qualname__ == "JSONEncoder.default"
+    and not hasattr(_DEFAULT_JSON_ENCODER_DEFAULT_METHOD, "__wrapped__")
     and _DEFAULT_RESPONSE_INIT.__module__ == "starlette.responses"
     and _DEFAULT_RESPONSE_INIT.__qualname__ == "Response.__init__"
     and not hasattr(_DEFAULT_RESPONSE_INIT, "__wrapped__")
@@ -166,14 +219,62 @@ async def request_validation_exception_handler(
         and _STARLETTE_RESPONSES_NS.get("json") is json
         and json.dumps is _DEFAULT_JSON_DUMPS
         and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+        and json.JSONEncoder.__new__ is object.__new__
+        and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+        and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+        and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+        and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+        and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+        and _JSON_ENCODER_NS.get("encode_basestring") is _DEFAULT_ENCODE_BASESTRING
         and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
     ):
-        detail = (
-            errors
-            if _is_pure_json_validation_value(errors)
-            else jsonable_encoder(errors)
-        )
-        body = _VALIDATION_JSON_ENCODE({"detail": detail}).encode("utf-8")
+        if _is_pure_json_validation_value(errors):
+            if _C_VALIDATION_JSON_ENCODE is not None:
+                body = "".join(_C_VALIDATION_JSON_ENCODE({"detail": errors}, 0)).encode(
+                    "utf-8"
+                )
+            else:
+                body = _VALIDATION_JSON_ENCODE({"detail": errors}).encode("utf-8")
+        else:
+            detail = jsonable_encoder(errors)
+            if not (
+                JSONResponse is _DEFAULT_JSON_RESPONSE
+                and JSONResponse.__new__ is object.__new__
+                and Response.__init__ is _DEFAULT_RESPONSE_INIT
+                and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+                and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+                and JSONResponse.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                and JSONResponse.media_type == "application/json"
+                and JSONResponse.charset == "utf-8"
+                and _STARLETTE_RESPONSES_NS.get("json") is json
+                and json.dumps is _DEFAULT_JSON_DUMPS
+                and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+                and json.JSONEncoder.__new__ is object.__new__
+                and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+                and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+                and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+                and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+                and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+                and _JSON_ENCODER_NS.get("encode_basestring")
+                is _DEFAULT_ENCODE_BASESTRING
+            ):
+                return JSONResponse(status_code=422, content={"detail": detail})
+            if _CAN_FAST_C_VALIDATION_JSON and callable(_DEFAULT_C_MAKE_ENCODER):
+                body = "".join(
+                    _DEFAULT_C_MAKE_ENCODER(
+                        {},
+                        _DEFAULT_JSON_ENCODER_DEFAULT,
+                        _DEFAULT_ENCODE_BASESTRING,
+                        None,
+                        ":",
+                        ",",
+                        False,
+                        False,
+                        False,
+                    )({"detail": detail}, 0)
+                ).encode("utf-8")
+            else:
+                body = _VALIDATION_JSON_ENCODE({"detail": detail}).encode("utf-8")
         response = _DEFAULT_JSON_RESPONSE.__new__(_DEFAULT_JSON_RESPONSE)
         response.status_code = 422
         response.background = None

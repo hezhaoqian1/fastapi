@@ -12,6 +12,7 @@ references, thread safety, and zero GC leaks.
 import asyncio
 import collections
 import concurrent.futures
+import cProfile
 import dataclasses
 import datetime
 import enum
@@ -20,6 +21,9 @@ import ipaddress
 import json
 import json.encoder
 import pathlib
+import pstats
+import subprocess
+import sys
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Iterator, MutableMapping
@@ -74,13 +78,23 @@ async def _asgi_get(
         "client": ("127.0.0.1", 1234),
     }
 
+    sent_request = False
+    done_ev = asyncio.Event()
+
     async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await done_ev.wait()
+        return {"type": "http.disconnect"}
 
     msgs: list[MutableMapping[str, Any]] = []
 
     async def send(msg: MutableMapping[str, Any]) -> None:
         msgs.append(msg)
+        if msg["type"] == "http.response.body" and not msg.get("more_body", False):
+            done_ev.set()
 
     await app(scope, receive, send)
     body = b"".join(
@@ -1114,3 +1128,703 @@ def test_pr56_validation_422_and_stream_json_byte_parity(
         assert r_stream_spy.status_code == 200
         assert len(stream_dumps_hits) >= 3
         monkeypatch.undo()
+
+
+# ---------------------------------------------------------------------------
+# 9. cProfile Fast-Path Proof & Additional Guard Locks (PR #56)
+# ---------------------------------------------------------------------------
+
+
+def test_pr56_cprofile_zero_iterencode_zero_jsonable_encoder_and_extra_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    has_c_encoder = getattr(json.encoder, "c_make_encoder", None) is not None
+
+    app = FastAPI()
+    base_dt = datetime.datetime(2026, 7, 1, 10, 0, 0, tzinfo=datetime.UTC)
+
+    @dataclasses.dataclass
+    class _Price:
+        currency: str
+        amount: Decimal
+        updated_at: datetime.datetime
+
+    @dataclasses.dataclass
+    class _Item:
+        sku: str
+        price: _Price
+        tags: list[str]
+
+    @dataclasses.dataclass
+    class _MutatedDC:
+        x: int
+        y: str
+
+    class _BadInput(BaseModel):
+        n: int
+
+    rich_dict = {
+        "tenant": "prod",
+        "generated_at": base_dt,
+        "summary": {"rate": Decimal("0.0012"), "nodes": 64},
+        "series": [
+            {
+                "metric": f"m-{i}",
+                "samples": [round(1.0 + j * 0.25, 2) for j in range(10)],
+            }
+            for i in range(20)
+        ],
+    }
+    dc_list = [
+        _Item(
+            sku=f"SKU-{i}",
+            price=_Price("USD", Decimal("19.95") + Decimal(i), base_dt),
+            tags=["a", "b"],
+        )
+        for i in range(15)
+    ]
+    stream_dicts = [
+        {"seq": i, "ts": base_dt, "val": Decimal("2.50"), "ok": True} for i in range(8)
+    ]
+
+    @app.get("/rich-dict", response_model=None)
+    async def ep_rich_dict() -> Any:
+        return rich_dict
+
+    @app.get("/dc-list", response_model=None)
+    async def ep_dc_list() -> Any:
+        return dc_list
+
+    @app.get("/stream-dicts", response_model=None)
+    async def ep_stream_dicts() -> AsyncIterator[Any]:
+        for item in stream_dicts:
+            yield item
+
+    mutated_dc_inst = _MutatedDC(x=1, y="ok")
+
+    @app.get("/mutated-dc", response_model=None)
+    async def ep_mutated_dc() -> Any:
+        return mutated_dc_inst
+
+    @app.post("/val422")
+    async def ep_val422(body: _BadInput) -> dict[str, int]:
+        return {"n": body.n}
+
+    expected_dict = _baseline_http_bytes(rich_dict)
+    expected_dc = _baseline_http_bytes(dc_list)
+    expected_stream = b"".join(_baseline_stream_bytes(d) + b"\n" for d in stream_dicts)
+
+    # Warmup
+    assert asyncio.run(_asgi_get(app, "/rich-dict"))[1] == expected_dict
+    assert asyncio.run(_asgi_get(app, "/dc-list"))[1] == expected_dc
+    assert asyncio.run(_asgi_get(app, "/stream-dicts"))[1] == expected_stream
+
+    async def _run_hot_batch() -> None:
+        for _ in range(10):
+            assert (await _asgi_get(app, "/rich-dict"))[1] == expected_dict
+            assert (await _asgi_get(app, "/dc-list"))[1] == expected_dc
+            assert (await _asgi_get(app, "/stream-dicts"))[1] == expected_stream
+
+    pr = cProfile.Profile()
+    pr.enable()
+    try:
+        asyncio.run(_run_hot_batch())
+    finally:
+        pr.disable()
+
+    ps: Any = pstats.Stats(pr)
+    iterencode_calls = 0
+    je_calls = 0
+    encode_dict_calls = 0
+    render_calls = 0
+    for (filename, _lineno, funcname), (
+        _cc,
+        nc,
+        _tt,
+        _ct,
+        _callers,
+    ) in ps.stats.items():
+        if "encoder.py" in filename and funcname == "iterencode":
+            iterencode_calls += nc
+        if "encoders.py" in filename and funcname == "jsonable_encoder":
+            je_calls += nc
+        if "encoders.py" in filename and funcname == "_encode_dict":
+            encode_dict_calls += nc
+        if "responses.py" in filename and funcname == "render":
+            render_calls += nc
+
+    if has_c_encoder:
+        assert iterencode_calls == 0, (
+            f"Expected 0 iterencode calls, got {iterencode_calls}"
+        )
+        assert je_calls == 0, f"Expected 0 jsonable_encoder calls, got {je_calls}"
+        assert encode_dict_calls == 0, (
+            f"Expected 0 _encode_dict calls, got {encode_dict_calls}"
+        )
+        assert render_calls == 0, (
+            f"Expected 0 JSONResponse.render calls, got {render_calls}"
+        )
+
+    with TestClient(app, raise_server_exceptions=True) as client:
+        if has_c_encoder:
+            # 422 validation error also avoids iterencode (send raw bytes so httpx
+            # client-side json.dumps does not pollute server-side cProfile)
+            pr422 = cProfile.Profile()
+            pr422.enable()
+            try:
+                for _ in range(10):
+                    r422 = client.post(
+                        "/val422",
+                        content=b'{"n":"nope"}',
+                        headers={"content-type": "application/json"},
+                    )
+                    assert r422.status_code == 422
+            finally:
+                pr422.disable()
+
+            ps422: Any = pstats.Stats(pr422)
+            val_iterencode = sum(
+                nc
+                for (fn, _ln, name), (_cc, nc, _tt, _ct, _ca) in ps422.stats.items()
+                if "encoder.py" in fn and name == "iterencode"
+            )
+            assert val_iterencode == 0, (
+                f"Expected 0 iterencode calls on 422, got {val_iterencode}"
+            )
+
+        # Monkeypatching JSONEncoder.encode MUST be honored on both HTTP and 422
+        enc_hits: list[bool] = []
+        orig_encode = json.JSONEncoder.encode
+
+        def spy_encode(self: json.JSONEncoder, o: Any) -> str:
+            enc_hits.append(True)
+            return orig_encode(self, o)
+
+        monkeypatch.setattr(json.JSONEncoder, "encode", spy_encode)
+        assert client.get("/rich-dict").content == expected_dict
+        assert (
+            client.post(
+                "/val422",
+                content=b'{"n":"bad"}',
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 422
+        )
+        assert len(enc_hits) == 2
+        monkeypatch.undo()
+
+        # Monkeypatching a descriptor onto an ALREADY-CACHED dataclass MUST invalidate cache
+        assert client.get("/mutated-dc").content == b'{"x":1,"y":"ok"}'
+        prop_reads = 0
+
+        def _dyn_prop(self: Any) -> int:
+            nonlocal prop_reads
+            prop_reads += 1
+            return 999
+
+        monkeypatch.setattr(_MutatedDC, "x", property(_dyn_prop), raising=False)
+        r_mut_dc = client.get("/mutated-dc")
+        assert r_mut_dc.status_code == 200
+        assert r_mut_dc.content == b'{"x":999,"y":"ok"}'
+        assert prop_reads == 1
+        monkeypatch.undo()
+
+        # After undo, _MutatedDC returns to normal value
+        assert client.get("/mutated-dc").content == b'{"x":1,"y":"ok"}'
+
+
+def test_pr56_cow_edge_cases_getattr_enum_bytes_and_dep_response_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Response
+
+    app = FastAPI()
+
+    @dataclasses.dataclass(slots=True)
+    class _SlottedDynGetattr:
+        a: int
+        b: str
+
+    @dataclasses.dataclass
+    class _CachedGetattrDC:
+        x: int
+
+    getattr_calls = 0
+
+    @dataclasses.dataclass(slots=True)
+    class _SlottedWithGetattr:
+        a: int
+        b: str
+
+        def __getattr__(self, name: str) -> Any:
+            nonlocal getattr_calls
+            getattr_calls += 1
+            if name == "b":
+                return "from-getattr"
+            raise AttributeError(name)
+
+    enum_getattribute_calls = 0
+
+    class _CustomGetattrEnum(enum.Enum):
+        ITEM = "val"
+
+        def __getattribute__(self, name: str) -> Any:
+            nonlocal enum_getattribute_calls
+            if name == "value":
+                enum_getattribute_calls += 1
+            return super().__getattribute__(name)
+
+    class _TrickyStrEnum(enum.StrEnum):
+        A = "real_a"
+
+        def __str__(self) -> str:
+            return "WRONG_STR"
+
+    class _TrickyIntEnum(enum.IntEnum):
+        ONE = 1
+
+    # Deliberately diverge _value_ vs underlying str representation on a StrEnum subclass
+    class _WeirdStrEnum(enum.StrEnum):
+        def __new__(cls, raw: str, val: str) -> "_WeirdStrEnum":
+            obj = str.__new__(cls, raw)
+            obj._value_ = val
+            return obj
+
+        X = ("raw_str", "true_value")
+
+    class _MutateDepRespMarker:
+        def __init__(self, resp: Response) -> None:
+            self.resp = resp
+
+    @app.get("/slotted-getattr", response_model=None)
+    async def ep_slotted_getattr() -> Any:
+        inst = _SlottedWithGetattr(a=1, b="init")
+        del inst.b
+        return inst
+
+    @app.get("/slotted-dyn-getattr", response_model=None)
+    async def ep_slotted_dyn_getattr(unset: bool = False) -> Any:
+        inst = _SlottedDynGetattr(a=1, b="ok")
+        if unset:
+            del inst.b
+        return inst
+
+    @app.get("/cached-getattr-dc", response_model=None)
+    async def ep_cached_getattr_dc() -> Any:
+        return _CachedGetattrDC(x=5)
+
+    @app.get("/custom-enum", response_model=None)
+    async def ep_custom_enum() -> Any:
+        return {
+            "e": _CustomGetattrEnum.ITEM,
+            "s": _TrickyStrEnum.A,
+            "w": _WeirdStrEnum.X,
+            "i": _TrickyIntEnum.ONE,
+        }
+
+    @app.get("/stream-tricky", response_model=None)
+    async def ep_stream_tricky() -> AsyncIterator[Any]:
+        yield {"w": _WeirdStrEnum.X, "s": _TrickyStrEnum.A}
+
+    @app.get("/stream-nan-bad-bytes", response_model=None)
+    async def ep_stream_nan_bad_bytes() -> AsyncIterator[Any]:
+        yield {"a": float("nan"), "b": b"\xff"}
+
+    @app.get("/bad-bytes", response_model=None)
+    async def ep_bad_bytes() -> Any:
+        return {"raw": b"\xff"}
+
+    @app.get("/dep-resp-mutate", response_model=None)
+    async def ep_dep_resp_mutate(response: Response) -> Any:
+        return {"marker": _MutateDepRespMarker(response)}
+
+    with TestClient(app, raise_server_exceptions=True) as client:
+        # 1. Slotted dataclass with unset slot + __getattr__ invokes __getattr__ exactly once
+        getattr_calls = 0
+        r_sg = client.get("/slotted-getattr")
+        assert r_sg.status_code == 200
+        assert r_sg.content == b'{"a":1,"b":"from-getattr"}'
+        assert getattr_calls == 1
+
+        # 2. Cached slotted & standard dataclasses + dynamically attached __getattr__
+        assert client.get("/cached-getattr-dc").content == b'{"x":5}'
+        assert client.get("/slotted-dyn-getattr").content == b'{"a":1,"b":"ok"}'
+        dyn_ga_hits = 0
+
+        def _dyn_ga(self: Any, name: str) -> Any:
+            nonlocal dyn_ga_hits
+            dyn_ga_hits += 1
+            if name == "b":
+                return "dyn-slot"
+            raise AttributeError(name)
+
+        monkeypatch.setattr(_CachedGetattrDC, "__getattr__", _dyn_ga, raising=False)
+        monkeypatch.setattr(_SlottedDynGetattr, "__getattr__", _dyn_ga, raising=False)
+        assert client.get("/cached-getattr-dc").content == b'{"x":5}'
+        r_sdg = client.get("/slotted-dyn-getattr?unset=true")
+        assert r_sdg.status_code == 200
+        assert r_sdg.content == b'{"a":1,"b":"dyn-slot"}'
+        assert dyn_ga_hits == 1
+        monkeypatch.undo()
+
+        # 3. Custom __getattribute__ Enum calls .value exactly once; tricky StrEnum emits .value
+        enum_getattribute_calls = 0
+        r_ce = client.get("/custom-enum")
+        assert r_ce.status_code == 200
+        assert enum_getattribute_calls == 1
+        assert r_ce.content == _baseline_http_bytes(
+            {
+                "e": _CustomGetattrEnum.ITEM,
+                "s": _TrickyStrEnum.A,
+                "w": _WeirdStrEnum.X,
+                "i": _TrickyIntEnum.ONE,
+            }
+        )
+
+        # 4. Streaming tricky StrEnum emits exact .value
+        r_st = client.get("/stream-tricky")
+        assert r_st.status_code == 200
+        assert r_st.content == (
+            _baseline_stream_bytes({"w": _WeirdStrEnum.X, "s": _TrickyStrEnum.A})
+            + b"\n"
+        )
+
+        # 5. Streaming NaN followed by invalid UTF-8 bytes MUST raise UnicodeDecodeError (not normalize)
+        with pytest.raises(UnicodeDecodeError):
+            client.get("/stream-nan-bad-bytes")
+
+        # 6. Custom ENCODERS_BY_TYPE[bytes] MUST NOT crash on non-UTF-8 bytes
+        monkeypatch.setitem(encoders_mod.ENCODERS_BY_TYPE, bytes, lambda b: b.hex())
+        r_hex = client.get("/bad-bytes")
+        assert r_hex.status_code == 200
+        assert r_hex.content == b'{"raw":"ff"}'
+        monkeypatch.undo()
+
+        # 7. dep_response mutated during fallback jsonable_encoder MUST be preserved
+        def _encode_marker(m: _MutateDepRespMarker) -> str:
+            m.resp.status_code = 201
+            m.resp.headers["x-mutated"] = "yes"
+            return "done"
+
+        monkeypatch.setitem(
+            encoders_mod.ENCODERS_BY_TYPE, _MutateDepRespMarker, _encode_marker
+        )
+        r_mut = client.get("/dep-resp-mutate")
+        assert r_mut.status_code == 201
+        assert r_mut.headers["x-mutated"] == "yes"
+        assert r_mut.content == b'{"marker":"done"}'
+        monkeypatch.undo()
+
+
+def test_pr56_gate2_preimport_descriptors_enum_metaclass_and_jsonencoder_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import Request, Response
+    from fastapi.exceptions import RequestValidationError
+
+    # Finding 1: Pre-import ENCODERS_BY_TYPE mutations must be respected
+    preimport_script = """
+import datetime
+import importlib
+from decimal import Decimal
+import fastapi.encoders as encoders_mod
+import fastapi.routing as routing_mod
+
+encoders_mod.ENCODERS_BY_TYPE[datetime.datetime] = lambda dt: int(dt.timestamp())
+encoders_mod.ENCODERS_BY_TYPE[bytes] = lambda b: b.hex()
+del encoders_mod.ENCODERS_BY_TYPE[Decimal]
+encoders_mod.encoders_by_class_tuples = encoders_mod.generate_encoders_by_class_tuples(
+    encoders_mod.ENCODERS_BY_TYPE
+)
+importlib.reload(routing_mod)
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+app = FastAPI()
+app.router.route_class = routing_mod.APIRoute
+
+@app.get("/dt", response_model=None)
+async def ep_dt():
+    return {"dt": datetime.datetime(2026, 7, 1, 12, 0, 0, tzinfo=datetime.UTC)}
+
+@app.get("/raw", response_model=None)
+async def ep_raw():
+    return {"raw": b"\\xff"}
+
+@app.get("/dec", response_model=None)
+async def ep_dec():
+    return {"d": Decimal("1.5")}
+
+with TestClient(app, raise_server_exceptions=True) as client:
+    assert client.get("/dt").content == b'{"dt":1782907200}'
+    assert client.get("/raw").content == b'{"raw":"ff"}'
+    try:
+        client.get("/dec")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError when Decimal encoder was removed")
+print("PREIMPORT_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", preimport_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Pre-import check failed:\n{proc.stderr}\n{proc.stdout}"
+    )
+    assert "PREIMPORT_OK" in proc.stdout
+
+    app = FastAPI()
+
+    # Finding 2: Lazy proxy class default & sneaky descriptor hiding __get__
+    class _LazyProxyDefault:
+        def __getattr__(self, name: str) -> Any:
+            raise RuntimeError(f"proxy touched: {name}")
+
+    @dataclasses.dataclass
+    class _DCWithProxy:
+        x: Any = _LazyProxyDefault()
+
+    class _HiddenDesc:
+        def __get__(self, obj: Any, objtype: Any = None) -> Any:
+            return self if obj is None else obj.__dict__["x"] * 10
+
+        def __set__(self, obj: Any, value: Any) -> None:
+            obj.__dict__["x"] = value
+
+        def __getattribute__(self, name: str) -> Any:
+            if name in ("__get__", "__set__", "__delete__"):
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    @dataclasses.dataclass
+    class _SneakyDC:
+        x: Any = _HiddenDesc()
+
+    # Finding 3: Enum with _value_ property descriptor (via mixin base & setattr)
+    prop_enum_reads = 0
+    enum_dep_resp: list[Response] = []
+
+    class _BailoutValMixin:
+        @property
+        def _value_(self) -> Any:
+            nonlocal prop_enum_reads
+            prop_enum_reads += 1
+            return {"_sa_drop": True, "n": prop_enum_reads}
+
+        @_value_.setter
+        def _value_(self, v: Any) -> None:
+            pass
+
+    class _PropUnderValueBailoutEnum(_BailoutValMixin, enum.Enum):
+        A = 1
+
+    class _MutateValMixin:
+        @property
+        def _value_(self) -> str:
+            if enum_dep_resp:
+                enum_dep_resp[-1].status_code = 201
+                enum_dep_resp[-1].headers["x-enum-mut"] = "yes"
+            return "ok"
+
+        @_value_.setter
+        def _value_(self, v: Any) -> None:
+            pass
+
+    class _PropUnderValueMutateEnum(_MutateValMixin, enum.Enum):
+        A = 1
+
+    class _ShadowedDictEnum(enum.Enum):
+        A = "real_value"
+
+    _ShadowedDictEnum.A.__dict__["value"] = "shadowed_in_dict"
+
+    # Finding 4: Metaclass-spoofed type matching int
+    class _SpoofMeta(type):
+        def __hash__(cls) -> int:
+            return hash(int)
+
+        def __eq__(cls, other: object) -> bool:
+            return other is int or super().__eq__(other)
+
+    class _Spoof(metaclass=_SpoofMeta):
+        pass
+
+    class _SimpleIn(BaseModel):
+        n: int
+
+    @app.get("/dc-proxy", response_model=None)
+    async def ep_dc_proxy() -> Any:
+        return _DCWithProxy(x=42)
+
+    @app.get("/dc-sneaky", response_model=None)
+    async def ep_dc_sneaky() -> Any:
+        return _SneakyDC(x=5)
+
+    @app.get("/enum-prop-bailout", response_model=None)
+    async def ep_enum_prop_bailout() -> Any:
+        return _PropUnderValueBailoutEnum.A
+
+    @app.get("/enum-prop-mut", response_model=None)
+    async def ep_enum_prop_mut(response: Response) -> Any:
+        enum_dep_resp.append(response)
+        return _PropUnderValueMutateEnum.A
+
+    @app.get("/enum-dict-shadow", response_model=None)
+    async def ep_enum_dict_shadow() -> Any:
+        return _ShadowedDictEnum.A
+
+    @app.get("/spoof", response_model=None)
+    async def ep_spoof() -> Any:
+        return {"bad": _Spoof()}
+
+    @app.get("/spoof-stream", response_model=None)
+    async def ep_spoof_stream() -> AsyncIterator[Any]:
+        yield {"bad": _Spoof()}
+
+    @app.get("/simple-dict", response_model=None)
+    async def ep_simple_dict() -> Any:
+        return {"a": 1, "b": 2}
+
+    @app.get("/simple-stream", response_model=None)
+    async def ep_simple_stream() -> AsyncIterator[Any]:
+        yield {"a": 1, "b": 2}
+
+    @app.post("/val422-guard")
+    async def ep_val422_guard(body: _SimpleIn) -> dict[str, int]:
+        return {"n": body.n}
+
+    with TestClient(app, raise_server_exceptions=True) as client:
+        # Finding 2 checks
+        r_proxy = client.get("/dc-proxy")
+        assert r_proxy.status_code == 200
+        assert r_proxy.content == b'{"x":42}'
+        # Repeat to verify cached path also never touches proxy default
+        assert client.get("/dc-proxy").content == b'{"x":42}'
+
+        r_sneaky = client.get("/dc-sneaky")
+        assert r_sneaky.status_code == 200
+        assert r_sneaky.content == b'{"x":50}'
+
+        # Finding 3 checks
+        prop_enum_reads = 0
+        r_eb = client.get("/enum-prop-bailout")
+        assert r_eb.status_code == 200
+        assert r_eb.content == b'{"n":1}'
+        assert prop_enum_reads == 1
+
+        enum_dep_resp.clear()
+        r_em = client.get("/enum-prop-mut")
+        assert r_em.status_code == 201
+        assert r_em.headers["x-enum-mut"] == "yes"
+        assert r_em.content == b'"ok"'
+
+        # Enum.value is a data descriptor: takes precedence over obj.__dict__["value"]
+        assert _ShadowedDictEnum.A.value == "real_value"
+        r_shadow = client.get("/enum-dict-shadow")
+        assert r_shadow.status_code == 200
+        assert r_shadow.content == b'"real_value"'
+
+        # Finding 4 checks (HTTP, streaming, and 422)
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            client.get("/spoof")
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            client.get("/spoof-stream")
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            dummy_req = Request(
+                {"type": "http", "method": "POST", "path": "/", "headers": []}
+            )
+            asyncio.run(
+                exc_handlers_mod.request_validation_exception_handler(
+                    dummy_req,
+                    RequestValidationError([{"bad": _Spoof()}]),
+                )
+            )
+
+        # Finding 5 checks: JSONEncoder.__init__ / __new__ & streaming separators
+        init_hits: list[bool] = []
+        orig_init = json.JSONEncoder.__init__
+
+        def spy_init(self: json.JSONEncoder, *args: Any, **kwargs: Any) -> None:
+            init_hits.append(True)
+            orig_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(json.JSONEncoder, "__init__", spy_init)
+        assert client.get("/simple-dict").content == b'{"a":1,"b":2}'
+        assert client.get("/simple-stream").content == b'{"a": 1, "b": 2}\n'
+        assert (
+            client.post(
+                "/val422-guard",
+                content=b'{"n":"bad"}',
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 422
+        )
+        assert len(init_hits) == 3
+        monkeypatch.undo()
+
+        monkeypatch.setattr(json.JSONEncoder, "item_separator", ",")
+        assert client.get("/simple-stream").content == b'{"a": 1,"b": 2}\n'
+        monkeypatch.undo()
+
+        monkeypatch.setattr(json.JSONEncoder, "key_separator", ":")
+        assert client.get("/simple-stream").content == b'{"a":1, "b":2}\n'
+        monkeypatch.undo()
+
+    # Test JSONEncoder.__new__ monkeypatch in a subprocess (mutating/deleting
+    # __new__ on a class permanently alters CPython's tp_new slot in-process).
+    new_patch_script = """
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class _In(BaseModel):
+    n: int
+
+@app.get("/d", response_model=None)
+async def ep_d() -> Any:
+    return {"a": 1}
+
+@app.get("/s", response_model=None)
+async def ep_s() -> AsyncIterator[Any]:
+    yield {"a": 1}
+
+@app.post("/v")
+async def ep_v(b: _In) -> dict[str, int]:
+    return {"n": b.n}
+
+hits = []
+orig_new = json.JSONEncoder.__new__
+def spy_new(cls, *args, **kwargs):
+    hits.append(True)
+    return orig_new(cls)
+
+json.JSONEncoder.__new__ = spy_new
+with TestClient(app, raise_server_exceptions=True) as client:
+    assert client.get("/d").content == b'{"a":1}'
+    assert client.get("/s").content == b'{"a": 1}\\n'
+    assert client.post(
+        "/v", content=b'{"n":"bad"}', headers={"content-type": "application/json"}
+    ).status_code == 422
+assert len(hits) == 3, f"Expected 3 __new__ hits, got {len(hits)}"
+print("NEW_PATCH_OK")
+"""
+    proc_new = subprocess.run(
+        [sys.executable, "-c", new_patch_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_new.returncode == 0, (
+        f"JSONEncoder.__new__ test failed:\n{proc_new.stderr}\n{proc_new.stdout}"
+    )
+    assert "NEW_PATCH_OK" in proc_new.stdout
