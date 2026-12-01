@@ -9,7 +9,7 @@
 - **只本地提交，暂停 `git push`**：GitHub 登录尚未恢复，**不要运行 `git push`**，等用户明确通知后再推。
 - **子代理模型规则**：派子代理一律使用 `Model: "inherit"`（Neon xhigh），**不要显式指定旧模型 key**（曾触发 `unknown model key MODEL_PLACEHOLDER_M535`）。
 - **开发流程与门禁**：严格「Step 0 语义锁测试在未改生产代码前跑绿并提交 → 实现 → 静态检查 + Gate-1 全量 `pytest` + Gate-2 `Model: "inherit"` 只读对抗 diff 审查 → 双通过后本地提交」；零作弊门禁（新增/修改代码及测试中零 `pytest.skip` / `.skip(` / `xfail` / `# type: ignore` / `# ty: ignore` / `# noqa` / `time.sleep`）；不改原生 `tests/` 断言；Windows PowerShell 5.1 命令串联用 `;` 不用 `&&`。
-- **子代理 / 后台任务**：当前常驻只读 `diff-reviewer`（Neon xhigh `inherit`）：`3eec275d-a45c-4ce8-a00c-f10517aa050b`（PR #57 Pass-3 `APPROVE`、PR #58 Pass-2 `APPROVE`、PR #59 Pass-2 `APPROVE`）；常驻深度调研 `deep-investigator`：`c325a5fd-53d8-4ea0-a840-da48008af0af`；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-1245`（`*/15 * * * *`）。遵循更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`：同角色长期复用不按时间换。
+- **子代理 / 后台任务**：当前常驻只读 `diff-reviewer`（Neon xhigh `inherit`）：`3eec275d-a45c-4ce8-a00c-f10517aa050b`（PR #57 Pass-3 `APPROVE`、PR #58 Pass-2 `APPROVE`、PR #59 Pass-2 `APPROVE`、PR #60 Pass-2 `APPROVE`）；常驻深度调研 `deep-investigator`：`c325a5fd-53d8-4ea0-a840-da48008af0af`（PR #58/#59/#60 调研）；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-1838`（`*/15 * * * *`，服务端重启后已重建）。遵循更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`：同角色长期复用不按时间换。
 
 ### 2. 近期已完成并提交（均在 `ai-lab/fastapi-hardening` 本地，双门禁全过）
 - **`5eb27ee`（PR #52）**：受约束标量 Header 快速提取 + `_PlanNode` 位置参数分发 + 惰性 `dependency_cache`（`6,108 passed`；6 层纯 async DI `-20.5%`，5 层含 yield `-9.6%`）。
@@ -31,9 +31,12 @@
 - **`b74f82c`（Step 0）+ `9b89241`（PR #59）**：零冗余 HTTP 分发守卫去重 + 位置参数 DI 执行 + 5 类位置 async-gen 统一 `req_batch` + 预计算 `_CONTENT_LENGTH_BYTES[0..4095]` + 6 个核心热函数全零 `cellvars`（`6,173 passed`，`diff-reviewer` `3eec275d` Pass-2 `APPROVE`）。
   - 隔离 ASGI 5 对 A/B：`health_us` **`12.42→9.18 µs`（`1.35×`）**、`post_pydantic_us` **`60.44→51.00 µs`（`1.19×`）**、`chain_5_async_gen_us` **`93.10→84.30 µs`（`1.10×`，4/5 胜）**，`gc.disable()` 零泄漏（`+0.06 vs +0.06 KiB`）。
   - 200 路由真实 `uvicorn + Locust`（`fc01734` vs `9b89241`，宿主机高负载下 0 失败 0/0 泄漏）：`mixed` `1,653.6→1,640.9 req/s`（首对 `+8.1%`）、`json_all` 对 2 `+28.1%`、中位 `2,142.2→1,923.1 req/s`，每 `WSASend` 总 Python 调用 `142.01→141.47`，RSS `78.25–80.03 MiB`。
+- **`a250cd4`（Step 0）+ `b819b7c`（PR #60）**：Fast `BackgroundTasks`（`add_task` `co_flags` 直构、`__call__` 跳过 `BackgroundTask.__call__`、`_create_empty_background_tasks`、`needs_request` 延迟 `Request`、`_ROOT_POS_SPECIAL_ONLY`、空 BG 跳过、三类 `tasks` 描述符守卫）+ `scope="function"` `fn_batch` 缓存（无条件校验 `fastapi_async_cleanup_scopes`）与 `_DirectAsyncGenBatch._try_exit_empty_scope_sync()` + 编译 `use_cache=False` DI（`write_cache` first-writer-wins + `slot_has_uncached_descendant` 回退守卫）（`6,181 passed`，`diff-reviewer` `3eec275d` Pass-2 `APPROVE`）。
+  - 隔离 ASGI 5 对 A/B（`a250cd4 → PR #60`）：`bg_ep_3async` **`18.68→15.24 µs`（`1.23×`，5/5；Pass-2 `21.49→17.68` `1.22×`；calls `101→59` `-41.6%`）**、`bg_ep_1async` **`17.58→13.40 µs`（`1.31×`，5/5；Pass-2 `1.16×`；calls `57→43`）**、`bg_resp_di` **`22.91→16.75 µs`（`1.37×`，5/5；calls `71→57`）**、`bg_ep_empty` **`1.10×–1.14×`**、`nocache_y` **`33.59→28.77 µs`（`1.17×`，5/5；Pass-2 `1.10×` 5/5；calls `103→85`）**、`nocache_fn_y` **`1.12×`（calls `116→101`）**、`bg_yield_req` **`1.08×`（calls `115→88`）**、`bg_yield_fn` calls **`129→104`**、`async_y_fn_3` calls **`123→119`**，`gc.disable()` 零泄漏（`+0.06 vs +0.06 KiB`）。
+  - 200 路由 `bench_uvicorn_realistic.py --profile`：`tracemalloc` Peak 创新低 **`0.251 MiB`**，RSS Peak `87.16 MiB`，服务端调用 `136,931`。
 
 ### 3. 下一步计划
-- 按用户明确方向，派常驻 `deep-investigator`（`c325a5fd`）先对 **依赖注入尚未深压的路径（带 `yield` 依赖——async/sync、`scope="function"` vs `"request"`——及 `BackgroundTasks` 端点/子依赖/组合路径）** 实测开销与 `cProfile` 画像，先看清真实可回收占比再决定 **PR #60** 动不动/怎么切（同时备选已调研完毕的无注解 JSON & 嵌套 dataclass 快路径）。
+- **PR #61 候选热点（来自 200 路由 `uvicorn` `cProfile` Top-15）**：`routing.py:846(_prepare_json_response_value)`（`0.005s` self / `0.008s` cumtime）与 `routing.py:1605(_try_serialize_unannotated_json_bytes)`（`0.011s` cumtime）仍是无注解 JSON & 嵌套 dataclass 响应的头号 FastAPI 热点；下一轮先复测/画像无注解 JSON & 嵌套 dataclass（或其余未压路径如多字段 Query/Header/Cookie/Multipart/OpenAPI 缓存），按实测占比决定 PR #61 切口。
 
 ### 6. 常用测试与基准命令（PowerShell 5.1，严格单重任务不并发）
 ```powershell
