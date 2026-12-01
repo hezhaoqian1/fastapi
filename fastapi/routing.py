@@ -217,6 +217,9 @@ _DEFAULT_STARLETTE_REQUEST_INIT: Any = Request.__init__
 _DEFAULT_HTTP_CONNECTION_INIT: Any = HTTPConnection.__init__
 _DEFAULT_HTTP_CONN_PATH_PARAMS: Any = HTTPConnection.path_params
 _DEFAULT_ASYNC_EXIT_STACK_INIT: Any = _DEFAULT_ASYNC_EXIT_STACK.__init__
+_DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK: Any = (
+    _DEFAULT_ASYNC_EXIT_STACK.push_async_callback
+)
 _CONTENT_TYPE_HEADER_BYTES = b"content-type"
 
 
@@ -1742,8 +1745,127 @@ _CAN_FAST_STREAM_ITEM_FIELD: bool = (
 )
 
 
-async def _fast_stream_response_http(
-    response: StreamingResponse,
+def _probe_async_gen_asend_type() -> type[Any]:
+    async def _probe_gen() -> AsyncIterator[None]:
+        yield None
+
+    gen = _probe_gen()
+    asend: Any = gen.__anext__()
+    asend_type: type[Any] = type(asend)
+    asend.close()
+    return asend_type
+
+
+_ASYNC_GEN_ASEND_TYPE: type[Any] = _probe_async_gen_asend_type()
+
+
+@types.coroutine
+def _await_track_suspend(
+    awaitable: Any, suspended: list[bool]
+) -> Generator[Any, Any, Any]:
+    aw_type = type(awaitable)
+    if (
+        aw_type is types.CoroutineType
+        or aw_type is _ASYNC_GEN_ASEND_TYPE
+        or (aw_type is types.GeneratorType and bool(awaitable.gi_code.co_flags & 0x100))
+    ):
+        it: Any = awaitable
+    else:
+        raw_await: Any = _SCOPE_MISSING
+        for cls in aw_type.__mro__:
+            if "__await__" in cls.__dict__:
+                raw_await = cls.__dict__["__await__"]
+                break
+        if raw_await is _SCOPE_MISSING:
+            raise TypeError(
+                f"object {aw_type.__name__} can't be used in 'await' expression"
+            )
+        if type(raw_await) is types.FunctionType:
+            it = raw_await(awaitable)
+        else:
+            desc_get = getattr(type(raw_await), "__get__", None)
+            bound_await = (
+                desc_get(raw_await, awaitable, aw_type)
+                if desc_get is not None
+                else raw_await
+            )
+            it = bound_await()
+        if getattr(type(it), "__next__", None) is None:
+            raise TypeError(
+                f"__await__() returned non-iterator of type {type(it).__name__!r}"
+            )
+    it_send = getattr(it, "send", None)
+    if it_send is None:
+        try:
+            y = next(it)
+        except StopIteration as stop:
+            return stop.value
+        suspended[0] = True
+        it_throw = getattr(it, "throw", None)
+        while True:
+            try:
+                sent = yield y
+            except GeneratorExit:
+                close = getattr(it, "close", None)
+                if close is not None:
+                    close()
+                raise
+            except BaseException as exc:
+                if it_throw is None:
+                    close = getattr(it, "close", None)
+                    if close is not None:
+                        close()
+                    raise
+                try:
+                    y = it_throw(exc)
+                except StopIteration as stop:
+                    return stop.value
+            else:
+                if sent is not None:
+                    raise AttributeError(
+                        f"{type(it).__name__!r} object has no attribute 'send'"
+                    )
+                try:
+                    y = next(it)
+                except StopIteration as stop:
+                    return stop.value
+    try:
+        y = it_send(None)
+    except StopIteration as stop:
+        return stop.value
+    suspended[0] = True
+    it_throw = getattr(it, "throw", None)
+    while True:
+        try:
+            sent = yield y
+        except GeneratorExit:
+            close = getattr(it, "close", None)
+            if close is not None:
+                close()
+            raise
+        except BaseException as exc:
+            if it_throw is None:
+                close = getattr(it, "close", None)
+                if close is not None:
+                    close()
+                raise
+            try:
+                y = it_throw(exc)
+            except StopIteration as stop:
+                return stop.value
+        else:
+            try:
+                y = it_send(sent)
+            except StopIteration as stop:
+                return stop.value
+
+
+async def _fast_stream_response_http_parts(
+    status_code: int,
+    raw_headers: list[tuple[bytes, bytes]],
+    body_iterator: Any,
+    charset: str,
+    background: Any,
     scope: Scope,
     receive: Receive,
     send: Send,
@@ -1781,12 +1903,11 @@ async def _fast_stream_response_http(
             await send(
                 {
                     "type": "http.response.start",
-                    "status": response.status_code,
-                    "headers": response.raw_headers,
+                    "status": status_code,
+                    "headers": raw_headers,
                 }
             )
-            charset = response.charset
-            async for chunk in response.body_iterator:
+            async for chunk in body_iterator:
                 if (
                     type(chunk) is not bytes
                     and type(chunk) is not memoryview
@@ -1813,99 +1934,222 @@ async def _fast_stream_response_http(
             cd_err = ClientDisconnect()
             cd_err.__context__ = os_err
             raise cd_err
-        bg = response.background
-        if bg is not None:
-            await bg()
+        if background is not None:
+            await background()
         return True
+
+    inline_runner: _AsyncGeneratorStreamRunner | None = (
+        body_iterator
+        if (
+            type(body_iterator) is _AsyncGeneratorStreamRunner
+            and not body_iterator._started
+            and body_iterator._task is None
+            and not body_iterator._closed
+        )
+        else None
+    )
 
     host_info = _get_fast_asyncio_unscoped_host(scope, request_stack)
     if host_info is None:
         return False
     loop, host_task = host_info
 
+    use_inline_runner = inline_runner is not None and inline_runner._loop is loop
     stream_scope: Any = None
+    stream_finishing = False
     cancel_stream_requested = False
     listen_exited = False
     cancelled_by_stream = False
     stream_exc: BaseException | None = None
 
-    async def _run_stream() -> None:
-        nonlocal stream_scope, cancelled_by_stream, stream_exc
-        (
-            sc,
-            st_task,
-            st_ref,
-            st_state,
-            st_fast,
-        ) = _create_and_enter_cleanup_scope_fast()
-        stream_scope = sc
-        if cancel_stream_requested:
-            # Match AnyIO TaskGroup (_task_started): calling sc.cancel() from
-            # current task schedules delivery via call_soon so synchronous
-            # non-suspending stream paths run their initial step while any
-            # suspending send()/body_iterator cancels immediately.
-            sc.cancel()
-        exc_type: type[BaseException] | None = None
-        exc_val: BaseException | None = None
-        exc_tb: types.TracebackType | None = None
-        try:
+    if use_inline_runner:
+        assert inline_runner is not None
+
+        async def _run_stream_inline() -> None:
+            nonlocal stream_finishing, cancelled_by_stream, stream_exc
             try:
-                started_box[0] = True
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": response.status_code,
-                        "headers": response.raw_headers,
-                    }
-                )
-                charset = response.charset
-                async for chunk in response.body_iterator:
-                    if (
-                        type(chunk) is not bytes
-                        and type(chunk) is not memoryview
-                        and not isinstance(chunk, bytes | memoryview)
-                    ):
-                        chunk = chunk.encode(charset)
+                if inline_runner._closed or cancel_stream_requested:
+                    stream_finishing = True
+                    aiter_pre = inline_runner._aiter
+                    gen_pre = inline_runner._gen
+                    inline_runner._closed = True
+                    inline_runner._aiter = None
+                    inline_runner._gen = None
+                    inline_runner._transform = None
+                    if aiter_pre is not None or gen_pre is not None:
+                        await _close_async_iterable(aiter_pre, gen_pre)
+                    return
+                aiter = inline_runner._aiter
+                gen = inline_runner._gen
+                transform = inline_runner._transform
+                assert aiter is not None
+                suspended_box = [False]
+                normal_eof = False
+                try:
+                    try:
+                        inline_runner._started = True
+                        started_box[0] = True
+                        await send(
+                            {
+                                "type": "http.response.start",
+                                "status": status_code,
+                                "headers": raw_headers,
+                            }
+                        )
+                        aiter_anext = aiter.__anext__
+                        while not cancel_stream_requested:
+                            suspended_box[0] = False
+                            try:
+                                raw_item = await _await_track_suspend(
+                                    aiter_anext(), suspended_box
+                                )
+                            except StopAsyncIteration:
+                                normal_eof = True
+                                break
+                            if cancel_stream_requested:
+                                break
+                            chunk = (
+                                transform(raw_item)
+                                if transform is not None
+                                else raw_item
+                            )
+                            if (
+                                type(chunk) is not bytes
+                                and type(chunk) is not memoryview
+                                and not isinstance(chunk, bytes | memoryview)
+                            ):
+                                chunk = chunk.encode(charset)
+                            await _await_track_suspend(
+                                send(
+                                    {
+                                        "type": "http.response.body",
+                                        "body": chunk,
+                                        "more_body": True,
+                                    }
+                                ),
+                                suspended_box,
+                            )
+                            if cancel_stream_requested:
+                                break
+                            if not suspended_box[0]:
+                                await _yield_once()
+                        if normal_eof and not cancel_stream_requested:
+                            await send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": b"",
+                                    "more_body": False,
+                                }
+                            )
+                    finally:
+                        stream_finishing = True
+                        inline_runner._closed = True
+                        inline_runner._aiter = None
+                        inline_runner._gen = None
+                        inline_runner._transform = None
+                        if not (
+                            type(aiter) is types.AsyncGeneratorType
+                            and aiter is gen
+                            and aiter.ag_frame is None
+                        ):
+                            await _close_async_iterable(aiter, gen)
+                except asyncio.CancelledError:
+                    pass
+                except BaseException as exc:
+                    stream_exc = exc
+            finally:
+                if not listen_exited and not host_task.done():
+                    cancelled_by_stream = True
+                    host_task.cancel()
+
+        stream_task = loop.create_task(_run_stream_inline())
+    else:
+
+        async def _run_stream() -> None:
+            nonlocal stream_scope, cancelled_by_stream, stream_exc
+            (
+                sc,
+                st_task,
+                st_ref,
+                st_state,
+                st_fast,
+            ) = _create_and_enter_cleanup_scope_fast()
+            stream_scope = sc
+            if cancel_stream_requested:
+                # Match AnyIO TaskGroup (_task_started): calling sc.cancel() from
+                # current task schedules delivery via call_soon so synchronous
+                # non-suspending stream paths run their initial step while any
+                # suspending send()/body_iterator cancels immediately.
+                sc.cancel()
+            exc_type: type[BaseException] | None = None
+            exc_val: BaseException | None = None
+            exc_tb: types.TracebackType | None = None
+            try:
+                try:
+                    started_box[0] = True
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": status_code,
+                            "headers": raw_headers,
+                        }
+                    )
+                    async for chunk in body_iterator:
+                        if (
+                            type(chunk) is not bytes
+                            and type(chunk) is not memoryview
+                            and not isinstance(chunk, bytes | memoryview)
+                        ):
+                            chunk = chunk.encode(charset)
+                        await send(
+                            {
+                                "type": "http.response.body",
+                                "body": chunk,
+                                "more_body": True,
+                            }
+                        )
                     await send(
                         {
                             "type": "http.response.body",
-                            "body": chunk,
-                            "more_body": True,
+                            "body": b"",
+                            "more_body": False,
                         }
                     )
-                await send(
-                    {
-                        "type": "http.response.body",
-                        "body": b"",
-                        "more_body": False,
-                    }
-                )
-            except BaseException as exc:
-                exc_type = type(exc)
-                exc_val = exc
-                exc_tb = exc.__traceback__
-                if not _exit_cleanup_scope_fast(
-                    sc, st_task, st_ref, st_state, st_fast, exc_type, exc_val, exc_tb
-                ):
-                    if not isinstance(exc, asyncio.CancelledError):
-                        stream_exc = exc
-            else:
-                _exit_cleanup_scope_fast(
-                    sc, st_task, st_ref, st_state, st_fast, None, None, None
-                )
-        finally:
-            exc_tb = None
-            exc_val = None
-            exc_type = None
-            if not listen_exited and not host_task.done():
-                cancelled_by_stream = True
-                host_task.cancel()
+                except BaseException as exc:
+                    exc_type = type(exc)
+                    exc_val = exc
+                    exc_tb = exc.__traceback__
+                    if not _exit_cleanup_scope_fast(
+                        sc,
+                        st_task,
+                        st_ref,
+                        st_state,
+                        st_fast,
+                        exc_type,
+                        exc_val,
+                        exc_tb,
+                    ):
+                        if not isinstance(exc, asyncio.CancelledError):
+                            stream_exc = exc
+                else:
+                    _exit_cleanup_scope_fast(
+                        sc, st_task, st_ref, st_state, st_fast, None, None, None
+                    )
+            finally:
+                exc_tb = None
+                exc_val = None
+                exc_type = None
+                if not listen_exited and not host_task.done():
+                    cancelled_by_stream = True
+                    host_task.cancel()
 
-    stream_task = loop.create_task(_run_stream())
+        stream_task = loop.create_task(_run_stream())
+
     host_exc: BaseException | None = None
     ext_cancel_during_teardown: asyncio.CancelledError | None = None
     outer_cancelled = False
     uncancelled = False
+    checked_noop = False
     try:
         try:
             while True:
@@ -1916,6 +2160,7 @@ async def _fast_stream_response_http(
             if cancelled_by_stream:
                 host_task.uncancel()
                 uncancelled = True
+                checked_noop = True
                 if (
                     host_task.cancelling() > 0
                     or not _asyncio_checkpoint_is_noop(checkpoint_if_cancelled)[0]
@@ -1934,13 +2179,19 @@ async def _fast_stream_response_http(
                 uncancelled = True
             if not outer_cancelled and (
                 host_task.cancelling() > 0
-                or not _asyncio_checkpoint_is_noop(checkpoint_if_cancelled)[0]
+                or (
+                    not checked_noop
+                    and not _asyncio_checkpoint_is_noop(checkpoint_if_cancelled)[0]
+                )
             ):
                 outer_cancelled = True
     finally:
         if not stream_task.done():
             cancel_stream_requested = True
-            if stream_scope is not None:
+            if use_inline_runner:
+                if not stream_finishing:
+                    stream_task.cancel()
+            elif stream_scope is not None:
                 stream_scope.cancel()
             with anyio.CancelScope(shield=True):
                 while not stream_task.done():
@@ -1961,6 +2212,13 @@ async def _fast_stream_response_http(
             task_exc = stream_task.exception()
             if task_exc is not None and stream_exc is None:
                 stream_exc = task_exc
+        if (
+            use_inline_runner
+            and inline_runner is not None
+            and not inline_runner._closed
+        ):
+            with anyio.CancelScope(shield=True):
+                await inline_runner.aclose()
         stream_scope = None
 
     if outer_cancelled:
@@ -1981,10 +2239,31 @@ async def _fast_stream_response_http(
     if host_exc is not None:
         raise host_exc
 
-    bg = response.background
-    if bg is not None:
-        await bg()
+    if background is not None:
+        await background()
     return True
+
+
+async def _fast_stream_response_http(
+    response: StreamingResponse,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    started_box: list[bool],
+    request_stack: AsyncExitStack | None,
+) -> bool:
+    return await _fast_stream_response_http_parts(
+        response.status_code,
+        response.raw_headers,
+        response.body_iterator,
+        response.charset,
+        response.background,
+        scope,
+        receive,
+        send,
+        started_box,
+        request_stack,
+    )
 
 
 # Copy of starlette.routing.request_response modified to include the
@@ -3335,7 +3614,8 @@ class _SyncStreamAsyncBridge:
                         space_ev.clear()
                         self._producer_waiting = True
                         need_wait = True
-                self._wake_consumer_from_worker(waiter_to_wake)
+                if waiter_to_wake is not None:
+                    self._wake_consumer_from_worker(waiter_to_wake)
                 if need_wait:
                     if not space_ev.wait(timeout=_SYNC_BRIDGE_IDLE_RELEASE_TIMEOUT):
                         with lock:
@@ -3372,7 +3652,8 @@ class _SyncStreamAsyncBridge:
                     self._waiter = None
                 pending_exc = None
                 close_exc = None
-                self._wake_consumer_from_worker(waiter_to_wake)
+                if waiter_to_wake is not None:
+                    self._wake_consumer_from_worker(waiter_to_wake)
 
     def __aiter__(self) -> Self:
         return self
@@ -3413,27 +3694,28 @@ class _SyncStreamAsyncBridge:
             if self._close_requested:
                 await checkpoint_if_cancelled()
                 raise StopAsyncIteration
-        need_spawn = False
-        with lock:
-            if not self._started:
-                self._started = True
-                if not self._done and not self._close_requested:
-                    self._worker_active = True
-                    need_spawn = True
-            elif not self._steady:
-                self._steady = True
-                if self._producer_waiting:
-                    self._producer_waiting = False
-                    self._space_ev.set()
-                elif (
-                    not self._worker_active
-                    and not self._done
-                    and not self._close_requested
-                ):
-                    self._worker_active = True
-                    need_spawn = True
-        if need_spawn:
-            self._start_worker_task()
+        if not self._steady:
+            need_spawn = False
+            with lock:
+                if not self._started:
+                    self._started = True
+                    if not self._done and not self._close_requested:
+                        self._worker_active = True
+                        need_spawn = True
+                elif not self._steady:
+                    self._steady = True
+                    if self._producer_waiting:
+                        self._producer_waiting = False
+                        self._space_ev.set()
+                    elif (
+                        not self._worker_active
+                        and not self._done
+                        and not self._close_requested
+                    ):
+                        self._worker_active = True
+                        need_spawn = True
+            if need_spawn:
+                self._start_worker_task()
 
         if buf:
             # Yield once to the asyncio loop so disconnect listeners, timers,
@@ -3797,6 +4079,13 @@ class _AsyncGeneratorStreamRunner:
         return item
 
     async def aclose(self) -> None:
+        if (
+            self._closed
+            and self._task is None
+            and self._aiter is None
+            and self._gen is None
+        ):
+            return
         first_close = not self._closed
         if first_close:
             self._closed = True
@@ -3858,6 +4147,9 @@ class _AsyncGeneratorStreamRunner:
                 self._aiter = None
                 self._gen = None
                 self._transform = None
+
+
+_DEFAULT_ASYNC_GEN_RUNNER_ACLOSE: Any = _AsyncGeneratorStreamRunner.aclose
 
 
 class _AsyncSSEChannel:
@@ -6549,6 +6841,620 @@ def _create_request_obj(
     return Request(scope, receive, send_fn)
 
 
+class _FastJsonlItemSerializer:
+    __slots__ = (
+        "_app",
+        "_request",
+        "_scope",
+        "_receive",
+        "_req_send",
+        "_can_fast_create_req",
+        "_ta",
+        "_validator",
+        "_validate_python",
+        "_serializer",
+        "_to_json",
+    )
+
+    def __init__(
+        self,
+        app: "_FusedAPIRouteApp",
+        request: Request | None,
+        scope: Scope,
+        receive: Receive,
+        req_send: Send,
+        can_fast_create_req: bool,
+    ) -> None:
+        self._app = app
+        self._request = request
+        self._scope = scope
+        self._receive = receive
+        self._req_send = req_send
+        self._can_fast_create_req = can_fast_create_req
+        stream_item_field = app.stream_item_field
+        if (
+            stream_item_field is not None
+            and _CAN_FAST_STREAM_ITEM_FIELD
+            and type(stream_item_field) is ModelField
+            and type(ta := stream_item_field._type_adapter) is TypeAdapter
+        ):
+            self._ta: Any = ta
+            validator = ta.validator
+            serializer = ta.serializer
+            self._validator: Any = validator
+            self._validate_python: Any = validator.validate_python
+            self._serializer: Any = serializer
+            self._to_json: Any = serializer.to_json
+        else:
+            self._ta = None
+            self._validator = None
+            self._validate_python = None
+            self._serializer = None
+            self._to_json = None
+
+    def _get_request(self) -> Request:
+        req = self._request
+        if req is None:
+            can_fast = (
+                self._can_fast_create_req
+                and Request is _DEFAULT_STARLETTE_REQUEST
+                and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+                and _DEFAULT_STARLETTE_REQUEST.__init__
+                is _DEFAULT_STARLETTE_REQUEST_INIT
+                and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
+            )
+            req = _create_request_obj(
+                self._scope,
+                self._receive,
+                self._req_send,
+                can_fast,
+            )
+            self._request = req
+        return req
+
+    def __call__(self, item: Any) -> bytes:
+        ta = self._ta
+        app = self._app
+        if ta is not None:
+            sf = app.stream_item_field
+            if (
+                sf is not None
+                and type(sf) is ModelField
+                and sf._type_adapter is ta
+                and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+                and ModelField.serialize_json is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
+                and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                and TypeAdapter.dump_json is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
+                and "validate" not in sf.__dict__
+                and "serialize_json" not in sf.__dict__
+                and "validate_python" not in ta.__dict__
+                and "dump_json" not in ta.__dict__
+                and ta.validator is self._validator
+                and ta.serializer is self._serializer
+            ):
+                stream_errors: list[dict[str, Any]] | None = None
+                try:
+                    value = self._validate_python(item, from_attributes=True)
+                except ValidationError as exc:
+                    stream_errors = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=_RESPONSE_LOC,
+                    )
+                if stream_errors is not None:
+                    raise ResponseValidationError(
+                        errors=stream_errors,
+                        body=item,
+                        endpoint_ctx=_get_request_endpoint_context(
+                            app.dependant, self._get_request()
+                        ),
+                    )
+                if app.default_stream_ser_flags:
+                    data_bytes: bytes = self._to_json(value, by_alias=True)
+                else:
+                    data_bytes = self._to_json(
+                        value,
+                        include=app.response_model_include,
+                        exclude=app.response_model_exclude,
+                        by_alias=app.response_model_by_alias,
+                        exclude_unset=app.response_model_exclude_unset,
+                        exclude_defaults=app.response_model_exclude_defaults,
+                        exclude_none=app.response_model_exclude_none,
+                    )
+                return data_bytes + b"\n"
+        return (
+            _serialize_stream_data_item(
+                item,
+                self._get_request(),
+                app.stream_item_field,
+                app.dependant,
+                app.response_model_include,
+                app.response_model_exclude,
+                app.response_model_by_alias,
+                app.response_model_exclude_unset,
+                app.response_model_exclude_defaults,
+                app.response_model_exclude_none,
+            )
+            + b"\n"
+        )
+
+
+class _FastSSEItemSerializer:
+    __slots__ = (
+        "_app",
+        "_request",
+        "_scope",
+        "_receive",
+        "_req_send",
+        "_can_fast_create_req",
+        "_ta",
+        "_validator",
+        "_validate_python",
+        "_serializer",
+        "_to_json",
+    )
+
+    def __init__(
+        self,
+        app: "_FusedAPIRouteApp",
+        request: Request | None,
+        scope: Scope,
+        receive: Receive,
+        req_send: Send,
+        can_fast_create_req: bool,
+    ) -> None:
+        self._app = app
+        self._request = request
+        self._scope = scope
+        self._receive = receive
+        self._req_send = req_send
+        self._can_fast_create_req = can_fast_create_req
+        stream_item_field = app.stream_item_field
+        if (
+            stream_item_field is not None
+            and _CAN_FAST_STREAM_ITEM_FIELD
+            and type(stream_item_field) is ModelField
+            and type(ta := stream_item_field._type_adapter) is TypeAdapter
+        ):
+            self._ta: Any = ta
+            validator = ta.validator
+            serializer = ta.serializer
+            self._validator: Any = validator
+            self._validate_python: Any = validator.validate_python
+            self._serializer: Any = serializer
+            self._to_json: Any = serializer.to_json
+        else:
+            self._ta = None
+            self._validator = None
+            self._validate_python = None
+            self._serializer = None
+            self._to_json = None
+
+    def _get_request(self) -> Request:
+        req = self._request
+        if req is None:
+            can_fast = (
+                self._can_fast_create_req
+                and Request is _DEFAULT_STARLETTE_REQUEST
+                and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+                and _DEFAULT_STARLETTE_REQUEST.__init__
+                is _DEFAULT_STARLETTE_REQUEST_INIT
+                and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
+            )
+            req = _create_request_obj(
+                self._scope,
+                self._receive,
+                self._req_send,
+                can_fast,
+            )
+            self._request = req
+        return req
+
+    def __call__(self, item: Any) -> bytes:
+        if isinstance(item, ServerSentEvent):
+            raw_data = item.raw_data
+            data = item.data
+            event = item.event
+            event_id = item.id
+            retry = item.retry
+            comment = item.comment
+            if raw_data is not None:
+                data_str: str | None = raw_data
+            elif data is not None:
+                if (
+                    _CAN_FAST_BASE_MODEL_DUMP_JSON
+                    and _CAN_FAST_FORMAT_SSE_EVENT
+                    and format_sse_event is _DEFAULT_FORMAT_SSE_EVENT
+                    and comment is None
+                    and retry is None
+                    and isinstance(data, BaseModel)
+                    and BaseModel.model_dump_json is _DEFAULT_BASE_MODEL_DUMP_JSON
+                    and type(data).model_dump_json is _DEFAULT_BASE_MODEL_DUMP_JSON
+                    and "model_dump_json" not in data.__dict__
+                ):
+                    data_bytes = data.__pydantic_serializer__.to_json(data)
+                    if b"\n" not in data_bytes and b"\r" not in data_bytes:
+                        if event is None:
+                            if event_id is None:
+                                return b"data: " + data_bytes + b"\n\n"
+                            if (
+                                type(event_id) is str
+                                and "\r" not in event_id
+                                and "\n" not in event_id
+                                and "\0" not in event_id
+                            ):
+                                return (
+                                    b"data: "
+                                    + data_bytes
+                                    + b"\nid: "
+                                    + event_id.encode("utf-8")
+                                    + b"\n\n"
+                                )
+                        elif (
+                            type(event) is str
+                            and "\r" not in event
+                            and "\n" not in event
+                            and "\0" not in event
+                        ):
+                            if event_id is None:
+                                return (
+                                    b"event: "
+                                    + event.encode("utf-8")
+                                    + b"\ndata: "
+                                    + data_bytes
+                                    + b"\n\n"
+                                )
+                            if (
+                                type(event_id) is str
+                                and "\r" not in event_id
+                                and "\n" not in event_id
+                                and "\0" not in event_id
+                            ):
+                                return (
+                                    b"event: "
+                                    + event.encode("utf-8")
+                                    + b"\ndata: "
+                                    + data_bytes
+                                    + b"\nid: "
+                                    + event_id.encode("utf-8")
+                                    + b"\n\n"
+                                )
+                    return format_sse_event(
+                        data_str=data_bytes.decode("utf-8"),
+                        event=event,
+                        id=event_id,
+                        retry=retry,
+                        comment=comment,
+                    )
+                if hasattr(data, "model_dump_json"):
+                    data_str = data.model_dump_json()
+                else:
+                    data_str = _dumps_json_str(jsonable_encoder(data))
+            else:
+                data_str = None
+            return format_sse_event(
+                data_str=data_str,
+                event=event,
+                id=event_id,
+                retry=retry,
+                comment=comment,
+            )
+
+        data_bytes_out: bytes | None = None
+        ta = self._ta
+        app = self._app
+        if ta is not None:
+            sf = app.stream_item_field
+            if (
+                sf is not None
+                and type(sf) is ModelField
+                and sf._type_adapter is ta
+                and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+                and ModelField.serialize_json is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
+                and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                and TypeAdapter.dump_json is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
+                and "validate" not in sf.__dict__
+                and "serialize_json" not in sf.__dict__
+                and "validate_python" not in ta.__dict__
+                and "dump_json" not in ta.__dict__
+                and ta.validator is self._validator
+                and ta.serializer is self._serializer
+            ):
+                stream_errors: list[dict[str, Any]] | None = None
+                try:
+                    value = self._validate_python(item, from_attributes=True)
+                except ValidationError as exc:
+                    stream_errors = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=_RESPONSE_LOC,
+                    )
+                if stream_errors is not None:
+                    raise ResponseValidationError(
+                        errors=stream_errors,
+                        body=item,
+                        endpoint_ctx=_get_request_endpoint_context(
+                            app.dependant, self._get_request()
+                        ),
+                    )
+                if app.default_stream_ser_flags:
+                    data_bytes_out = self._to_json(value, by_alias=True)
+                else:
+                    data_bytes_out = self._to_json(
+                        value,
+                        include=app.response_model_include,
+                        exclude=app.response_model_exclude,
+                        by_alias=app.response_model_by_alias,
+                        exclude_unset=app.response_model_exclude_unset,
+                        exclude_defaults=app.response_model_exclude_defaults,
+                        exclude_none=app.response_model_exclude_none,
+                    )
+        if data_bytes_out is None:
+            data_bytes_out = _serialize_stream_data_item(
+                item,
+                self._get_request(),
+                app.stream_item_field,
+                app.dependant,
+                app.response_model_include,
+                app.response_model_exclude,
+                app.response_model_by_alias,
+                app.response_model_exclude_unset,
+                app.response_model_exclude_defaults,
+                app.response_model_exclude_none,
+            )
+        if (
+            _CAN_FAST_FORMAT_SSE_EVENT
+            and format_sse_event is _DEFAULT_FORMAT_SSE_EVENT
+            and b"\n" not in data_bytes_out
+            and b"\r" not in data_bytes_out
+        ):
+            return b"data: " + data_bytes_out + b"\n\n"
+        return format_sse_event(data_str=data_bytes_out.decode("utf-8"))
+
+
+async def _prepare_sse_fallback_stream_content(
+    sse_gen: Any,
+    is_async_gen: bool,
+    serialize_sse_item: Callable[[Any], bytes],
+    async_exit_stack: AsyncExitStack,
+) -> AsyncIterator[bytes]:
+    sse_aiter: AsyncIterator[Any] | None = None
+    sse_asyncio_loop: asyncio.AbstractEventLoop | None = None
+    sync_sse_guard: _SyncGeneratorStreamGuard | None = None
+    if is_async_gen:
+        try:
+            sse_asyncio_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            sse_asyncio_loop = None
+    else:
+        sync_sse_guard = _SyncGeneratorStreamGuard(
+            sse_gen, transform=serialize_sse_item
+        )
+
+    if sse_asyncio_loop is not None:
+
+        @asynccontextmanager
+        async def _asyncio_sse_producer_cm() -> AsyncIterator[_AsyncSSEChannel]:
+            channel = _AsyncSSEChannel(sse_asyncio_loop)
+            closing = False
+            cleanup_done = False
+
+            async def _cleanup_sse() -> None:
+                nonlocal cleanup_done
+                if cleanup_done:
+                    return
+                cleanup_done = True
+                with anyio.CancelScope(shield=True):
+                    await _close_async_iterable(sse_aiter, sse_gen)
+
+            async def _producer() -> None:
+                nonlocal closing, sse_aiter
+                await checkpoint_if_cancelled()
+                if closing:
+                    return
+                aiter: AsyncIterator[Any] = sse_gen.__aiter__()
+                sse_aiter = aiter
+                runner_finishing = False
+
+                async def _run_async_sse() -> None:
+                    nonlocal runner_finishing
+                    try:
+                        async for raw_item in aiter:
+                            if closing:
+                                break
+                            if not await channel.send(serialize_sse_item(raw_item)):
+                                break
+                    finally:
+                        runner_finishing = True
+                        channel.close_send()
+                        await _cleanup_sse()
+
+                runner_task = sse_asyncio_loop.create_task(_run_async_sse())
+                try:
+                    await asyncio.shield(runner_task)
+                finally:
+                    if not runner_task.done():
+                        closing = True
+                        channel.close_receive()
+                        with anyio.CancelScope(shield=True):
+                            if not runner_finishing:
+                                runner_task.cancel()
+                            try:
+                                await asyncio.shield(runner_task)
+                            except asyncio.CancelledError:
+                                if (
+                                    not runner_task.done()
+                                    or not runner_task.cancelled()
+                                ):
+                                    raise
+                    elif not runner_task.cancelled():
+                        runner_task.exception()
+
+            try:
+                host_exc: BaseException | None = None
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_producer)
+                    try:
+                        yield channel
+                    except BaseException as exc:
+                        host_exc = exc
+                    finally:
+                        closing = True
+                        channel.close_receive()
+                        tg.cancel_scope.cancel()
+                if host_exc is not None:
+                    raise host_exc
+            finally:
+                closing = True
+                channel.close_receive()
+                channel.close_send()
+                if not cleanup_done:
+                    await _cleanup_sse()
+
+        return await async_exit_stack.enter_async_context(_asyncio_sse_producer_cm())
+
+    @asynccontextmanager
+    async def _sse_producer_cm() -> AsyncIterator[MemoryObjectReceiveStream[bytes]]:
+        send_stream, receive_stream = anyio.create_memory_object_stream[bytes](
+            max_buffer_size=1
+        )
+        closing = False
+        cleanup_done = False
+        sync_producer_task: asyncio.Task[Any] | None = None
+        sync_producer_finishing = False
+
+        async def _cleanup_sse() -> None:
+            nonlocal cleanup_done
+            if cleanup_done:
+                return
+            cleanup_done = True
+            with anyio.CancelScope(shield=True):
+                if is_async_gen:
+                    await _close_async_iterable(sse_aiter, sse_gen)
+                elif sync_sse_guard is not None:
+                    await sync_sse_guard.aclose()
+
+        async def _producer() -> None:
+            nonlocal closing, sse_aiter
+            nonlocal sync_producer_task, sync_producer_finishing
+            await checkpoint_if_cancelled()
+            if closing:
+                return
+            if is_async_gen:
+                aiter: AsyncIterator[Any] = sse_gen.__aiter__()
+                sse_aiter = aiter
+                try:
+                    async with send_stream:
+                        async for raw_item in aiter:
+                            if closing:
+                                break
+                            try:
+                                await send_stream.send(serialize_sse_item(raw_item))
+                            except (
+                                anyio.BrokenResourceError,
+                                anyio.ClosedResourceError,
+                            ):
+                                break
+                finally:
+                    await _cleanup_sse()
+                return
+
+            assert sync_sse_guard is not None
+            try:
+                sync_producer_task = asyncio.current_task()
+            except RuntimeError:
+                sync_producer_task = None
+            sync_aiter = iterate_in_threadpool(sync_sse_guard)
+            try:
+                async with send_stream:
+                    async for serialized_item in sync_aiter:
+                        if closing:
+                            break
+                        try:
+                            await send_stream.send(serialized_item)
+                        except (
+                            anyio.BrokenResourceError,
+                            anyio.ClosedResourceError,
+                        ):
+                            break
+            finally:
+                sync_producer_finishing = True
+                with anyio.CancelScope(shield=True):
+                    try:
+                        aclose = getattr(sync_aiter, "aclose", None)
+                        if aclose is not None:
+                            await aclose()
+                    finally:
+                        await _cleanup_sse()
+
+        try:
+            host_exc: BaseException | None = None
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_producer)
+                try:
+                    yield receive_stream
+                except BaseException as exc:
+                    host_exc = exc
+                finally:
+                    is_raw_asyncio_cancel = False
+                    if isinstance(host_exc, asyncio.CancelledError):
+                        try:
+                            await checkpoint_if_cancelled()
+                        except asyncio.CancelledError:
+                            pass
+                        else:
+                            is_raw_asyncio_cancel = True
+                    closing = True
+                    receive_stream.close()
+                    tg.cancel_scope.cancel()
+                    if (
+                        is_raw_asyncio_cancel
+                        and sync_producer_task is not None
+                        and not sync_producer_finishing
+                        and not sync_producer_task.done()
+                        and sync_producer_task.cancelling() == 0
+                    ):
+                        sync_producer_task.cancel()
+            if host_exc is not None:
+                raise host_exc
+        finally:
+            closing = True
+            receive_stream.close()
+            send_stream.close()
+            if not cleanup_done:
+                await _cleanup_sse()
+
+    sse_receive_stream = await async_exit_stack.enter_async_context(_sse_producer_cm())
+
+    async def _sse_with_keepalive(
+        stream: MemoryObjectReceiveStream[bytes],
+    ) -> AsyncIterator[bytes]:
+        while True:
+            try:
+                data = stream.receive_nowait()
+            except anyio.WouldBlock:
+                try:
+                    with anyio.fail_after(_PING_INTERVAL):
+                        data = await stream.receive()
+                except TimeoutError:
+                    yield KEEPALIVE_COMMENT
+                    continue
+                except anyio.EndOfStream:
+                    return
+                except anyio.ClosedResourceError:
+                    await checkpoint_if_cancelled()
+                    return
+                yield data
+            except anyio.EndOfStream:
+                return
+            except anyio.ClosedResourceError:
+                await checkpoint_if_cancelled()
+                return
+            else:
+                await checkpoint()
+                yield data
+
+    return _sse_with_keepalive(sse_receive_stream)
+
+
 class _FusedAPIRouteApp:
     __slots__ = (
         "dependant",
@@ -6571,6 +7477,8 @@ class _FusedAPIRouteApp:
         "is_coroutine",
         "is_async_gen",
         "is_gen",
+        "sync_stream_needs_threadpool_call",
+        "default_stream_ser_flags",
         "is_body_form",
         "actual_response_class",
         "is_sse_stream",
@@ -6624,6 +7532,19 @@ class _FusedAPIRouteApp:
         self.is_coroutine = _is_coroutine_callable(dependant.call)
         self.is_async_gen = _is_async_gen_callable(dependant.call)
         self.is_gen = _is_gen_callable(dependant.call)
+        self.sync_stream_needs_threadpool_call = (
+            self.is_gen
+            and not self.is_async_gen
+            and not inspect.isgeneratorfunction(_impartial(dependant.call))
+        )
+        self.default_stream_ser_flags = (
+            response_model_include is None
+            and response_model_exclude is None
+            and response_model_by_alias is True
+            and not response_model_exclude_unset
+            and not response_model_exclude_defaults
+            and not response_model_exclude_none
+        )
         self.is_body_form = bool(
             body_field and isinstance(body_field.field_info, params.Form)
         )
@@ -6657,6 +7578,1264 @@ class _FusedAPIRouteApp:
             Callable[[Request], Coroutine[Any, Any, Response]] | None
         ) = None
 
+    async def _call_streaming_from_fastapi(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        *,
+        manage_mw_astack: bool,
+        mw_context_name: str,
+        started_box: list[bool] | None,
+    ) -> None:
+        lookup_exc_handler = _DEFAULT_LOOKUP_EXCEPTION_HANDLER
+        if not (
+            _CAN_FAST_REQUEST_RESPONSE
+            and lookup_exc_handler is not None
+            and wrap_app_handling_exceptions is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
+            and _STARLETTE_EXC_HANDLER_NS.get("HTTPException") is HTTPException
+            and _STARLETTE_EXC_HANDLER_NS.get(
+                "_lookup_exception_handler", _SCOPE_MISSING
+            )
+            is lookup_exc_handler
+            and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable") is is_async_callable
+            and _STARLETTE_EXC_HANDLER_NS.get("run_in_threadpool") is run_in_threadpool
+            and _CAN_FAST_EXIT_EMPTY_ASTACK
+            and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+            and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+            and _DEFAULT_ASYNC_EXIT_STACK.__init__ is _DEFAULT_ASYNC_EXIT_STACK_INIT
+            and _DEFAULT_ASYNC_EXIT_STACK.__aenter__ is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+            and _DEFAULT_ASYNC_EXIT_STACK.__aexit__ is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+            and scope["type"] == "http"
+        ):
+            await self._call_fallback(
+                scope,
+                receive,
+                send,
+                manage_mw_astack,
+                mw_context_name,
+                started_box,
+            )
+            return
+
+        try:
+            exception_handlers, status_handlers = scope["starlette.exception_handlers"]
+        except KeyError:
+            exception_handlers, status_handlers = None, None
+
+        previous_mw_astack = (
+            scope.get(mw_context_name, _SCOPE_MISSING)
+            if manage_mw_astack
+            else _SCOPE_MISSING
+        )
+        previous_inner_astack = scope.get("fastapi_inner_astack", _SCOPE_MISSING)
+        previous_function_astack = scope.get("fastapi_function_astack", _SCOPE_MISSING)
+
+        dependant = self.dependant
+        root_rt = dependant._runtime_cache
+        cached_plan: _CompiledSolvePlan | None = None
+        if (
+            root_rt is not None
+            and type(p := root_rt.solve_plan) is _CompiledSolvePlan
+            and p.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
+            and (not p.untracked_lists or _plan_is_valid(p))
+        ):
+            cached_plan = p
+
+        dep_overrides_provider = self.dependency_overrides_provider
+        overrides = (
+            dep_overrides_provider.dependency_overrides
+            if dep_overrides_provider and cached_plan is not None and cached_plan.steps
+            else None
+        )
+        use_fallback_handler = bool(
+            _telemetry_api._active_telemetry_count
+            or self.is_body_form
+            or self.body_field is not None
+        )
+        can_use_fused_plan = (
+            not use_fallback_handler
+            and solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+            and cached_plan is not None
+            and (overrides is None or (type(overrides) is dict and not overrides))
+        )
+        can_fast_create_req = (
+            _CAN_FAST_CREATE_REQUEST
+            and Request is _DEFAULT_STARLETTE_REQUEST
+            and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+            and _DEFAULT_STARLETTE_REQUEST.__init__ is _DEFAULT_STARLETTE_REQUEST_INIT
+            and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
+        )
+        need_all_stacks = (
+            not can_use_fused_plan
+            or cached_plan is None
+            or cached_plan.exposes_connection_to_user
+            or previous_mw_astack is not _SCOPE_MISSING
+            or previous_inner_astack is not _SCOPE_MISSING
+            or previous_function_astack is not _SCOPE_MISSING
+            or not can_fast_create_req
+            or Request.headers is not _DEFAULT_HTTP_CONN_HEADERS
+            or Request.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+            or Request.cookies is not _DEFAULT_HTTP_CONN_COOKIES
+            or Request.path_params is not _DEFAULT_HTTP_CONN_PATH_PARAMS
+            or not _CAN_FAST_HEADERS
+            or Headers is not _DEFAULT_HEADERS
+            or _DEFAULT_HEADERS.__init__ is not _DEFAULT_HEADERS_INIT
+            or _STARLETTE_REQ_QP_NS.get("Headers") is not _DEFAULT_HEADERS
+            or not _CAN_FAST_QUERY_PARAMS
+            or _DEFAULT_QUERY_PARAMS.__init__ is not _DEFAULT_QUERY_PARAMS_INIT
+            or _STARLETTE_REQ_QP_NS.get("QueryParams") is not _DEFAULT_QUERY_PARAMS
+        )
+
+        active_started_box = started_box if started_box is not None else [False]
+        req_send: Send = (
+            _FusedTrackedSend(send, active_started_box) if need_all_stacks else send
+        )
+        request: Request | None = None
+        lazy_stacks_box: list[AsyncExitStack | None] | None = None
+        mw_stack: AsyncExitStack | None = None
+        request_stack: AsyncExitStack | None = None
+        function_stack: AsyncExitStack | None = None
+
+        try:
+            if need_all_stacks and manage_mw_astack:
+                mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                scope[mw_context_name] = mw_stack
+            if not need_all_stacks and cached_plan is not None and cached_plan.is_empty:
+                request = None
+            elif can_fast_create_req:
+                request = _DEFAULT_STARLETTE_REQUEST.__new__(_DEFAULT_STARLETTE_REQUEST)
+                request.scope = scope
+                request._receive = receive
+                request._send = req_send
+                request._stream_consumed = False
+                request._is_disconnected = False
+                request._form = None
+            else:
+                request = Request(scope, receive, req_send)
+            try:
+                response_awaited = False
+                try:
+                    request_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                    scope["fastapi_inner_astack"] = request_stack
+                    try:
+                        response: Any = _SCOPE_MISSING
+                        has_fast_stream = False
+                        stream_status: int = 200
+                        stream_headers: list[tuple[bytes, bytes]] = []
+                        stream_content: Any = None
+                        stream_bg: Any = None
+                        inline_cb_entry: Any = None
+                        try:
+                            if need_all_stacks or (
+                                cached_plan is not None and cached_plan.has_function_gen
+                            ):
+                                function_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                scope["fastapi_function_astack"] = function_stack
+                            try:
+                                if not manage_mw_astack:
+                                    file_stack = scope.get("fastapi_middleware_astack")
+                                    assert isinstance(file_stack, AsyncExitStack), (
+                                        "fastapi_middleware_astack not found in request scope"
+                                    )
+                                if use_fallback_handler:
+                                    assert request is not None
+                                    response = await self._get_fallback_handler()(
+                                        request
+                                    )
+                                else:
+                                    errors: list[Any] = []
+                                    solved_values: dict[str, Any] = {}
+                                    solved_pos_args: Sequence[Any] | None = None
+                                    root_pos_call_fn: types.FunctionType | None = None
+                                    root_pos_expected_code: types.CodeType | None = None
+                                    solved_bg: Any = None
+                                    dep_response: Response | None = None
+                                    solved_result: SolvedDependency | None = None
+                                    pos_or_solved: Any = None
+                                    embed_body_fields = self.embed_body_fields
+
+                                    if can_use_fused_plan:
+                                        assert cached_plan is not None
+                                        if not cached_plan.is_empty:
+                                            assert request is not None
+                                            if (
+                                                not self.sync_stream_needs_threadpool_call
+                                                and run_endpoint_function
+                                                is _DEFAULT_RUN_ENDPOINT_FUNCTION
+                                                and (
+                                                    r_pos_plan
+                                                    := cached_plan.root.pos_plan
+                                                )
+                                                is not None
+                                                and r_pos_plan.call_fn is dependant.call
+                                                and r_pos_plan.call_fn.__code__
+                                                is r_pos_plan.expected_code
+                                            ):
+                                                root_pos_call_fn = r_pos_plan.call_fn
+                                                root_pos_expected_code = (
+                                                    r_pos_plan.expected_code
+                                                )
+                                            if cached_plan.is_sync_only:
+                                                if root_pos_call_fn is not None:
+                                                    pos_or_solved = _execute_compiled_plan_sync(
+                                                        plan=cached_plan,
+                                                        request=request,
+                                                        body=Undefined,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        embed_body_fields=embed_body_fields,
+                                                        need_dependency_cache=False,
+                                                        want_pos_args=True,
+                                                    )
+                                                else:
+                                                    solved_result = _execute_compiled_plan_sync(
+                                                        plan=cached_plan,
+                                                        request=request,
+                                                        body=Undefined,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        embed_body_fields=embed_body_fields,
+                                                        need_dependency_cache=False,
+                                                    )
+                                                if (
+                                                    solved_result is None
+                                                    and pos_or_solved is None
+                                                ):
+                                                    overrides = (
+                                                        dep_overrides_provider.dependency_overrides
+                                                        if dep_overrides_provider
+                                                        and cached_plan.steps
+                                                        else None
+                                                    )
+                                                    if (
+                                                        (
+                                                            overrides is None
+                                                            or (
+                                                                type(overrides) is dict
+                                                                and not overrides
+                                                            )
+                                                        )
+                                                        and cached_plan.plan_version
+                                                        == _dep_models._DEPENDANT_PLAN_VERSION
+                                                        and (
+                                                            not cached_plan.untracked_lists
+                                                            or _plan_is_valid(
+                                                                cached_plan
+                                                            )
+                                                        )
+                                                    ):
+                                                        if not need_all_stacks:
+                                                            lazy_stacks_box = [
+                                                                mw_stack,
+                                                                request_stack,
+                                                                function_stack,
+                                                            ]
+                                                        if root_pos_call_fn is not None:
+                                                            pos_or_solved = await _execute_compiled_plan(
+                                                                plan=cached_plan,
+                                                                dependant=dependant,
+                                                                request=request,
+                                                                body=Undefined,
+                                                                background_tasks=None,
+                                                                response=None,
+                                                                overrides=overrides,
+                                                                dependency_overrides_provider=dep_overrides_provider,
+                                                                request_astack=request_stack,
+                                                                function_astack=function_stack,
+                                                                embed_body_fields=embed_body_fields,
+                                                                uses_scopes_cache=None,
+                                                                need_dependency_cache=False,
+                                                                want_pos_args=True,
+                                                                lazy_stacks_box=lazy_stacks_box,
+                                                                lazy_mw_context_name=(
+                                                                    mw_context_name
+                                                                    if manage_mw_astack
+                                                                    else None
+                                                                ),
+                                                                lazy_started_box=active_started_box,
+                                                                lazy_body_no_headers=False,
+                                                            )
+                                                        else:
+                                                            solved_result = await _execute_compiled_plan(
+                                                                plan=cached_plan,
+                                                                dependant=dependant,
+                                                                request=request,
+                                                                body=Undefined,
+                                                                background_tasks=None,
+                                                                response=None,
+                                                                overrides=overrides,
+                                                                dependency_overrides_provider=dep_overrides_provider,
+                                                                request_astack=request_stack,
+                                                                function_astack=function_stack,
+                                                                embed_body_fields=embed_body_fields,
+                                                                uses_scopes_cache=None,
+                                                                need_dependency_cache=False,
+                                                                lazy_stacks_box=lazy_stacks_box,
+                                                                lazy_mw_context_name=(
+                                                                    mw_context_name
+                                                                    if manage_mw_astack
+                                                                    else None
+                                                                ),
+                                                                lazy_started_box=active_started_box,
+                                                                lazy_body_no_headers=False,
+                                                            )
+                                                    else:
+                                                        if not need_all_stacks:
+                                                            lazy_stacks_box = [
+                                                                mw_stack,
+                                                                request_stack,
+                                                                function_stack,
+                                                            ]
+                                                            (
+                                                                request_stack,
+                                                                function_stack,
+                                                            ) = _materialize_lazy_stacks(
+                                                                request,
+                                                                lazy_stacks_box,
+                                                                mw_context_name
+                                                                if manage_mw_astack
+                                                                else None,
+                                                                active_started_box,
+                                                                False,
+                                                            )
+                                                            mw_stack = lazy_stacks_box[
+                                                                0
+                                                            ]
+                                                        solved_result = await solve_dependencies(
+                                                            request=request,
+                                                            dependant=dependant,
+                                                            body=Undefined,
+                                                            dependency_overrides_provider=dep_overrides_provider,
+                                                            async_exit_stack=request_stack,
+                                                            embed_body_fields=embed_body_fields,
+                                                        )
+                                            else:
+                                                if not need_all_stacks:
+                                                    lazy_stacks_box = [
+                                                        mw_stack,
+                                                        request_stack,
+                                                        function_stack,
+                                                    ]
+                                                if root_pos_call_fn is not None:
+                                                    pos_or_solved = await _execute_compiled_plan(
+                                                        plan=cached_plan,
+                                                        dependant=dependant,
+                                                        request=request,
+                                                        body=Undefined,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        request_astack=request_stack,
+                                                        function_astack=function_stack,
+                                                        embed_body_fields=embed_body_fields,
+                                                        uses_scopes_cache=None,
+                                                        need_dependency_cache=False,
+                                                        want_pos_args=True,
+                                                        lazy_stacks_box=lazy_stacks_box,
+                                                        lazy_mw_context_name=(
+                                                            mw_context_name
+                                                            if manage_mw_astack
+                                                            else None
+                                                        ),
+                                                        lazy_started_box=active_started_box,
+                                                        lazy_body_no_headers=False,
+                                                    )
+                                                else:
+                                                    solved_result = await _execute_compiled_plan(
+                                                        plan=cached_plan,
+                                                        dependant=dependant,
+                                                        request=request,
+                                                        body=Undefined,
+                                                        background_tasks=None,
+                                                        response=None,
+                                                        overrides=overrides,
+                                                        dependency_overrides_provider=dep_overrides_provider,
+                                                        request_astack=request_stack,
+                                                        function_astack=function_stack,
+                                                        embed_body_fields=embed_body_fields,
+                                                        uses_scopes_cache=None,
+                                                        need_dependency_cache=False,
+                                                        lazy_stacks_box=lazy_stacks_box,
+                                                        lazy_mw_context_name=(
+                                                            mw_context_name
+                                                            if manage_mw_astack
+                                                            else None
+                                                        ),
+                                                        lazy_started_box=active_started_box,
+                                                        lazy_body_no_headers=False,
+                                                    )
+                                    else:
+                                        assert request is not None
+                                        solved_result = await solve_dependencies(
+                                            request=request,
+                                            dependant=dependant,
+                                            body=Undefined,
+                                            dependency_overrides_provider=dep_overrides_provider,
+                                            async_exit_stack=request_stack,
+                                            embed_body_fields=embed_body_fields,
+                                        )
+
+                                    if pos_or_solved is not None:
+                                        if isinstance(pos_or_solved, tuple):
+                                            (
+                                                solved_pos_args,
+                                                _,
+                                                solved_bg,
+                                                dep_response,
+                                            ) = pos_or_solved
+                                        else:
+                                            solved_result = pos_or_solved
+                                    if solved_result is not None:
+                                        solved_values = solved_result.values
+                                        errors = solved_result.errors
+                                        solved_bg = solved_result.background_tasks
+                                        dep_response = solved_result._response
+                                    assert dependant.call
+                                    if errors:
+                                        if request is None:
+                                            request = _create_request_obj(
+                                                scope,
+                                                receive,
+                                                req_send,
+                                                can_fast_create_req,
+                                            )
+                                        validation_error = RequestValidationError(
+                                            errors,
+                                            body=None,
+                                            endpoint_ctx=_get_request_endpoint_context(
+                                                dependant, request
+                                            ),
+                                        )
+                                        _validation_failed(validation_error)
+                                        raise validation_error
+
+                                    # Invoke streaming endpoint
+                                    if (
+                                        solved_pos_args is not None
+                                        and root_pos_call_fn is not None
+                                        and not _telemetry_api._active_telemetry_count
+                                        and root_pos_call_fn is dependant.call
+                                        and root_pos_call_fn.__code__
+                                        is root_pos_expected_code
+                                    ):
+                                        n_rpa = len(solved_pos_args)
+                                        if n_rpa == 1:
+                                            stream_gen = root_pos_call_fn(
+                                                solved_pos_args[0]
+                                            )
+                                        elif n_rpa == 2:
+                                            stream_gen = root_pos_call_fn(
+                                                solved_pos_args[0], solved_pos_args[1]
+                                            )
+                                        elif n_rpa == 0:
+                                            stream_gen = root_pos_call_fn()
+                                        elif n_rpa == 3:
+                                            stream_gen = root_pos_call_fn(
+                                                solved_pos_args[0],
+                                                solved_pos_args[1],
+                                                solved_pos_args[2],
+                                            )
+                                        elif n_rpa == 4:
+                                            stream_gen = root_pos_call_fn(
+                                                solved_pos_args[0],
+                                                solved_pos_args[1],
+                                                solved_pos_args[2],
+                                                solved_pos_args[3],
+                                            )
+                                        else:
+                                            stream_gen = root_pos_call_fn(
+                                                *solved_pos_args
+                                            )
+                                    else:
+                                        if (
+                                            solved_pos_args is not None
+                                            and root_pos_expected_code is not None
+                                        ):
+                                            solved_values = dict(
+                                                zip(
+                                                    root_pos_expected_code.co_varnames[
+                                                        : len(solved_pos_args)
+                                                    ],
+                                                    solved_pos_args,
+                                                    strict=True,
+                                                )
+                                            )
+                                        if self.sync_stream_needs_threadpool_call:
+                                            stream_gen = await run_in_threadpool(
+                                                _invoke_with_kwargs,
+                                                dependant.call,
+                                                solved_values,
+                                            )
+                                        elif solved_values:
+                                            stream_gen = dependant.call(**solved_values)
+                                        else:
+                                            stream_gen = dependant.call()
+
+                                    dep_raw_headers: (
+                                        list[tuple[bytes, bytes]] | None
+                                    ) = None
+                                    dep_fast_ok = False
+                                    default_status_code = self.default_status_code
+                                    if dep_response is None:
+                                        if default_status_code is None:
+                                            dep_fast_ok = True
+                                            stream_status = 200
+                                        elif type(default_status_code) is int:
+                                            dep_fast_ok = True
+                                            stream_status = default_status_code
+                                    else:
+                                        dep_dict = dep_response.__dict__
+                                        dep_sc = dep_response.status_code
+                                        eff_sc = (
+                                            dep_sc
+                                            if dep_sc
+                                            else (
+                                                default_status_code
+                                                if default_status_code
+                                                else (
+                                                    dep_sc
+                                                    if dep_sc is not None
+                                                    else 200
+                                                )
+                                            )
+                                        )
+                                        if (
+                                            type(dep_response)
+                                            is _DEFAULT_STARLETTE_RESPONSE
+                                            and "headers" not in dep_dict
+                                            and type(eff_sc) is int
+                                        ):
+                                            dep_headers_obj = dep_dict.get("_headers")
+                                            if dep_headers_obj is None:
+                                                raw_h_candidate: Any = (
+                                                    dep_response.raw_headers
+                                                )
+                                            elif (
+                                                type(dep_headers_obj) is MutableHeaders
+                                            ):
+                                                raw_h_candidate = dep_headers_obj._list
+                                            else:
+                                                raw_h_candidate = None
+                                            if type(raw_h_candidate) is list:
+                                                dep_fast_ok = True
+                                                stream_status = eff_sc
+                                                dep_raw_headers = raw_h_candidate
+
+                                    can_inline_sr = (
+                                        dep_fast_ok
+                                        and _CAN_FAST_STREAMING_RESPONSE_CALL
+                                        and _CAN_FAST_SYNC_STREAM_BRIDGE
+                                        and StreamingResponse
+                                        is _DEFAULT_STREAMING_RESPONSE
+                                        and StreamingResponse.__new__ is object.__new__
+                                        and StreamingResponse.__init__
+                                        is _DEFAULT_STREAMING_RESPONSE_INIT
+                                        and StreamingResponse.init_headers
+                                        is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                        and StreamingResponse.__call__
+                                        is _DEFAULT_STREAMING_RESPONSE_CALL
+                                        and StreamingResponse.stream_response
+                                        is _DEFAULT_STREAMING_RESPONSE_STREAM
+                                        and StreamingResponse.listen_for_disconnect
+                                        is _DEFAULT_STREAMING_RESPONSE_LISTEN
+                                        and StreamingResponse.charset == "utf-8"
+                                        and _STARLETTE_RESPONSES_NS.get(
+                                            "create_collapsing_task_group"
+                                        )
+                                        is _DEFAULT_CREATE_COLLAPSING_TG
+                                        and _STARLETTE_RESPONSES_NS.get(
+                                            "ClientDisconnect"
+                                        )
+                                        is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
+                                        and anyio.create_task_group
+                                        is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+                                        and _STARLETTE_UTILS_NS.get("anyio") is anyio
+                                    )
+
+                                    if self.is_sse_stream:
+                                        sse_serializer = _FastSSEItemSerializer(
+                                            self,
+                                            request,
+                                            scope,
+                                            receive,
+                                            req_send,
+                                            can_fast_create_req,
+                                        )
+                                        sse_fast_asyncio = False
+                                        if self.is_async_gen:
+                                            sse_unscoped_host: (
+                                                tuple[
+                                                    asyncio.AbstractEventLoop,
+                                                    asyncio.Task[Any],
+                                                ]
+                                                | None
+                                            ) = None
+                                            if (
+                                                anyio.create_task_group
+                                                is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+                                            ):
+                                                sse_unscoped_host = (
+                                                    _get_fast_asyncio_unscoped_host(
+                                                        scope, request_stack
+                                                    )
+                                                )
+                                            if sse_unscoped_host is not None:
+                                                sse_producer = _AsyncSSEProducer(
+                                                    stream_gen,
+                                                    loop=sse_unscoped_host[0],
+                                                    host_task=sse_unscoped_host[1],
+                                                    transform=sse_serializer,
+                                                )
+                                                request_stack.push_async_exit(
+                                                    sse_producer.__aexit__
+                                                )
+                                                stream_content = sse_producer._channel
+                                                sse_fast_asyncio = True
+                                            else:
+                                                stream_content = await _prepare_sse_fallback_stream_content(
+                                                    stream_gen,
+                                                    True,
+                                                    sse_serializer,
+                                                    request_stack,
+                                                )
+                                        else:
+                                            sync_sse_loop = _get_sync_bridge_loop()
+                                            if sync_sse_loop is not None:
+                                                sync_sse_bridge = (
+                                                    _SyncStreamAsyncBridge(
+                                                        stream_gen,
+                                                        loop=sync_sse_loop,
+                                                        transform=sse_serializer,
+                                                        keepalive=True,
+                                                    )
+                                                )
+                                                request_stack.push_async_callback(
+                                                    sync_sse_bridge.aclose
+                                                )
+                                                stream_content = sync_sse_bridge
+                                                sse_fast_asyncio = True
+                                            else:
+                                                stream_content = await _prepare_sse_fallback_stream_content(
+                                                    stream_gen,
+                                                    False,
+                                                    sse_serializer,
+                                                    request_stack,
+                                                )
+                                        if can_inline_sr and sse_fast_asyncio:
+                                            has_fast_stream = True
+                                            stream_headers = [
+                                                (
+                                                    b"content-type",
+                                                    b"text/event-stream; charset=utf-8",
+                                                ),
+                                                (b"cache-control", b"no-cache"),
+                                                (b"x-accel-buffering", b"no"),
+                                            ]
+                                            if dep_raw_headers:
+                                                stream_headers.extend(dep_raw_headers)
+                                            stream_bg = solved_bg
+                                        else:
+                                            sse_resp_args = (
+                                                _build_response_args_from_parts(
+                                                    status_code=self.status_code,
+                                                    background_tasks=solved_bg,
+                                                    dep_response=dep_response,
+                                                )
+                                            )
+                                            response = StreamingResponse(
+                                                stream_content,
+                                                media_type="text/event-stream",
+                                                **sse_resp_args,
+                                            )
+                                            response.headers["Cache-Control"] = (
+                                                "no-cache"
+                                            )
+                                            response.headers["X-Accel-Buffering"] = "no"
+                                            if dep_response is not None:
+                                                response.headers.raw.extend(
+                                                    dep_response.headers.raw
+                                                )
+                                    elif self.is_json_stream:
+                                        jsonl_serializer = _FastJsonlItemSerializer(
+                                            self,
+                                            request,
+                                            scope,
+                                            receive,
+                                            req_send,
+                                            can_fast_create_req,
+                                        )
+                                        jsonl_fast_asyncio = False
+                                        if self.is_async_gen:
+                                            stream_content = (
+                                                _create_async_stream_content(
+                                                    stream_gen,
+                                                    request_stack,
+                                                    transform=jsonl_serializer,
+                                                )
+                                            )
+                                            if (
+                                                type(stream_content)
+                                                is _AsyncGeneratorStreamRunner
+                                            ):
+                                                jsonl_fast_asyncio = True
+                                                if (
+                                                    AsyncExitStack.push_async_callback
+                                                    is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+                                                    and "push_async_callback"
+                                                    not in request_stack.__dict__
+                                                    and _AsyncGeneratorStreamRunner.aclose
+                                                    is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
+                                                ):
+                                                    req_cbs = (
+                                                        request_stack.__dict__.get(
+                                                            "_exit_callbacks"
+                                                        )
+                                                    )
+                                                    if (
+                                                        type(req_cbs) is deque
+                                                        and req_cbs
+                                                    ):
+                                                        cand_entry = req_cbs[-1]
+                                                        cand_wrapped = (
+                                                            getattr(
+                                                                cand_entry[1],
+                                                                "__wrapped__",
+                                                                None,
+                                                            )
+                                                            if type(cand_entry) is tuple
+                                                            and len(cand_entry) == 2
+                                                            and cand_entry[0] is False
+                                                            else None
+                                                        )
+                                                        if (
+                                                            cand_wrapped is not None
+                                                            and getattr(
+                                                                cand_wrapped,
+                                                                "__self__",
+                                                                None,
+                                                            )
+                                                            is stream_content
+                                                            and getattr(
+                                                                cand_wrapped,
+                                                                "__func__",
+                                                                None,
+                                                            )
+                                                            is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
+                                                        ):
+                                                            inline_cb_entry = cand_entry
+                                        else:
+                                            sync_jsonl_loop = _get_sync_bridge_loop(
+                                                StreamingResponse
+                                            )
+                                            if sync_jsonl_loop is not None:
+                                                sync_jsonl_bridge = (
+                                                    _SyncStreamAsyncBridge(
+                                                        stream_gen,
+                                                        loop=sync_jsonl_loop,
+                                                        transform=jsonl_serializer,
+                                                    )
+                                                )
+                                                request_stack.push_async_callback(
+                                                    sync_jsonl_bridge.aclose
+                                                )
+                                                stream_content = sync_jsonl_bridge
+                                                jsonl_fast_asyncio = True
+                                            else:
+                                                sync_jsonl_guard = (
+                                                    _SyncGeneratorStreamGuard(
+                                                        stream_gen,
+                                                        transform=jsonl_serializer,
+                                                    )
+                                                )
+                                                request_stack.push_async_callback(
+                                                    sync_jsonl_guard.aclose
+                                                )
+                                                stream_content = sync_jsonl_guard
+                                        if can_inline_sr and jsonl_fast_asyncio:
+                                            has_fast_stream = True
+                                            stream_headers = [
+                                                (b"content-type", b"application/jsonl")
+                                            ]
+                                            if dep_raw_headers:
+                                                stream_headers.extend(dep_raw_headers)
+                                            stream_bg = solved_bg
+                                        else:
+                                            jsonl_resp_args = (
+                                                _build_response_args_from_parts(
+                                                    status_code=self.status_code,
+                                                    background_tasks=solved_bg,
+                                                    dep_response=dep_response,
+                                                )
+                                            )
+                                            response = StreamingResponse(
+                                                stream_content,
+                                                media_type="application/jsonl",
+                                                **jsonl_resp_args,
+                                            )
+                                            if dep_response is not None:
+                                                response.headers.raw.extend(
+                                                    dep_response.headers.raw
+                                                )
+                                    else:
+                                        raw_fast_asyncio = False
+                                        if self.is_async_gen:
+                                            stream_content = (
+                                                _create_async_stream_content(
+                                                    stream_gen, request_stack
+                                                )
+                                            )
+                                            if (
+                                                type(stream_content)
+                                                is _AsyncGeneratorStreamRunner
+                                            ):
+                                                raw_fast_asyncio = True
+                                                if (
+                                                    AsyncExitStack.push_async_callback
+                                                    is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+                                                    and "push_async_callback"
+                                                    not in request_stack.__dict__
+                                                    and _AsyncGeneratorStreamRunner.aclose
+                                                    is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
+                                                ):
+                                                    req_cbs_raw = (
+                                                        request_stack.__dict__.get(
+                                                            "_exit_callbacks"
+                                                        )
+                                                    )
+                                                    if (
+                                                        type(req_cbs_raw) is deque
+                                                        and req_cbs_raw
+                                                    ):
+                                                        cand_entry_raw = req_cbs_raw[-1]
+                                                        cand_wrapped_raw = (
+                                                            getattr(
+                                                                cand_entry_raw[1],
+                                                                "__wrapped__",
+                                                                None,
+                                                            )
+                                                            if type(cand_entry_raw)
+                                                            is tuple
+                                                            and len(cand_entry_raw) == 2
+                                                            and cand_entry_raw[0]
+                                                            is False
+                                                            else None
+                                                        )
+                                                        if (
+                                                            cand_wrapped_raw is not None
+                                                            and getattr(
+                                                                cand_wrapped_raw,
+                                                                "__self__",
+                                                                None,
+                                                            )
+                                                            is stream_content
+                                                            and getattr(
+                                                                cand_wrapped_raw,
+                                                                "__func__",
+                                                                None,
+                                                            )
+                                                            is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
+                                                        ):
+                                                            inline_cb_entry = (
+                                                                cand_entry_raw
+                                                            )
+                                        else:
+                                            sync_raw_loop = _get_sync_bridge_loop(
+                                                self.actual_response_class
+                                            )
+                                            if sync_raw_loop is not None:
+                                                sync_raw_bridge = (
+                                                    _SyncStreamAsyncBridge(
+                                                        stream_gen,
+                                                        loop=sync_raw_loop,
+                                                    )
+                                                )
+                                                request_stack.push_async_callback(
+                                                    sync_raw_bridge.aclose
+                                                )
+                                                stream_content = sync_raw_bridge
+                                                raw_fast_asyncio = True
+                                            else:
+                                                sync_raw_guard = (
+                                                    _SyncGeneratorStreamGuard(
+                                                        stream_gen
+                                                    )
+                                                )
+                                                request_stack.push_async_callback(
+                                                    sync_raw_guard.aclose
+                                                )
+                                                stream_content = sync_raw_guard
+                                        if (
+                                            can_inline_sr
+                                            and raw_fast_asyncio
+                                            and self.actual_response_class
+                                            is _DEFAULT_STREAMING_RESPONSE
+                                            and StreamingResponse.media_type is None
+                                        ):
+                                            has_fast_stream = True
+                                            if dep_raw_headers:
+                                                stream_headers.extend(dep_raw_headers)
+                                            stream_bg = solved_bg
+                                        else:
+                                            raw_resp_args = (
+                                                _build_response_args_from_parts(
+                                                    status_code=self.status_code,
+                                                    background_tasks=solved_bg,
+                                                    dep_response=dep_response,
+                                                )
+                                            )
+                                            response = self.actual_response_class(
+                                                content=stream_content, **raw_resp_args
+                                            )
+                                            if dep_response is not None:
+                                                response.headers.raw.extend(
+                                                    dep_response.headers.raw
+                                                )
+                            except BaseException as exc:
+                                if lazy_stacks_box is not None:
+                                    if function_stack is None:
+                                        function_stack = lazy_stacks_box[2]
+                                    if mw_stack is None:
+                                        mw_stack = lazy_stacks_box[0]
+                                if function_stack is not None:
+                                    try:
+                                        fn_has_callbacks = bool(
+                                            function_stack.__dict__["_exit_callbacks"]
+                                        )
+                                    except KeyError:
+                                        fn_has_callbacks = True
+                                    if fn_has_callbacks:
+                                        if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            function_stack,
+                                            type(exc),
+                                            exc,
+                                            exc.__traceback__,
+                                        ):
+                                            raise
+                                    else:
+                                        raise
+                                else:
+                                    raise
+                            else:
+                                if lazy_stacks_box is not None:
+                                    if function_stack is None:
+                                        function_stack = lazy_stacks_box[2]
+                                    if mw_stack is None:
+                                        mw_stack = lazy_stacks_box[0]
+                                if function_stack is not None:
+                                    try:
+                                        fn_callbacks = function_stack.__dict__[
+                                            "_exit_callbacks"
+                                        ]
+                                    except KeyError:
+                                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            function_stack, None, None, None
+                                        )
+                                    else:
+                                        if fn_callbacks:
+                                            await _exit_astack_normal_nonempty(
+                                                function_stack, fn_callbacks
+                                            )
+                        finally:
+                            if (
+                                function_stack is not None
+                                or previous_function_astack is not _SCOPE_MISSING
+                            ):
+                                if previous_function_astack is _SCOPE_MISSING:
+                                    scope.pop("fastapi_function_astack", None)
+                                else:
+                                    scope["fastapi_function_astack"] = (
+                                        previous_function_astack
+                                    )
+
+                        if has_fast_stream:
+                            if (
+                                _CAN_FAST_STREAMING_RESPONSE_CALL
+                                and _DEFAULT_STREAMING_RESPONSE.__call__
+                                is _DEFAULT_STREAMING_RESPONSE_CALL
+                                and _DEFAULT_STREAMING_RESPONSE.stream_response
+                                is _DEFAULT_STREAMING_RESPONSE_STREAM
+                                and _DEFAULT_STREAMING_RESPONSE.listen_for_disconnect
+                                is _DEFAULT_STREAMING_RESPONSE_LISTEN
+                                and _DEFAULT_STREAMING_RESPONSE.charset == "utf-8"
+                                and _STARLETTE_RESPONSES_NS.get(
+                                    "create_collapsing_task_group"
+                                )
+                                is _DEFAULT_CREATE_COLLAPSING_TG
+                                and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
+                                is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
+                                and anyio.create_task_group
+                                is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+                                and _STARLETTE_UTILS_NS.get("anyio") is anyio
+                                and await _fast_stream_response_http_parts(
+                                    stream_status,
+                                    stream_headers,
+                                    stream_content,
+                                    "utf-8",
+                                    stream_bg,
+                                    scope,
+                                    receive,
+                                    send,
+                                    active_started_box,
+                                    request_stack,
+                                )
+                            ):
+                                if (
+                                    inline_cb_entry is not None
+                                    and type(stream_content)
+                                    is _AsyncGeneratorStreamRunner
+                                    and _AsyncGeneratorStreamRunner.aclose
+                                    is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
+                                    and stream_content._closed
+                                    and stream_content._task is None
+                                    and stream_content._aiter is None
+                                    and stream_content._gen is None
+                                    and type(
+                                        req_cbs_pop := request_stack.__dict__.get(
+                                            "_exit_callbacks"
+                                        )
+                                    )
+                                    is deque
+                                    and req_cbs_pop
+                                    and req_cbs_pop[-1] is inline_cb_entry
+                                ):
+                                    req_cbs_pop.pop()
+                            else:
+                                if manage_mw_astack and mw_stack is None:
+                                    mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                    scope[mw_context_name] = mw_stack
+                                ts_stream_fb = _FusedTrackedSend(
+                                    send, active_started_box
+                                )
+                                if request is not None:
+                                    request._send = ts_stream_fb
+                                fallback_stream_resp = _DEFAULT_STREAMING_RESPONSE(
+                                    stream_content,
+                                    status_code=stream_status,
+                                    media_type=(
+                                        "text/event-stream"
+                                        if self.is_sse_stream
+                                        else (
+                                            "application/jsonl"
+                                            if self.is_json_stream
+                                            else None
+                                        )
+                                    ),
+                                    background=stream_bg,
+                                )
+                                fallback_stream_resp.raw_headers = stream_headers
+                                await fallback_stream_resp(scope, receive, ts_stream_fb)
+                            response_awaited = True
+                        elif response is not _SCOPE_MISSING:
+                            resp_type = type(response)
+                            if (
+                                _CAN_FAST_STREAMING_RESPONSE_CALL
+                                and (
+                                    resp_type is _DEFAULT_STREAMING_RESPONSE
+                                    or resp_type is _DEFAULT_EVENT_SOURCE_RESPONSE
+                                )
+                                and resp_type.__call__
+                                is _DEFAULT_STREAMING_RESPONSE_CALL
+                                and resp_type.stream_response
+                                is _DEFAULT_STREAMING_RESPONSE_STREAM
+                                and resp_type.listen_for_disconnect
+                                is _DEFAULT_STREAMING_RESPONSE_LISTEN
+                                and "__call__" not in response.__dict__
+                                and "stream_response" not in response.__dict__
+                                and "listen_for_disconnect" not in response.__dict__
+                                and _STARLETTE_RESPONSES_NS.get(
+                                    "create_collapsing_task_group"
+                                )
+                                is _DEFAULT_CREATE_COLLAPSING_TG
+                                and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
+                                is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
+                                and anyio.create_task_group
+                                is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+                                and _STARLETTE_UTILS_NS.get("anyio") is anyio
+                            ):
+                                if not await _fast_stream_response_http(
+                                    cast(StreamingResponse, response),
+                                    scope,
+                                    receive,
+                                    send,
+                                    active_started_box,
+                                    request_stack,
+                                ):
+                                    if manage_mw_astack and mw_stack is None:
+                                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                        scope[mw_context_name] = mw_stack
+                                    ts_stream = _FusedTrackedSend(
+                                        send, active_started_box
+                                    )
+                                    if request is not None:
+                                        request._send = ts_stream
+                                    await response(scope, receive, ts_stream)
+                            else:
+                                if manage_mw_astack and mw_stack is None:
+                                    mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                    scope[mw_context_name] = mw_stack
+                                ts_resp = _FusedTrackedSend(send, active_started_box)
+                                if request is not None:
+                                    request._send = ts_resp
+                                await response(scope, receive, ts_resp)
+                            response_awaited = True
+                    except BaseException as exc:
+                        try:
+                            req_has_callbacks = bool(
+                                request_stack.__dict__["_exit_callbacks"]
+                            )
+                        except KeyError:
+                            req_has_callbacks = True
+                        if req_has_callbacks:
+                            if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                request_stack,
+                                type(exc),
+                                exc,
+                                exc.__traceback__,
+                            ):
+                                raise
+                        else:
+                            raise
+                    else:
+                        try:
+                            req_callbacks = request_stack.__dict__["_exit_callbacks"]
+                        except KeyError:
+                            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                request_stack, None, None, None
+                            )
+                        else:
+                            if req_callbacks:
+                                if (
+                                    type(req_callbacks) is deque
+                                    and len(req_callbacks) == 1
+                                    and not req_callbacks[0][0]
+                                    and type(req_cb := req_callbacks[0][1])
+                                    is types.MethodType
+                                    and req_cb.__func__
+                                    is _DirectAsyncGenBatch.__aexit__
+                                    and type(req_batch := req_cb.__self__)
+                                    is _DirectAsyncGenBatch
+                                    and _GET_CURRENT_EXCEPTION() is None
+                                ):
+                                    req_callbacks.pop()
+                                    req_batch_exc: BaseException | None = None
+                                    try:
+                                        await req_batch._aexit_fast_no_exc()
+                                    except BaseException as exc:
+                                        req_batch_exc = exc
+                                    if req_batch_exc is not None:
+                                        try:
+                                            if request_stack.__dict__.get(
+                                                "_exit_callbacks",
+                                                _SCOPE_MISSING,
+                                            ):
+                                                if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                    request_stack,
+                                                    type(req_batch_exc),
+                                                    req_batch_exc,
+                                                    req_batch_exc.__traceback__,
+                                                ):
+                                                    raise req_batch_exc
+                                            else:
+                                                raise req_batch_exc
+                                        finally:
+                                            req_batch_exc = None
+                                    elif request_stack.__dict__.get(
+                                        "_exit_callbacks",
+                                        _SCOPE_MISSING,
+                                    ):
+                                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            request_stack, None, None, None
+                                        )
+                                else:
+                                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                        request_stack, None, None, None
+                                    )
+                    if not response_awaited:
+                        raise FastAPIError(
+                            "Response not awaited. There's a high chance that the "
+                            "application code is raising an exception and a dependency with yield "
+                            "has a block with a bare except, or a block with except Exception, "
+                            "and is not raising the exception again. Read more about it in the "
+                            "docs: https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#dependencies-with-yield-and-except"
+                        )
+                finally:
+                    if previous_inner_astack is _SCOPE_MISSING:
+                        scope.pop("fastapi_inner_astack", None)
+                    else:
+                        scope["fastapi_inner_astack"] = previous_inner_astack
+            except Exception as exc:
+                handler = None
+                if status_handlers is not None and isinstance(exc, HTTPException):
+                    handler = status_handlers.get(exc.status_code)
+                if handler is None and exception_handlers is not None:
+                    handler = lookup_exc_handler(exception_handlers, exc)
+                if handler is None:
+                    raise exc
+                if manage_mw_astack and mw_stack is None:
+                    if lazy_stacks_box is not None:
+                        mw_stack = lazy_stacks_box[0]
+                    if mw_stack is None:
+                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope[mw_context_name] = mw_stack
+                await self._handle_matched_exception(
+                    exc,
+                    handler,
+                    scope,
+                    receive,
+                    send,
+                    request,
+                    active_started_box,
+                    can_fast_create_req,
+                    False,
+                )
+        except BaseException as mw_exc:
+            if manage_mw_astack and mw_stack is None and lazy_stacks_box is not None:
+                mw_stack = lazy_stacks_box[0]
+            if mw_stack is not None:
+                try:
+                    mw_has_callbacks = bool(mw_stack.__dict__["_exit_callbacks"])
+                except KeyError:
+                    mw_has_callbacks = True
+                if mw_has_callbacks:
+                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                        mw_stack,
+                        type(mw_exc),
+                        mw_exc,
+                        mw_exc.__traceback__,
+                    ):
+                        raise
+                else:
+                    raise
+            else:
+                raise
+        else:
+            if manage_mw_astack and mw_stack is None and lazy_stacks_box is not None:
+                mw_stack = lazy_stacks_box[0]
+            if mw_stack is not None:
+                try:
+                    mw_callbacks = mw_stack.__dict__["_exit_callbacks"]
+                except KeyError:
+                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(mw_stack, None, None, None)
+                else:
+                    if mw_callbacks:
+                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                            mw_stack, None, None, None
+                        )
+        finally:
+            if manage_mw_astack and (
+                mw_stack is not None or previous_mw_astack is not _SCOPE_MISSING
+            ):
+                if previous_mw_astack is _SCOPE_MISSING:
+                    scope.pop(mw_context_name, None)
+                else:
+                    scope[mw_context_name] = previous_mw_astack
+
     def _get_fallback_handler(
         self,
     ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -6685,14 +8864,24 @@ class _FusedAPIRouteApp:
         return handler
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._call_from_fastapi(
-            scope,
-            receive,
-            send,
-            manage_mw_astack=False,
-            mw_context_name="fastapi_middleware_astack",
-            started_box=None,
-        )
+        if self.is_streaming_endpoint:
+            await self._call_streaming_from_fastapi(
+                scope,
+                receive,
+                send,
+                manage_mw_astack=False,
+                mw_context_name="fastapi_middleware_astack",
+                started_box=None,
+            )
+        else:
+            await self._call_from_fastapi(
+                scope,
+                receive,
+                send,
+                manage_mw_astack=False,
+                mw_context_name="fastapi_middleware_astack",
+                started_box=None,
+            )
 
     async def _call_fallback(
         self,
@@ -7370,9 +9559,7 @@ class _FusedAPIRouteApp:
             else None
         )
         use_fallback_handler = bool(
-            _telemetry_api._active_telemetry_count
-            or self.is_streaming_endpoint
-            or self.is_body_form
+            _telemetry_api._active_telemetry_count or self.is_body_form
         )
         can_use_fused_plan = (
             not use_fallback_handler

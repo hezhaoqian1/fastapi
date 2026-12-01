@@ -1631,14 +1631,24 @@ class FastAPI(Starlette):
                                     ):
                                         started_box = [False]
                                         try:
-                                            await fused_app._call_from_fastapi(
-                                                scope,
-                                                receive,
-                                                send,
-                                                manage_mw_astack=True,
-                                                mw_context_name=context_name,
-                                                started_box=started_box,
-                                            )
+                                            if fused_app.is_streaming_endpoint:
+                                                await fused_app._call_streaming_from_fastapi(
+                                                    scope,
+                                                    receive,
+                                                    send,
+                                                    manage_mw_astack=True,
+                                                    mw_context_name=context_name,
+                                                    started_box=started_box,
+                                                )
+                                            else:
+                                                await fused_app._call_from_fastapi(
+                                                    scope,
+                                                    receive,
+                                                    send,
+                                                    manage_mw_astack=True,
+                                                    mw_context_name=context_name,
+                                                    started_box=started_box,
+                                                )
                                         except Exception as exc:
                                             exc_sender = _StartedSend(send)
                                             exc_sender.started = started_box[0]

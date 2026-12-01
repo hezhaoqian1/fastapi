@@ -1105,3 +1105,475 @@ def test_pr58_sync_bridge_concurrent_isolation_and_zero_leak_locks() -> None:
     gc.collect()
     alive = sum(1 for r in refs if r() is not None)
     assert alive == 0, f"Leaked {alive}/10 dynamic streaming FastAPI apps"
+
+
+def test_pr58_cprofile_eliminates_streaming_fallback_and_runner_task() -> None:
+    """Lock PR #58 structural wins via deterministic cProfile call counts:
+    - Zero fallback to get_request_handler on all 4 streaming routes.
+    - Zero StreamingResponse.__init__ on default ASGI streaming hot paths.
+    - Zero _AsyncGeneratorStreamRunner._run / __anext__ (no Task #3, no per-chunk Futures).
+    - Restored _DirectAsyncGenBatch._aexit_fast_no_exc on DB-dep jsonl-async & raw-chunks.
+    - Exactly 1 AsyncExitStack per request on streaming routes (down from 3).
+    """
+    import cProfile
+    import pstats
+
+    app = FastAPI()
+
+    async def _db_dep() -> AsyncIterator[str]:
+        yield "db"
+
+    @app.get("/ja")
+    async def _ep_ja(_db: str = Depends(_db_dep)) -> AsyncIterable[_StreamItem]:
+        for i in range(6):
+            yield _StreamItem(itemId=i)
+
+    @app.get("/raw", response_class=StreamingResponse)
+    async def _ep_raw(_db: str = Depends(_db_dep)) -> AsyncIterator[bytes]:
+        for i in range(6):
+            yield f"c{i}".encode()
+
+    @app.get("/sse", response_class=EventSourceResponse)
+    async def _ep_sse(_db: str = Depends(_db_dep)) -> AsyncIterable[_StreamItem]:
+        for i in range(4):
+            yield _StreamItem(itemId=i)
+
+    @app.get("/js")
+    def _ep_js(_db: str = Depends(_db_dep)) -> Iterator[_StreamItem]:
+        for i in range(4):
+            yield _StreamItem(itemId=i)
+
+    async def _profile_path(path: str, n: int) -> dict[str, int]:
+        # Warm compiled plan
+        st0, _, _, _ = await _run_asgi(app, path)
+        assert st0 == 200
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(n):
+            st, _, _, _ = await _run_asgi(app, path)
+            assert st == 200
+        pr.disable()
+        st_obj: Any = pstats.Stats(pr)
+        stats: dict[Any, Any] = st_obj.stats
+        counts: dict[str, int] = {
+            "sr_init": 0,
+            "runner_run": 0,
+            "runner_anext": 0,
+            "fallback_handler": 0,
+            "astack_init": 0,
+            "batch_fast_exit": 0,
+        }
+        for (fname, _lineno, funcname), (cc, _nc, _tt, _ct, _callers) in stats.items():
+            if funcname == "__init__" and fname.endswith("responses.py"):
+                counts["sr_init"] += cc
+            elif funcname == "_run" and fname.endswith("routing.py"):
+                counts["runner_run"] += cc
+            elif funcname == "__anext__" and fname.endswith("routing.py"):
+                counts["runner_anext"] += cc
+            elif funcname == "_get_fallback_handler" and fname.endswith("routing.py"):
+                counts["fallback_handler"] += cc
+            elif funcname == "__init__" and fname.endswith("contextlib.py"):
+                counts["astack_init"] += cc
+            elif funcname == "_aexit_fast_no_exc" and fname.endswith("concurrency.py"):
+                counts["batch_fast_exit"] += cc
+        return counts
+
+    async def _run_all() -> None:
+        c_ja = await _profile_path("/ja", 25)
+        assert c_ja["sr_init"] == 0, c_ja
+        assert c_ja["runner_run"] == 0, c_ja
+        assert c_ja["runner_anext"] == 0, c_ja
+        assert c_ja["fallback_handler"] == 0, c_ja
+        assert c_ja["astack_init"] == 25, c_ja
+        assert c_ja["batch_fast_exit"] == 25, c_ja
+
+        c_raw = await _profile_path("/raw", 25)
+        assert c_raw["sr_init"] == 0, c_raw
+        assert c_raw["runner_run"] == 0, c_raw
+        assert c_raw["runner_anext"] == 0, c_raw
+        assert c_raw["fallback_handler"] == 0, c_raw
+        assert c_raw["astack_init"] == 25, c_raw
+        assert c_raw["batch_fast_exit"] == 25, c_raw
+
+        c_sse = await _profile_path("/sse", 25)
+        assert c_sse["sr_init"] == 0, c_sse
+        assert c_sse["fallback_handler"] == 0, c_sse
+        assert c_sse["astack_init"] == 25, c_sse
+
+        c_js = await _profile_path("/js", 25)
+        assert c_js["sr_init"] == 0, c_js
+        assert c_js["fallback_handler"] == 0, c_js
+        assert c_js["astack_init"] == 25, c_js
+
+    asyncio.run(_run_all())
+
+
+def test_pr58_gate2_pass1_adversarial_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression tests locking all 7 Gate-2 Pass-1 findings:
+    1. Generator/send-originated asyncio.CancelledError on ASGI 2.3 suppresses cleanly
+       (matches Starlette / Trio / _run_stream), closing generator & request dep.
+    2. Non-suspending plain-iterator awaitable (no .send) still triggers _yield_once()
+       on disconnect (Issue #14680).
+    3. Custom AsyncIterable whose aiter.__anext__ property raises still sends
+       http.response.start and invokes aclose() on both aiter and gen.
+    4. Descriptor __await__ (@staticmethod, @classmethod, @property) works cleanly.
+    5. Mid-stream stream_item_field._type_adapter mutation & None clearing work cleanly.
+    6. Monkeypatching AsyncExitStack.push_async_callback or _AsyncGeneratorStreamRunner.aclose
+       is never bypassed by inline_cb_entry pop.
+    7. Fallback StreamingResponse preserves media_type ("application/jsonl" / "text/event-stream"),
+       uses _DEFAULT_STREAMING_RESPONSE even if global swapped in function_stack teardown,
+       and re-checks charset.
+    """
+
+    async def _scenario() -> None:
+        # --- Finding 1: Generator awaiting a pre-cancelled Future on ASGI 2.3 ---
+        async def _run_cancel_inner_mode(mode: str) -> None:
+            ev1: list[str] = []
+            app1 = FastAPI()
+
+            async def _dep1() -> AsyncIterator[None]:
+                try:
+                    yield
+                finally:
+                    ev1.append("dep1_exit")
+
+            if mode == "jsonl":
+
+                @app1.get("/cancel-inner")
+                async def _ep_c1(
+                    _: None = Depends(_dep1),
+                ) -> AsyncIterable[_StreamItem]:
+                    try:
+                        yield _StreamItem(itemId=1)
+                        fut: asyncio.Future[None] = (
+                            asyncio.get_running_loop().create_future()
+                        )
+                        fut.cancel()
+                        await fut
+                    finally:
+                        ev1.append("gen1_exit")
+
+            else:
+
+                @app1.get("/cancel-inner", response_class=StreamingResponse)
+                async def _ep_c1_raw(
+                    _: None = Depends(_dep1),
+                ) -> AsyncIterator[bytes]:
+                    try:
+                        yield b"chunk1"
+                        fut: asyncio.Future[None] = (
+                            asyncio.get_running_loop().create_future()
+                        )
+                        fut.cancel()
+                        await fut
+                    finally:
+                        ev1.append("gen1_exit")
+
+            st1, _, b1, _ = await _run_asgi(app1, "/cancel-inner")
+            assert st1 == 200
+            if mode == "jsonl":
+                assert b'"itemId":1' in b1
+            else:
+                assert b"chunk1" in b1
+            assert ev1 == ["gen1_exit", "dep1_exit"]
+
+        for mode in ("jsonl", "raw"):
+            await _run_cancel_inner_mode(mode)
+
+        # --- Finding 2: Plain-iterator non-suspending awaitable stops on disconnect ---
+        produced2 = 0
+        closed2 = False
+        dc2 = asyncio.Event()
+
+        class _ImmediateIter:
+            def __init__(self, val: bytes | None) -> None:
+                self._val = val
+
+            def __iter__(self) -> "_ImmediateIter":
+                return self
+
+            def __next__(self) -> Any:
+                if self._val is None:
+                    raise StopAsyncIteration
+                raise StopIteration(self._val)
+
+        class _ImmediateAw:
+            def __init__(self, val: bytes | None) -> None:
+                self._val = val
+
+            def __await__(self) -> Any:
+                return _ImmediateIter(self._val)
+
+        class _FastPlainAsyncIter:
+            def __aiter__(self) -> "_FastPlainAsyncIter":
+                return self
+
+            def __anext__(self) -> Any:
+                nonlocal produced2
+                if produced2 >= 5000:
+                    return _ImmediateAw(None)
+                produced2 += 1
+                return _ImmediateAw(f"x{produced2}".encode())
+
+            async def aclose(self) -> None:
+                nonlocal closed2
+                closed2 = True
+
+        async with AsyncExitStack() as stk2:
+            runner2 = routing_mod._create_async_stream_content(
+                _FastPlainAsyncIter(), stk2
+            )
+            chunks_seen2 = 0
+
+            async def _recv2() -> MutableMapping[str, Any]:
+                await dc2.wait()
+                return {"type": "http.disconnect"}
+
+            async def _send2(msg: MutableMapping[str, Any]) -> None:
+                nonlocal chunks_seen2
+                if msg["type"] == "http.response.body" and msg.get("body"):
+                    chunks_seen2 += 1
+                    if chunks_seen2 == 3:
+                        dc2.set()
+
+            scope2: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/plain-iter",
+                "query_string": b"",
+                "headers": [],
+            }
+            ok2 = await routing_mod._fast_stream_response_http_parts(
+                200, [], runner2, "utf-8", None, scope2, _recv2, _send2, [False], stk2
+            )
+            assert ok2 is True
+        assert closed2 is True
+        assert 3 <= produced2 < 50
+
+        # --- Finding 3: Raising __anext__ property still sends start & closes aiter/gen ---
+        closed3: list[str] = []
+        sent3: list[MutableMapping[str, Any]] = []
+
+        class _BadAnextIter:
+            @property
+            def __anext__(self) -> Any:
+                raise RuntimeError("broken anext")
+
+            async def aclose(self) -> None:
+                closed3.append("aiter_closed")
+
+        class _BadAnextIterable:
+            def __aiter__(self) -> _BadAnextIter:
+                return _BadAnextIter()
+
+            async def aclose(self) -> None:
+                closed3.append("gen_closed")
+
+        async with AsyncExitStack() as stk3:
+            runner3 = routing_mod._create_async_stream_content(
+                _BadAnextIterable(), stk3
+            )
+
+            async def _recv3() -> MutableMapping[str, Any]:
+                await asyncio.Event().wait()
+                return {"type": "http.disconnect"}
+
+            async def _send3(msg: MutableMapping[str, Any]) -> None:
+                sent3.append(msg)
+
+            scope3: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/bad-anext",
+                "query_string": b"",
+                "headers": [],
+            }
+            with pytest.raises(RuntimeError, match="broken anext"):
+                await routing_mod._fast_stream_response_http_parts(
+                    200,
+                    [],
+                    runner3,
+                    "utf-8",
+                    None,
+                    scope3,
+                    _recv3,
+                    _send3,
+                    [False],
+                    stk3,
+                )
+        assert any(m["type"] == "http.response.start" for m in sent3)
+        assert closed3 == ["aiter_closed", "gen_closed"]
+
+        # --- Finding 4: Descriptor __await__ (@staticmethod, @classmethod, @property) ---
+        class _StaticAw:
+            @staticmethod
+            def __await__() -> Any:
+                return _ImmediateIter(b"static")
+
+        class _ClassAw:
+            @classmethod
+            def __await__(cls) -> Any:
+                return _ImmediateIter(b"classmethod")
+
+        class _PropAw:
+            @property
+            def __await__(self) -> Callable[[], Any]:
+                return lambda: _ImmediateIter(b"property")
+
+        for aw, expect in [
+            (_StaticAw(), b"static"),
+            (_ClassAw(), b"classmethod"),
+            (_PropAw(), b"property"),
+        ]:
+            sbox = [False]
+            res_aw = await routing_mod._await_track_suspend(aw, sbox)
+            assert res_aw == expect and sbox[0] is False
+
+        # --- Finding 5: Mid-stream stream_item_field._type_adapter mutation ---
+        class _ItemV2(BaseModel):
+            item_id: int = Field(serialization_alias="itemId")
+            extra_tag: str = "v2"
+
+        app5 = FastAPI()
+        ta_v2: TypeAdapter[Any] = TypeAdapter(_ItemV2)
+
+        @app5.get("/mutate-ta")
+        async def _ep_mut_ta() -> AsyncIterable[_StreamItem]:
+            yield _StreamItem(itemId=1)
+            route5 = next(
+                r
+                for r in app5.routes
+                if isinstance(r, routing_mod.APIRoute) and r.path == "/mutate-ta"
+            )
+            assert route5.stream_item_field is not None
+            route5.stream_item_field._type_adapter = ta_v2
+            yield _StreamItem(itemId=2)
+
+        st5, _, b5, _ = await _run_asgi(app5, "/mutate-ta")
+        assert st5 == 200
+        lines5 = b5.splitlines()
+        assert lines5[0] == b'{"itemId":1,"note":null}'
+        assert lines5[1] == b'{"itemId":2,"extra_tag":"v2"}'
+
+        # --- Finding 6: Patched push_async_callback & runner.aclose never bypassed ---
+        app6 = FastAPI()
+
+        @app6.get("/ja6")
+        async def _ep_ja6() -> AsyncIterable[_StreamItem]:
+            yield _StreamItem(itemId=6)
+
+        @app6.get("/raw6", response_class=StreamingResponse)
+        async def _ep_raw6() -> AsyncIterator[bytes]:
+            yield b"r6"
+
+        # Warm both
+        assert (await _run_asgi(app6, "/ja6"))[0] == 200
+        assert (await _run_asgi(app6, "/raw6"))[0] == 200
+
+        push_teardowns: list[str] = []
+        orig_push_async_cb = AsyncExitStack.push_async_callback
+
+        def _spy_push_async_cb(
+            self: AsyncExitStack, callback: Any, /, *args: Any, **kwds: Any
+        ) -> Any:
+            async def _wrapped() -> Any:
+                push_teardowns.append("ran")
+                return await callback(*args, **kwds)
+
+            return orig_push_async_cb(self, _wrapped)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(AsyncExitStack, "push_async_callback", _spy_push_async_cb)
+            assert (await _run_asgi(app6, "/ja6"))[0] == 200
+            assert (await _run_asgi(app6, "/raw6"))[0] == 200
+        assert len(push_teardowns) == 2
+
+        aclose_hits = 0
+        orig_runner_aclose = routing_mod._AsyncGeneratorStreamRunner.aclose
+
+        async def _spy_runner_aclose(
+            self: routing_mod._AsyncGeneratorStreamRunner,
+        ) -> None:
+            nonlocal aclose_hits
+            aclose_hits += 1
+            await orig_runner_aclose(self)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                routing_mod._AsyncGeneratorStreamRunner, "aclose", _spy_runner_aclose
+            )
+            assert (await _run_asgi(app6, "/ja6"))[0] == 200
+            assert (await _run_asgi(app6, "/raw6"))[0] == 200
+        assert aclose_hits == 2
+
+        # --- Finding 7: Fallback StreamingResponse preserves media_type & resists teardown swap ---
+        app7 = FastAPI()
+
+        @app7.get("/fb-jsonl")
+        async def _ep_fb_jsonl() -> AsyncIterable[_StreamItem]:
+            yield _StreamItem(itemId=7)
+
+        @app7.get("/fb-sse", response_class=EventSourceResponse)
+        async def _ep_fb_sse() -> AsyncIterable[_StreamItem]:
+            yield _StreamItem(itemId=8)
+
+        seen_media_types: list[str | None] = []
+        orig_sr_call7 = StreamingResponse.__call__
+
+        async def _spy_sr_call7(
+            self: StreamingResponse, scope: Any, receive: Any, send: Any
+        ) -> None:
+            seen_media_types.append(self.media_type)
+            await orig_sr_call7(self, scope, receive, send)
+
+        # Warm first
+        assert (await _run_asgi(app7, "/fb-jsonl"))[0] == 200
+        assert (await _run_asgi(app7, "/fb-sse"))[0] == 200
+
+        with monkeypatch.context() as mp:
+            mp.setattr(StreamingResponse, "__call__", _spy_sr_call7)
+            with anyio.CancelScope():
+                assert (await _run_asgi(app7, "/fb-jsonl"))[0] == 200
+                assert (await _run_asgi(app7, "/fb-sse"))[0] == 200
+        assert seen_media_types == ["application/jsonl", "text/event-stream"]
+
+        # Swapping routing_mod.StreamingResponse during function-dep teardown must NOT
+        # instantiate the newly swapped class after function_stack exit.
+        swapped_sr_inits = 0
+
+        class _SwappedSR(StreamingResponse):
+            def __init__(self, *a: Any, **kw: Any) -> None:
+                nonlocal swapped_sr_inits
+                swapped_sr_inits += 1
+                super().__init__(*a, **kw)
+
+        app7b = FastAPI()
+
+        with monkeypatch.context() as mp_swap:
+
+            async def _fn_swap_dep() -> AsyncIterator[None]:
+                try:
+                    yield
+                finally:
+                    mp_swap.setattr(routing_mod, "StreamingResponse", _SwappedSR)
+
+            @app7b.get("/fn-swap")
+            async def _ep_fn_swap(
+                _: None = Depends(_fn_swap_dep, scope="function"),
+            ) -> AsyncIterable[_StreamItem]:
+                yield _StreamItem(itemId=77)
+
+            with anyio.CancelScope():
+                st7b, _, b7b, _ = await _run_asgi(app7b, "/fn-swap")
+            assert st7b == 200 and b'"itemId":77' in b7b
+            assert swapped_sr_inits == 0
+
+    asyncio.run(_scenario())
