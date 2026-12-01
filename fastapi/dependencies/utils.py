@@ -6707,6 +6707,9 @@ def _extract_pos_call_args(
             if (
                 eq_spec is not None
                 and (req_type is Request or req_type is WebSocket)
+                and type(req_scope := request.scope) is dict
+                and type(qs_bytes := req_scope.get("query_string")) is bytes
+                and not qs_bytes
                 and _CAN_FAST_QUERY_PARAMS
                 and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
                 and QueryParams is _DEFAULT_QUERY_PARAMS
@@ -6714,9 +6717,6 @@ def _extract_pos_call_args(
                 and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
                 and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
                 and "_query_params" not in request.__dict__
-                and type(req_scope := request.scope) is dict
-                and type(qs_bytes := req_scope.get("query_string")) is bytes
-                and not qs_bytes
             ):
                 ef = eq_spec.field
                 efi = eq_spec.field_info
@@ -6746,6 +6746,9 @@ def _extract_pos_call_args(
             if (
                 eq_defs
                 and (req_type is Request or req_type is WebSocket)
+                and type(req_scope := request.scope) is dict
+                and type(qs_bytes := req_scope.get("query_string")) is bytes
+                and not qs_bytes
                 and _CAN_FAST_QUERY_PARAMS
                 and req_type.query_params is _DEFAULT_HTTP_CONN_QUERY_PARAMS
                 and QueryParams is _DEFAULT_QUERY_PARAMS
@@ -6753,9 +6756,6 @@ def _extract_pos_call_args(
                 and _STARLETTE_REQ_QP_NS.get("QueryParams") is _DEFAULT_QUERY_PARAMS
                 and _STARLETTE_DS_NS.get("parse_qsl") is _DEFAULT_PARSE_QSL
                 and "_query_params" not in request.__dict__
-                and type(req_scope := request.scope) is dict
-                and type(qs_bytes := req_scope.get("query_string")) is bytes
-                and not qs_bytes
             ):
                 eq_ok = True
                 for _ep, item in eq_defs:
@@ -7924,7 +7924,6 @@ def _materialize_lazy_stacks(
 
 @overload
 async def _execute_compiled_plan(
-    *,
     plan: _CompiledSolvePlan,
     dependant: Dependant,
     request: Request | WebSocket,
@@ -7948,7 +7947,29 @@ async def _execute_compiled_plan(
 
 @overload
 async def _execute_compiled_plan(
-    *,
+    plan: _CompiledSolvePlan,
+    dependant: Dependant,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    request_astack: AsyncExitStack | None,
+    function_astack: AsyncExitStack | None,
+    embed_body_fields: bool,
+    uses_scopes_cache: _UsesScopesCache | None,
+    need_dependency_cache: bool,
+    want_pos_args: Literal[True],
+    lazy_stacks_box: list[AsyncExitStack | None] | None = None,
+    lazy_mw_context_name: str | None = None,
+    lazy_started_box: list[bool] | None = None,
+    lazy_body_no_headers: bool = False,
+) -> SolvedDependency | _PosSolvedTuple: ...
+
+
+@overload
+async def _execute_compiled_plan(
     plan: _CompiledSolvePlan,
     dependant: Dependant,
     request: Request | WebSocket,
@@ -7962,6 +7983,7 @@ async def _execute_compiled_plan(
     embed_body_fields: bool,
     uses_scopes_cache: _UsesScopesCache | None,
     need_dependency_cache: bool = True,
+    *,
     want_pos_args: Literal[True],
     lazy_stacks_box: list[AsyncExitStack | None] | None = None,
     lazy_mw_context_name: str | None = None,
@@ -7971,7 +7993,6 @@ async def _execute_compiled_plan(
 
 
 async def _execute_compiled_plan(
-    *,
     plan: _CompiledSolvePlan,
     dependant: Dependant,
     request: Request | WebSocket,
@@ -8018,6 +8039,7 @@ async def _execute_compiled_plan(
         fast_handled = False
         keep_raw_h = False
         solved: Any = None
+        fast_agen: Any = None
         if step_kind == _STEP_PURE_POS:
             call_fn = step.call_fn
             if call_fn is not None and call_fn.__code__ is step.expected_code:
@@ -8036,7 +8058,7 @@ async def _execute_compiled_plan(
                     elif n_pos == 0:
                         solved = await call_fn()
                     else:
-                        solved = await call_fn(*(slots[s] for s in pos))
+                        solved = await call_fn(*[slots[s] for s in pos])
                     fast_handled = True
                 elif (
                     _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
@@ -8046,165 +8068,15 @@ async def _execute_compiled_plan(
                     pos = step.pos_arg_slots
                     n_pos = len(pos)
                     if n_pos == 1:
-                        agen = call_fn(slots[pos[0]])
+                        fast_agen = call_fn(slots[pos[0]])
                     elif n_pos == 2:
-                        agen = call_fn(slots[pos[0]], slots[pos[1]])
+                        fast_agen = call_fn(slots[pos[0]], slots[pos[1]])
                     elif n_pos == 3:
-                        agen = call_fn(slots[pos[0]], slots[pos[1]], slots[pos[2]])
+                        fast_agen = call_fn(slots[pos[0]], slots[pos[1]], slots[pos[2]])
                     elif n_pos == 0:
-                        agen = call_fn()
+                        fast_agen = call_fn()
                     else:
-                        agen = call_fn(*(slots[s] for s in pos))
-                    if (
-                        request_astack is None
-                        or (step.use_function_stack and function_astack is None)
-                    ) and lazy_stacks_box is not None:
-                        request_astack, function_astack = _materialize_lazy_stacks(
-                            request,
-                            lazy_stacks_box,
-                            lazy_mw_context_name,
-                            lazy_started_box,
-                            lazy_body_no_headers,
-                        )
-                        lazy_stacks_box = None
-                    assert request_astack is not None
-                    if (
-                        not step.use_function_stack
-                        and req_batch is not None
-                        and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
-                        and _concurrency_mod.AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
-                        and _DEFAULT_ASYNC_EXIT_STACK.enter_async_context
-                        is _DEFAULT_ASYNC_EXIT_STACK_ENTER_ASYNC_CONTEXT
-                        and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
-                        is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
-                        and "enter_async_context" not in request_astack.__dict__
-                        and "__aexit__" not in request_astack.__dict__
-                        and request_astack.__dict__.get("_exit_callbacks")
-                        is req_batch_cbs
-                        and req_batch_cbs
-                        and req_batch_cbs[-1] is req_batch_entry
-                    ):
-                        r_scope = req_batch._cleanup_scope
-                        p_ws: bool = (
-                            r_scope._shield
-                            if (
-                                req_batch_fast
-                                and _ANYIO_ASYNCIO_CANCEL_SCOPE.shield
-                                is _DEFAULT_ASYNCIO_CS_SHIELD
-                            )
-                            else r_scope.shield
-                        )
-                        try:
-                            solved = await anext(agen)
-                        except StopAsyncIteration:
-                            r_scope.shield = p_ws
-                            raise RuntimeError("generator didn't yield") from None
-                        except BaseException:
-                            r_scope.shield = p_ws
-                            raise
-                        cur_cbs = request_astack.__dict__.get("_exit_callbacks")
-                        if (
-                            cur_cbs is req_batch_cbs
-                            and cur_cbs
-                            and cur_cbs[-1] is req_batch_entry
-                        ):
-                            req_batch._entries.append((agen, p_ws))
-                        elif type(cur_cbs) is deque:
-                            req_batch, req_batch_entry = _commit_direct_async_gen_batch(
-                                cur_cbs,
-                                r_scope,
-                                agen,
-                                p_ws,
-                                None,
-                                None,
-                                None,
-                                req_batch_fast,
-                            )
-                            req_batch_cbs = cur_cbs
-                        else:
-                            _push_direct_async_gen_fallback(
-                                request_astack, agen, r_scope, p_ws
-                            )
-                            req_batch = None
-                            req_batch_entry = None
-                            req_batch_cbs = None
-                    else:
-                        use_stack = (
-                            function_astack
-                            if step.use_function_stack
-                            else request_astack
-                        )
-                        assert use_stack is not None
-                        prep = _prepare_direct_async_gen_batch(
-                            request.scope,
-                            request_astack,
-                            use_stack,
-                            AsyncExitStack,
-                        )
-                        if prep is not None:
-                            (
-                                p_scope,
-                                p_cbs,
-                                p_batch,
-                                p_entry,
-                                p_task,
-                                p_tref,
-                                p_tstate,
-                                p_fast,
-                                p_was_shielded,
-                            ) = prep
-                            try:
-                                solved = await anext(agen)
-                            except StopAsyncIteration:
-                                p_scope.shield = p_was_shielded
-                                raise RuntimeError("generator didn't yield") from None
-                            except BaseException:
-                                p_scope.shield = p_was_shielded
-                                raise
-                            cur_cbs = use_stack.__dict__.get("_exit_callbacks")
-                            committed_batch: _DirectAsyncGenBatch | None
-                            committed_entry: Any
-                            if (
-                                p_batch is not None
-                                and cur_cbs is p_cbs
-                                and cur_cbs
-                                and cur_cbs[-1] is p_entry
-                            ):
-                                p_batch._entries.append((agen, p_was_shielded))
-                                committed_batch = p_batch
-                                committed_entry = p_entry
-                            elif type(cur_cbs) is deque:
-                                (
-                                    committed_batch,
-                                    committed_entry,
-                                ) = _commit_direct_async_gen_batch(
-                                    cur_cbs,
-                                    p_scope,
-                                    agen,
-                                    p_was_shielded,
-                                    p_task,
-                                    p_tref,
-                                    p_tstate,
-                                    p_fast,
-                                )
-                            else:
-                                _push_direct_async_gen_fallback(
-                                    use_stack, agen, p_scope, p_was_shielded
-                                )
-                                committed_batch = None
-                                committed_entry = None
-                            if not step.use_function_stack:
-                                req_batch = committed_batch
-                                req_batch_entry = committed_entry
-                                req_batch_cbs = (
-                                    cur_cbs if committed_batch is not None else None
-                                )
-                                req_batch_fast = p_fast
-                        else:
-                            solved = await _enter_direct_async_gen_fallback(
-                                agen, request.scope, request_astack, use_stack
-                            )
-                    fast_handled = True
+                        fast_agen = call_fn(*[slots[s] for s in pos])
         elif step_kind == _STEP_FAST_SEC:
             fast_sec = step.fast_security
             assert fast_sec is not None
@@ -8345,38 +8217,13 @@ async def _execute_compiled_plan(
                         )
                     else:
                         raw_res = call_fn(
-                            *(extra_val if s < 0 else slots[s] for s in pos)
+                            *[extra_val if s < 0 else slots[s] for s in pos]
                         )
                     if call_kind == _CALL_CORO:
                         solved = await raw_res
+                        fast_handled = True
                     else:
-                        if (
-                            request_astack is None
-                            or (step.use_function_stack and function_astack is None)
-                        ) and lazy_stacks_box is not None:
-                            request_astack, function_astack = _materialize_lazy_stacks(
-                                request,
-                                lazy_stacks_box,
-                                lazy_mw_context_name,
-                                lazy_started_box,
-                                lazy_body_no_headers,
-                            )
-                            lazy_stacks_box = None
-                        assert request_astack is not None
-                        use_stack = (
-                            function_astack
-                            if step.use_function_stack
-                            else request_astack
-                        )
-                        assert use_stack is not None
-                        solved = await _enter_direct_async_gen_batched(
-                            raw_res,
-                            request.scope,
-                            request_astack,
-                            use_stack,
-                            AsyncExitStack,
-                        )
-                    fast_handled = True
+                        fast_agen = raw_res
         elif step_kind == _STEP_SEC_HEADER_POS:
             call_fn = step.call_fn
             call_kind = step.call_kind
@@ -8464,46 +8311,18 @@ async def _execute_compiled_plan(
                             )
                         else:
                             raw_res = call_fn(
-                                *(
+                                *[
                                     sc_val
                                     if s == -1
                                     else (h_val if s == -2 else slots[s])
                                     for s in pos
-                                )
+                                ]
                             )
                         if call_kind == _CALL_CORO:
                             solved = await raw_res
+                            fast_handled = True
                         else:
-                            if (
-                                request_astack is None
-                                or (step.use_function_stack and function_astack is None)
-                            ) and lazy_stacks_box is not None:
-                                (
-                                    request_astack,
-                                    function_astack,
-                                ) = _materialize_lazy_stacks(
-                                    request,
-                                    lazy_stacks_box,
-                                    lazy_mw_context_name,
-                                    lazy_started_box,
-                                    lazy_body_no_headers,
-                                )
-                                lazy_stacks_box = None
-                            assert request_astack is not None
-                            use_stack = (
-                                function_astack
-                                if step.use_function_stack
-                                else request_astack
-                            )
-                            assert use_stack is not None
-                            solved = await _enter_direct_async_gen_batched(
-                                raw_res,
-                                request.scope,
-                                request_astack,
-                                use_stack,
-                                AsyncExitStack,
-                            )
-                        fast_handled = True
+                            fast_agen = raw_res
         elif step_kind == _STEP_COMPILED_POS:
             pos_plan = step.pos_plan
             call_fn = step.call_fn
@@ -8592,34 +8411,156 @@ async def _execute_compiled_plan(
                         raw_res = call_fn(*pos_args)
                     if call_kind == _CALL_CORO:
                         solved = await raw_res
+                        fast_handled = True
                     else:
-                        if (
-                            request_astack is None
-                            or (step.use_function_stack and function_astack is None)
-                        ) and lazy_stacks_box is not None:
-                            request_astack, function_astack = _materialize_lazy_stacks(
-                                request,
-                                lazy_stacks_box,
-                                lazy_mw_context_name,
-                                lazy_started_box,
-                                lazy_body_no_headers,
-                            )
-                            lazy_stacks_box = None
-                        assert request_astack is not None
-                        use_stack = (
-                            function_astack
-                            if step.use_function_stack
-                            else request_astack
+                        fast_agen = raw_res
+
+        if fast_agen is not None:
+            if (
+                request_astack is None
+                or (step.use_function_stack and function_astack is None)
+            ) and lazy_stacks_box is not None:
+                request_astack, function_astack = _materialize_lazy_stacks(
+                    request,
+                    lazy_stacks_box,
+                    lazy_mw_context_name,
+                    lazy_started_box,
+                    lazy_body_no_headers,
+                )
+                lazy_stacks_box = None
+            assert request_astack is not None
+            if (
+                not step.use_function_stack
+                and req_batch is not None
+                and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                and _concurrency_mod.AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                and _DEFAULT_ASYNC_EXIT_STACK.enter_async_context
+                is _DEFAULT_ASYNC_EXIT_STACK_ENTER_ASYNC_CONTEXT
+                and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                and "enter_async_context" not in request_astack.__dict__
+                and "__aexit__" not in request_astack.__dict__
+                and request_astack.__dict__.get("_exit_callbacks") is req_batch_cbs
+                and req_batch_cbs
+                and req_batch_cbs[-1] is req_batch_entry
+            ):
+                r_scope = req_batch._cleanup_scope
+                p_ws: bool = (
+                    r_scope._shield
+                    if (
+                        req_batch_fast
+                        and _ANYIO_ASYNCIO_CANCEL_SCOPE.shield
+                        is _DEFAULT_ASYNCIO_CS_SHIELD
+                    )
+                    else r_scope.shield
+                )
+                try:
+                    solved = await anext(fast_agen)
+                except StopAsyncIteration:
+                    r_scope.shield = p_ws
+                    raise RuntimeError("generator didn't yield") from None
+                except BaseException:
+                    r_scope.shield = p_ws
+                    raise
+                cur_cbs = request_astack.__dict__.get("_exit_callbacks")
+                if (
+                    cur_cbs is req_batch_cbs
+                    and cur_cbs
+                    and cur_cbs[-1] is req_batch_entry
+                ):
+                    req_batch._entries.append((fast_agen, p_ws))
+                elif type(cur_cbs) is deque:
+                    req_batch, req_batch_entry = _commit_direct_async_gen_batch(
+                        cur_cbs,
+                        r_scope,
+                        fast_agen,
+                        p_ws,
+                        None,
+                        None,
+                        None,
+                        req_batch_fast,
+                    )
+                    req_batch_cbs = cur_cbs
+                else:
+                    _push_direct_async_gen_fallback(
+                        request_astack, fast_agen, r_scope, p_ws
+                    )
+                    req_batch = None
+                    req_batch_entry = None
+                    req_batch_cbs = None
+            else:
+                use_stack = (
+                    function_astack if step.use_function_stack else request_astack
+                )
+                assert use_stack is not None
+                prep = _prepare_direct_async_gen_batch(
+                    request.scope,
+                    request_astack,
+                    use_stack,
+                    AsyncExitStack,
+                )
+                if prep is not None:
+                    (
+                        p_scope,
+                        p_cbs,
+                        p_batch,
+                        p_entry,
+                        p_task,
+                        p_tref,
+                        p_tstate,
+                        p_fast,
+                        p_was_shielded,
+                    ) = prep
+                    try:
+                        solved = await anext(fast_agen)
+                    except StopAsyncIteration:
+                        p_scope.shield = p_was_shielded
+                        raise RuntimeError("generator didn't yield") from None
+                    except BaseException:
+                        p_scope.shield = p_was_shielded
+                        raise
+                    cur_cbs = use_stack.__dict__.get("_exit_callbacks")
+                    committed_batch: _DirectAsyncGenBatch | None
+                    committed_entry: Any
+                    if (
+                        p_batch is not None
+                        and cur_cbs is p_cbs
+                        and cur_cbs
+                        and cur_cbs[-1] is p_entry
+                    ):
+                        p_batch._entries.append((fast_agen, p_was_shielded))
+                        committed_batch = p_batch
+                        committed_entry = p_entry
+                    elif type(cur_cbs) is deque:
+                        (
+                            committed_batch,
+                            committed_entry,
+                        ) = _commit_direct_async_gen_batch(
+                            cur_cbs,
+                            p_scope,
+                            fast_agen,
+                            p_was_shielded,
+                            p_task,
+                            p_tref,
+                            p_tstate,
+                            p_fast,
                         )
-                        assert use_stack is not None
-                        solved = await _enter_direct_async_gen_batched(
-                            raw_res,
-                            request.scope,
-                            request_astack,
-                            use_stack,
-                            AsyncExitStack,
+                    else:
+                        _push_direct_async_gen_fallback(
+                            use_stack, fast_agen, p_scope, p_was_shielded
                         )
-                    fast_handled = True
+                        committed_batch = None
+                        committed_entry = None
+                    if not step.use_function_stack:
+                        req_batch = committed_batch
+                        req_batch_entry = committed_entry
+                        req_batch_cbs = cur_cbs if committed_batch is not None else None
+                        req_batch_fast = p_fast
+                else:
+                    solved = await _enter_direct_async_gen_fallback(
+                        fast_agen, request.scope, request_astack, use_stack
+                    )
+            fast_handled = True
 
         if not fast_handled:
             if lazy_stacks_box is not None and (
@@ -9083,7 +9024,7 @@ async def _execute_compiled_plan(
                     if n_rs == 1:
                         return ((p_val_r,), None, background_tasks, response)
                     return (
-                        tuple(p_val_r if s < 0 else slots[s] for s in r_slots),
+                        [p_val_r if s < 0 else slots[s] for s in r_slots],
                         None,
                         background_tasks,
                         response,
@@ -9150,7 +9091,7 @@ async def _execute_compiled_plan(
                 if n_rs == 1:
                     return ((b_val_r,), None, background_tasks, response)
                 return (
-                    tuple(b_val_r if s < 0 else slots[s] for s in r_slots),
+                    [b_val_r if s < 0 else slots[s] for s in r_slots],
                     None,
                     background_tasks,
                     response,
@@ -9327,7 +9268,6 @@ async def _execute_compiled_plan(
 
 @overload
 def _execute_compiled_plan_sync(
-    *,
     plan: _CompiledSolvePlan,
     request: Request | WebSocket,
     body: Any,
@@ -9343,7 +9283,21 @@ def _execute_compiled_plan_sync(
 
 @overload
 def _execute_compiled_plan_sync(
-    *,
+    plan: _CompiledSolvePlan,
+    request: Request | WebSocket,
+    body: Any,
+    background_tasks: StarletteBackgroundTasks | None,
+    response: Response | None,
+    overrides: Any | None,
+    dependency_overrides_provider: Any | None,
+    embed_body_fields: bool,
+    need_dependency_cache: bool,
+    want_pos_args: Literal[True],
+) -> SolvedDependency | _PosSolvedTuple | None: ...
+
+
+@overload
+def _execute_compiled_plan_sync(
     plan: _CompiledSolvePlan,
     request: Request | WebSocket,
     body: Any,
@@ -9353,12 +9307,12 @@ def _execute_compiled_plan_sync(
     dependency_overrides_provider: Any | None,
     embed_body_fields: bool,
     need_dependency_cache: bool = True,
+    *,
     want_pos_args: Literal[True],
 ) -> SolvedDependency | _PosSolvedTuple | None: ...
 
 
 def _execute_compiled_plan_sync(
-    *,
     plan: _CompiledSolvePlan,
     request: Request | WebSocket,
     body: Any,
@@ -9557,7 +9511,7 @@ def _execute_compiled_plan_sync(
                     if n_rs == 1:
                         return ((p_val_r,), None, background_tasks, response)
                     return (
-                        tuple(p_val_r if s < 0 else slots[s] for s in r_slots),
+                        [p_val_r if s < 0 else slots[s] for s in r_slots],
                         None,
                         background_tasks,
                         response,
@@ -9624,7 +9578,7 @@ def _execute_compiled_plan_sync(
                 if n_rs == 1:
                     return ((b_val_r,), None, background_tasks, response)
                 return (
-                    tuple(b_val_r if s < 0 else slots[s] for s in r_slots),
+                    [b_val_r if s < 0 else slots[s] for s in r_slots],
                     None,
                     background_tasks,
                     response,

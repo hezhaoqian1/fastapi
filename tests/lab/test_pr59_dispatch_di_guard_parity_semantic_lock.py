@@ -21,8 +21,16 @@ Locks exact pre-PR#59 behavior BEFORE any production edits across:
 """
 
 import asyncio
+import cProfile
+import json
 from abc import ABCMeta
-from collections.abc import AsyncIterable, AsyncIterator, Callable, MutableMapping
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Callable,
+    Iterator,
+    MutableMapping,
+)
 from contextlib import AsyncExitStack
 from typing import Annotated, Any, Self
 
@@ -1036,5 +1044,382 @@ def test_pr59_positional_plan_kwargs_compat_and_content_length_locks() -> None:
             assert _header_dict(hdrs_e)[b"content-length"] == str(len(b_e)).encode(
                 "latin-1"
             )
+
+    asyncio.run(_scenario())
+
+
+def test_pr59_cprofile_verifies_zero_cellvars_inline_ct_and_unified_req_batch() -> None:
+    """Lock PR #59 structural wins: zero cellvars, inline content-type, unified req_batch."""
+    for fn in (
+        FastAPI.__call__,
+        routing_mod._FusedAPIRouteApp._call_from_fastapi,
+        routing_mod._FusedAPIRouteApp._call_streaming_from_fastapi,
+        routing_mod._FusedAPIRouteApp.__call__,
+        dep_utils._execute_compiled_plan,
+        dep_utils._execute_compiled_plan_sync,
+    ):
+        assert fn.__code__.co_cellvars == ()
+
+    async def _scenario() -> None:
+        async def _dep_a(
+            scopes: SecurityScopes, x_a: str = Header(default="a")
+        ) -> AsyncIterator[str]:
+            yield f"{scopes.scope_str}:{x_a}"
+
+        async def _dep_b(
+            a: str = Security(_dep_a, scopes=["r"]), x_b: str = Header(default="b")
+        ) -> AsyncIterator[str]:
+            yield f"{a}:{x_b}"
+
+        async def _dep_c(
+            scopes: SecurityScopes, b: str = Depends(_dep_b)
+        ) -> AsyncIterator[str]:
+            yield f"{b}:{scopes.scope_str}"
+
+        async def _dep_d(
+            c: str = Security(_dep_c, scopes=["w"]),
+            x_c: str = Header(default="c"),
+            q: int = 1,
+        ) -> AsyncIterator[str]:
+            yield f"{c}:{x_c}:{q}"
+
+        async def _dep_e(d: str = Depends(_dep_d)) -> AsyncIterator[str]:
+            yield f"{d}:e"
+
+        app = FastAPI()
+
+        @app.post("/fast-post", response_model=_ItemOut)
+        async def _ep_post(payload: _ItemIn, tag: str = Depends(_dep_e)) -> _ItemOut:
+            return _ItemOut(item_name=f"{payload.name}:{tag}")
+
+        json_hdrs = [(b"content-type", b"application/json")]
+        body_bytes = b'{"name":"p","count":1}'
+
+        # Warm
+        for _ in range(3):
+            st, _, _ = await _run_asgi(
+                app, "/fast-post", method="POST", headers=json_hdrs, body=body_bytes
+            )
+            assert st == 200
+
+        prof = cProfile.Profile()
+        prof.enable()
+        for _ in range(30):
+            st, _, _ = await _run_asgi(
+                app, "/fast-post", method="POST", headers=json_hdrs, body=body_bytes
+            )
+            assert st == 200
+        prof.disable()
+
+        counts: dict[str, int] = {}
+        for stat in prof.getstats():
+            code = stat.code
+            if isinstance(code, str):
+                continue
+            key = f"{code.co_filename.replace(chr(92), '/').split('/')[-1]}:{code.co_name}"
+            counts[key] = counts.get(key, 0) + stat.callcount
+
+        assert counts.get("utils.py:_get_header_value_fast", 0) == 0
+        assert counts.get("routing.py:_call_fallback", 0) == 0
+        assert counts.get("concurrency.py:_enter_direct_async_gen_batched", 0) == 0
+        assert counts.get("concurrency.py:_prepare_direct_async_gen_batch", 0) == 30
+        assert counts.get("concurrency.py:_aexit_fast_no_exc", 0) == 30
+
+    asyncio.run(_scenario())
+
+
+def test_pr59_gate2_pass1_adversarial_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock all 3 Gate-2 Pass-1 findings:
+    1. Post-body header TOCTOU via monkeypatched json.loads and bytes-subclass header value.
+    2. Custom MutableMapping scope mutating starlette.exception_handlers / AsyncExitStack.__aenter__
+       during router._resolve_direct_http(scope).
+    3. Custom MutableMapping scope mutating Request.body during scope['fastapi_inner_astack']=...
+       and mutating StreamingResponse.stream_response during scope.pop('fastapi_function_astack').
+    """
+
+    class _HookedScope(MutableMapping[str, Any]):
+        def __init__(
+            self,
+            data: dict[str, Any],
+            on_setitem: Callable[[str, Any, dict[str, Any]], None] | None = None,
+            on_pop: Callable[[str, dict[str, Any]], None] | None = None,
+        ) -> None:
+            self._data = data
+            self._on_setitem = on_setitem
+            self._on_pop = on_pop
+
+        def __getitem__(self, key: str) -> Any:
+            return self._data[key]
+
+        def __setitem__(self, key: str, value: Any) -> None:
+            self._data[key] = value
+            if self._on_setitem is not None:
+                self._on_setitem(key, value, self._data)
+
+        def __delitem__(self, key: str) -> None:
+            del self._data[key]
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def pop(self, key: str, *args: Any) -> Any:
+            if self._on_pop is not None:
+                self._on_pop(key, self._data)
+            return self._data.pop(key, *args)
+
+    async def _run_raw_scope(
+        app: Any,
+        scope: MutableMapping[str, Any],
+        body: bytes = b"",
+    ) -> tuple[int, bytes]:
+        sent = False
+        dc = asyncio.Event()
+
+        async def _recv() -> dict[str, Any]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await dc.wait()
+            return {"type": "http.disconnect"}
+
+        st = 0
+        chunks: list[bytes] = []
+
+        async def _send(msg: MutableMapping[str, Any]) -> None:
+            nonlocal st
+            if msg["type"] == "http.response.start":
+                st = int(msg["status"])
+            elif msg["type"] == "http.response.body":
+                c = msg.get("body", b"")
+                if c:
+                    chunks.append(bytes(c))
+
+        await app(scope, _recv, _send)
+        return st, b"".join(chunks)
+
+    def _base_scope_dict(
+        path: str,
+        *,
+        method: str = "GET",
+        headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": list(headers) if headers is not None else [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+    async def _scenario() -> None:
+        # --- Finding 1A: json.loads mutates Request.headers; stacks must be materialized ---
+        app1 = FastAPI()
+
+        @app1.post("/p1")
+        async def _ep_p1(
+            payload: _ItemIn, x_hdr: str = Header(default="d")
+        ) -> dict[str, str]:
+            return {"name": payload.name, "x": x_hdr}
+
+        body1 = b'{"name":"a","count":1}'
+        hdrs1 = [(b"content-type", b"application/json"), (b"x-hdr", b"ok")]
+        assert (await _run_asgi(app1, "/p1", method="POST", headers=hdrs1, body=body1))[
+            0
+        ] == 200
+
+        seen_stacks_1a: list[bool] = []
+        orig_req_headers_fget = Request.headers.fget
+        assert orig_req_headers_fget is not None
+        orig_json_loads = json.loads
+
+        def _spy_headers_prop(self: Request) -> Any:
+            seen_stacks_1a.append(
+                "fastapi_middleware_astack" in self.scope
+                and "fastapi_inner_astack" in self.scope
+                and "fastapi_function_astack" in self.scope
+            )
+            return orig_req_headers_fget(self)
+
+        with monkeypatch.context() as mp:
+
+            def _patching_loads(s: Any, *a: Any, **kw: Any) -> Any:
+                mp.setattr(Request, "headers", property(_spy_headers_prop))
+                return orig_json_loads(s, *a, **kw)
+
+            mp.setattr(json, "loads", _patching_loads)
+            st1a, _, b1a = await _run_asgi(
+                app1, "/p1", method="POST", headers=hdrs1, body=body1
+            )
+            assert st1a == 200 and b1a == b'{"name":"a","x":"ok"}'
+            assert seen_stacks_1a and all(seen_stacks_1a)
+
+        # --- Finding 1B: bytes subclass header value mutating Request.headers ---
+        seen_stacks_1b: list[bool] = []
+
+        def _spy_headers_prop_1b(self: Request) -> Any:
+            seen_stacks_1b.append(
+                "fastapi_middleware_astack" in self.scope
+                and "fastapi_inner_astack" in self.scope
+                and "fastapi_function_astack" in self.scope
+            )
+            return orig_req_headers_fget(self)
+
+        with monkeypatch.context() as mp:
+
+            class _MutatingBytes(bytes):
+                def decode(
+                    self, encoding: str = "utf-8", errors: str = "strict"
+                ) -> str:
+                    mp.setattr(Request, "headers", property(_spy_headers_prop_1b))
+                    return super().decode(encoding, errors)
+
+            evil_hdrs: list[tuple[bytes, bytes]] = [
+                (b"content-type", _MutatingBytes(b"application/json")),
+                (b"x-hdr", b"evil"),
+            ]
+            st1b, _, b1b = await _run_asgi(
+                app1, "/p1", method="POST", headers=evil_hdrs, body=body1
+            )
+            assert st1b == 200 and b1b == b'{"name":"a","x":"evil"}'
+            assert seen_stacks_1b and all(seen_stacks_1b)
+
+        # --- Finding 2: Custom MutableMapping scope mutating exc handlers & __aenter__ during routing ---
+        class _BoomError(Exception):
+            pass
+
+        app2 = FastAPI()
+
+        @app2.get("/boom2")
+        async def _ep_boom2() -> dict[str, str]:
+            raise _BoomError("boom")
+
+        @app2.get("/ok2")
+        async def _ep_ok2() -> dict[str, int]:
+            return {"v": 2}
+
+        # Warm routes
+        assert (await _run_asgi(app2, "/ok2"))[0] == 200
+
+        custom_handler_called = False
+
+        async def _custom_boom_handler(req: Request, exc: _BoomError) -> Any:
+            nonlocal custom_handler_called
+            custom_handler_called = True
+            return routing_mod.JSONResponse({"handled": "custom"}, status_code=418)
+
+        def _swap_exc_on_route(key: str, _val: Any, data: dict[str, Any]) -> None:
+            if key == "route":
+                orig_eh, orig_sh = data["starlette.exception_handlers"]
+                new_eh = dict(orig_eh)
+                new_eh[_BoomError] = _custom_boom_handler
+                data["starlette.exception_handlers"] = (new_eh, orig_sh)
+
+        scope2a = _HookedScope(
+            _base_scope_dict("/boom2"), on_setitem=_swap_exc_on_route
+        )
+        st2a, b2a = await _run_raw_scope(app2, scope2a)
+        assert st2a == 418 and b2a == b'{"handled":"custom"}' and custom_handler_called
+
+        aenter_calls = 0
+        orig_aenter = AsyncExitStack.__aenter__
+
+        async def _spy_aenter(self: AsyncExitStack) -> AsyncExitStack:
+            nonlocal aenter_calls
+            aenter_calls += 1
+            return await orig_aenter(self)
+
+        with monkeypatch.context() as mp:
+
+            def _patch_aenter_on_route(
+                key: str, _val: Any, _data: dict[str, Any]
+            ) -> None:
+                if key == "route":
+                    mp.setattr(AsyncExitStack, "__aenter__", _spy_aenter)
+
+            scope2b = _HookedScope(
+                _base_scope_dict("/ok2"), on_setitem=_patch_aenter_on_route
+            )
+            st2b, b2b = await _run_raw_scope(app2, scope2b)
+            assert st2b == 200 and b2b == b'{"v":2}' and aenter_calls >= 1
+
+        # --- Finding 3A: MutableMapping scope mutating Request.body on fastapi_inner_astack set ---
+        app3a = FastAPI()
+
+        async def _req_gen_3a() -> AsyncIterator[str]:
+            yield "g3"
+
+        @app3a.post("/p3a")
+        async def _ep_p3a(
+            payload: _ItemIn, g: str = Depends(_req_gen_3a)
+        ) -> dict[str, str]:
+            return {"name": payload.name, "g": g}
+
+        assert (
+            await _run_asgi(app3a, "/p3a", method="POST", headers=hdrs1, body=body1)
+        )[0] == 200
+
+        body_spy_calls = 0
+        orig_req_body = Request.body
+
+        async def _spy_req_body(self: Request) -> bytes:
+            nonlocal body_spy_calls
+            body_spy_calls += 1
+            return await orig_req_body(self)
+
+        with monkeypatch.context() as mp:
+
+            def _patch_body_on_inner(
+                key: str, _val: Any, _data: dict[str, Any]
+            ) -> None:
+                if key == "fastapi_inner_astack":
+                    mp.setattr(Request, "body", _spy_req_body)
+
+            scope3a = _HookedScope(
+                _base_scope_dict("/p3a", method="POST", headers=hdrs1),
+                on_setitem=_patch_body_on_inner,
+            )
+            st3a, b3a = await _run_raw_scope(app3a, scope3a, body=body1)
+            assert st3a == 200 and b3a == b'{"name":"a","g":"g3"}'
+            assert body_spy_calls >= 1
+
+        # --- Finding 3B: MutableMapping scope mutating StreamingResponse.stream_response on pop ---
+        app3b = FastAPI()
+
+        @app3b.get("/s3b", response_class=StreamingResponse)
+        async def _ep_s3b() -> AsyncIterator[bytes]:
+            yield b"s3b-data"
+
+        assert (await _run_asgi(app3b, "/s3b"))[0] == 200
+
+        sr_spy_calls = 0
+        orig_sr_stream = StreamingResponse.stream_response
+
+        async def _spy_sr_stream(self: StreamingResponse, send: Any) -> None:
+            nonlocal sr_spy_calls
+            sr_spy_calls += 1
+            await orig_sr_stream(self, send)
+
+        with monkeypatch.context() as mp:
+
+            def _patch_sr_on_pop(key: str, _data: dict[str, Any]) -> None:
+                if key == "fastapi_function_astack":
+                    mp.setattr(StreamingResponse, "stream_response", _spy_sr_stream)
+
+            scope3b = _HookedScope(_base_scope_dict("/s3b"), on_pop=_patch_sr_on_pop)
+            st3b, b3b = await _run_raw_scope(app3b, scope3b)
+            assert st3b == 200 and b3b == b"s3b-data" and sr_spy_calls == 1
 
     asyncio.run(_scenario())

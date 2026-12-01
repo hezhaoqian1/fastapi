@@ -1630,24 +1630,37 @@ class FastAPI(Starlette):
                                         is _DEFAULT_ASYNC_EXIT_STACK_INIT
                                     ):
                                         started_box = [False]
+                                        trusted_direct = (
+                                            type(scope) is dict
+                                            and "fastapi.telemetry" not in scope
+                                        )
+                                        direct_exc_tuple = (
+                                            exc_handlers_tuple
+                                            if trusted_direct
+                                            else None
+                                        )
                                         try:
                                             if fused_app.is_streaming_endpoint:
                                                 await fused_app._call_streaming_from_fastapi(
                                                     scope,
                                                     receive,
                                                     send,
-                                                    manage_mw_astack=True,
-                                                    mw_context_name=context_name,
-                                                    started_box=started_box,
+                                                    True,
+                                                    context_name,
+                                                    started_box,
+                                                    trusted_direct,
+                                                    direct_exc_tuple,
                                                 )
                                             else:
                                                 await fused_app._call_from_fastapi(
                                                     scope,
                                                     receive,
                                                     send,
-                                                    manage_mw_astack=True,
-                                                    mw_context_name=context_name,
-                                                    started_box=started_box,
+                                                    True,
+                                                    context_name,
+                                                    started_box,
+                                                    trusted_direct,
+                                                    direct_exc_tuple,
                                                 )
                                         except Exception as exc:
                                             exc_sender = _StartedSend(send)

@@ -130,6 +130,9 @@ from fastapi.security.utils import (
     _CAN_FAST_HEADERS,
     _CAN_FAST_QUERY_PARAMS,
     _DEFAULT_HEADERS,
+    _DEFAULT_HEADERS_GET,
+    _DEFAULT_HEADERS_GETITEM,
+    _DEFAULT_HEADERS_GETLIST,
     _DEFAULT_HEADERS_INIT,
     _DEFAULT_HTTP_CONN_COOKIES,
     _DEFAULT_HTTP_CONN_HEADERS,
@@ -220,7 +223,13 @@ _DEFAULT_ASYNC_EXIT_STACK_INIT: Any = _DEFAULT_ASYNC_EXIT_STACK.__init__
 _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK: Any = (
     _DEFAULT_ASYNC_EXIT_STACK.push_async_callback
 )
+_DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_EXIT: Any = (
+    _DEFAULT_ASYNC_EXIT_STACK.push_async_exit
+)
 _CONTENT_TYPE_HEADER_BYTES = b"content-type"
+_CONTENT_LENGTH_BYTES: tuple[bytes, ...] = tuple(
+    str(i).encode("ascii") for i in range(4096)
+)
 
 
 def _probe_fast_create_request() -> bool:
@@ -4919,28 +4928,28 @@ def get_request_handler(
                         if cached_plan.is_sync_only:
                             if root_pos_call_fn is not None:
                                 pos_or_solved = _execute_compiled_plan_sync(
-                                    plan=cached_plan,
-                                    request=request,
-                                    body=body,
-                                    background_tasks=None,
-                                    response=None,
-                                    overrides=overrides,
-                                    dependency_overrides_provider=dependency_overrides_provider,
-                                    embed_body_fields=embed_body_fields,
-                                    need_dependency_cache=False,
-                                    want_pos_args=True,
+                                    cached_plan,
+                                    request,
+                                    body,
+                                    None,
+                                    None,
+                                    overrides,
+                                    dependency_overrides_provider,
+                                    embed_body_fields,
+                                    False,
+                                    True,
                                 )
                             else:
                                 solved_result = _execute_compiled_plan_sync(
-                                    plan=cached_plan,
-                                    request=request,
-                                    body=body,
-                                    background_tasks=None,
-                                    response=None,
-                                    overrides=overrides,
-                                    dependency_overrides_provider=dependency_overrides_provider,
-                                    embed_body_fields=embed_body_fields,
-                                    need_dependency_cache=False,
+                                    cached_plan,
+                                    request,
+                                    body,
+                                    None,
+                                    None,
+                                    overrides,
+                                    dependency_overrides_provider,
+                                    embed_body_fields,
+                                    False,
                                 )
                             if solved_result is None and pos_or_solved is None:
                                 overrides = (
@@ -4963,36 +4972,36 @@ def get_request_handler(
                                 ):
                                     if root_pos_call_fn is not None:
                                         pos_or_solved = await _execute_compiled_plan(
-                                            plan=cached_plan,
-                                            dependant=dependant,
-                                            request=request,
-                                            body=body,
-                                            background_tasks=None,
-                                            response=None,
-                                            overrides=overrides,
-                                            dependency_overrides_provider=dependency_overrides_provider,
-                                            request_astack=async_exit_stack,
-                                            function_astack=function_astack,
-                                            embed_body_fields=embed_body_fields,
-                                            uses_scopes_cache=None,
-                                            need_dependency_cache=False,
-                                            want_pos_args=True,
+                                            cached_plan,
+                                            dependant,
+                                            request,
+                                            body,
+                                            None,
+                                            None,
+                                            overrides,
+                                            dependency_overrides_provider,
+                                            async_exit_stack,
+                                            function_astack,
+                                            embed_body_fields,
+                                            None,
+                                            False,
+                                            True,
                                         )
                                     else:
                                         solved_result = await _execute_compiled_plan(
-                                            plan=cached_plan,
-                                            dependant=dependant,
-                                            request=request,
-                                            body=body,
-                                            background_tasks=None,
-                                            response=None,
-                                            overrides=overrides,
-                                            dependency_overrides_provider=dependency_overrides_provider,
-                                            request_astack=async_exit_stack,
-                                            function_astack=function_astack,
-                                            embed_body_fields=embed_body_fields,
-                                            uses_scopes_cache=None,
-                                            need_dependency_cache=False,
+                                            cached_plan,
+                                            dependant,
+                                            request,
+                                            body,
+                                            None,
+                                            None,
+                                            overrides,
+                                            dependency_overrides_provider,
+                                            async_exit_stack,
+                                            function_astack,
+                                            embed_body_fields,
+                                            None,
+                                            False,
                                         )
                                 else:
                                     solved_result = await solve_dependencies(
@@ -5006,36 +5015,36 @@ def get_request_handler(
                         else:
                             if root_pos_call_fn is not None:
                                 pos_or_solved = await _execute_compiled_plan(
-                                    plan=cached_plan,
-                                    dependant=dependant,
-                                    request=request,
-                                    body=body,
-                                    background_tasks=None,
-                                    response=None,
-                                    overrides=overrides,
-                                    dependency_overrides_provider=dependency_overrides_provider,
-                                    request_astack=async_exit_stack,
-                                    function_astack=function_astack,
-                                    embed_body_fields=embed_body_fields,
-                                    uses_scopes_cache=None,
-                                    need_dependency_cache=False,
-                                    want_pos_args=True,
+                                    cached_plan,
+                                    dependant,
+                                    request,
+                                    body,
+                                    None,
+                                    None,
+                                    overrides,
+                                    dependency_overrides_provider,
+                                    async_exit_stack,
+                                    function_astack,
+                                    embed_body_fields,
+                                    None,
+                                    False,
+                                    True,
                                 )
                             else:
                                 solved_result = await _execute_compiled_plan(
-                                    plan=cached_plan,
-                                    dependant=dependant,
-                                    request=request,
-                                    body=body,
-                                    background_tasks=None,
-                                    response=None,
-                                    overrides=overrides,
-                                    dependency_overrides_provider=dependency_overrides_provider,
-                                    request_astack=async_exit_stack,
-                                    function_astack=function_astack,
-                                    embed_body_fields=embed_body_fields,
-                                    uses_scopes_cache=None,
-                                    need_dependency_cache=False,
+                                    cached_plan,
+                                    dependant,
+                                    request,
+                                    body,
+                                    None,
+                                    None,
+                                    overrides,
+                                    dependency_overrides_provider,
+                                    async_exit_stack,
+                                    function_astack,
+                                    embed_body_fields,
+                                    None,
+                                    False,
                                 )
                     else:
                         solved_result = await solve_dependencies(
@@ -5997,10 +6006,13 @@ def get_request_handler(
                         fast_resp.status_code = dep_fast_status
                         fast_resp.background = solved_bg
                         fast_resp.body = fast_json_bytes
+                        n_fjb = len(fast_json_bytes)
                         fast_resp_headers: list[tuple[bytes, bytes]] = [
                             (
                                 b"content-length",
-                                str(len(fast_json_bytes)).encode("latin-1"),
+                                _CONTENT_LENGTH_BYTES[n_fjb]
+                                if n_fjb < 4096
+                                else str(n_fjb).encode("latin-1"),
                             ),
                             (b"content-type", b"application/json"),
                         ]
@@ -6026,10 +6038,13 @@ def get_request_handler(
                         fast_plain.media_type = "application/json"
                         fast_plain.background = solved_bg
                         fast_plain.body = content
+                        n_cb = len(content)
                         fast_plain_headers: list[tuple[bytes, bytes]] = [
                             (
                                 b"content-length",
-                                str(len(content)).encode("latin-1"),
+                                _CONTENT_LENGTH_BYTES[n_cb]
+                                if n_cb < 4096
+                                else str(n_cb).encode("latin-1"),
                             ),
                             (b"content-type", b"application/json"),
                         ]
@@ -7583,31 +7598,43 @@ class _FusedAPIRouteApp:
         scope: Scope,
         receive: Receive,
         send: Send,
-        *,
-        manage_mw_astack: bool,
-        mw_context_name: str,
-        started_box: list[bool] | None,
+        manage_mw_astack: bool = False,
+        mw_context_name: str = "fastapi_middleware_astack",
+        started_box: list[bool] | None = None,
+        trusted_from_fastapi: bool = False,
+        exc_handlers_tuple: tuple[Any, Any] | None = None,
     ) -> None:
         lookup_exc_handler = _DEFAULT_LOOKUP_EXCEPTION_HANDLER
-        if not (
-            _CAN_FAST_REQUEST_RESPONSE
-            and lookup_exc_handler is not None
-            and wrap_app_handling_exceptions is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
-            and _STARLETTE_EXC_HANDLER_NS.get("HTTPException") is HTTPException
-            and _STARLETTE_EXC_HANDLER_NS.get(
-                "_lookup_exception_handler", _SCOPE_MISSING
+        try:
+            fast_entry_ok = (
+                _CAN_FAST_REQUEST_RESPONSE
+                and lookup_exc_handler is not None
+                and wrap_app_handling_exceptions
+                is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
+                and _STARLETTE_EXC_HANDLER_NS["HTTPException"] is HTTPException
+                and _STARLETTE_EXC_HANDLER_NS["_lookup_exception_handler"]
+                is lookup_exc_handler
+                and _STARLETTE_EXC_HANDLER_NS["is_async_callable"] is is_async_callable
+                and _STARLETTE_EXC_HANDLER_NS["run_in_threadpool"] is run_in_threadpool
+                and _CAN_FAST_EXIT_EMPTY_ASTACK
+                and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                and (
+                    trusted_from_fastapi
+                    or (
+                        _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+                        and _DEFAULT_ASYNC_EXIT_STACK.__init__
+                        is _DEFAULT_ASYNC_EXIT_STACK_INIT
+                        and _DEFAULT_ASYNC_EXIT_STACK.__aenter__
+                        is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+                        and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                        is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                        and scope["type"] == "http"
+                    )
+                )
             )
-            is lookup_exc_handler
-            and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable") is is_async_callable
-            and _STARLETTE_EXC_HANDLER_NS.get("run_in_threadpool") is run_in_threadpool
-            and _CAN_FAST_EXIT_EMPTY_ASTACK
-            and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
-            and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
-            and _DEFAULT_ASYNC_EXIT_STACK.__init__ is _DEFAULT_ASYNC_EXIT_STACK_INIT
-            and _DEFAULT_ASYNC_EXIT_STACK.__aenter__ is _DEFAULT_ASYNC_EXIT_STACK_AENTER
-            and _DEFAULT_ASYNC_EXIT_STACK.__aexit__ is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
-            and scope["type"] == "http"
-        ):
+        except KeyError:
+            fast_entry_ok = False
+        if lookup_exc_handler is None or not fast_entry_ok:
             await self._call_fallback(
                 scope,
                 receive,
@@ -7618,10 +7645,15 @@ class _FusedAPIRouteApp:
             )
             return
 
-        try:
-            exception_handlers, status_handlers = scope["starlette.exception_handlers"]
-        except KeyError:
-            exception_handlers, status_handlers = None, None
+        if exc_handlers_tuple is not None:
+            exception_handlers, status_handlers = exc_handlers_tuple
+        else:
+            try:
+                exception_handlers, status_handlers = scope[
+                    "starlette.exception_handlers"
+                ]
+            except KeyError:
+                exception_handlers, status_handlers = None, None
 
         previous_mw_astack = (
             scope.get(mw_context_name, _SCOPE_MISSING)
@@ -7669,6 +7701,7 @@ class _FusedAPIRouteApp:
         need_all_stacks = (
             not can_use_fused_plan
             or cached_plan is None
+            or type(scope) is not dict
             or cached_plan.exposes_connection_to_user
             or previous_mw_astack is not _SCOPE_MISSING
             or previous_inner_astack is not _SCOPE_MISSING
@@ -7721,6 +7754,7 @@ class _FusedAPIRouteApp:
                     try:
                         response: Any = _SCOPE_MISSING
                         has_fast_stream = False
+                        stream_toctou_dirty = False
                         stream_status: int = 200
                         stream_headers: list[tuple[bytes, bytes]] = []
                         stream_content: Any = None
@@ -7778,29 +7812,33 @@ class _FusedAPIRouteApp:
                                                 )
                                             if cached_plan.is_sync_only:
                                                 if root_pos_call_fn is not None:
-                                                    pos_or_solved = _execute_compiled_plan_sync(
-                                                        plan=cached_plan,
-                                                        request=request,
-                                                        body=Undefined,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        embed_body_fields=embed_body_fields,
-                                                        need_dependency_cache=False,
-                                                        want_pos_args=True,
+                                                    pos_or_solved = (
+                                                        _execute_compiled_plan_sync(
+                                                            cached_plan,
+                                                            request,
+                                                            Undefined,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            embed_body_fields,
+                                                            False,
+                                                            True,
+                                                        )
                                                     )
                                                 else:
-                                                    solved_result = _execute_compiled_plan_sync(
-                                                        plan=cached_plan,
-                                                        request=request,
-                                                        body=Undefined,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        embed_body_fields=embed_body_fields,
-                                                        need_dependency_cache=False,
+                                                    solved_result = (
+                                                        _execute_compiled_plan_sync(
+                                                            cached_plan,
+                                                            request,
+                                                            Undefined,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            embed_body_fields,
+                                                            False,
+                                                        )
                                                     )
                                                 if (
                                                     solved_result is None
@@ -7837,52 +7875,49 @@ class _FusedAPIRouteApp:
                                                             ]
                                                         if root_pos_call_fn is not None:
                                                             pos_or_solved = await _execute_compiled_plan(
-                                                                plan=cached_plan,
-                                                                dependant=dependant,
-                                                                request=request,
-                                                                body=Undefined,
-                                                                background_tasks=None,
-                                                                response=None,
-                                                                overrides=overrides,
-                                                                dependency_overrides_provider=dep_overrides_provider,
-                                                                request_astack=request_stack,
-                                                                function_astack=function_stack,
-                                                                embed_body_fields=embed_body_fields,
-                                                                uses_scopes_cache=None,
-                                                                need_dependency_cache=False,
-                                                                want_pos_args=True,
-                                                                lazy_stacks_box=lazy_stacks_box,
-                                                                lazy_mw_context_name=(
-                                                                    mw_context_name
-                                                                    if manage_mw_astack
-                                                                    else None
-                                                                ),
-                                                                lazy_started_box=active_started_box,
-                                                                lazy_body_no_headers=False,
+                                                                cached_plan,
+                                                                dependant,
+                                                                request,
+                                                                Undefined,
+                                                                None,
+                                                                None,
+                                                                overrides,
+                                                                dep_overrides_provider,
+                                                                request_stack,
+                                                                function_stack,
+                                                                embed_body_fields,
+                                                                None,
+                                                                False,
+                                                                True,
+                                                                lazy_stacks_box,
+                                                                mw_context_name
+                                                                if manage_mw_astack
+                                                                else None,
+                                                                active_started_box,
+                                                                False,
                                                             )
                                                         else:
                                                             solved_result = await _execute_compiled_plan(
-                                                                plan=cached_plan,
-                                                                dependant=dependant,
-                                                                request=request,
-                                                                body=Undefined,
-                                                                background_tasks=None,
-                                                                response=None,
-                                                                overrides=overrides,
-                                                                dependency_overrides_provider=dep_overrides_provider,
-                                                                request_astack=request_stack,
-                                                                function_astack=function_stack,
-                                                                embed_body_fields=embed_body_fields,
-                                                                uses_scopes_cache=None,
-                                                                need_dependency_cache=False,
-                                                                lazy_stacks_box=lazy_stacks_box,
-                                                                lazy_mw_context_name=(
-                                                                    mw_context_name
-                                                                    if manage_mw_astack
-                                                                    else None
-                                                                ),
-                                                                lazy_started_box=active_started_box,
-                                                                lazy_body_no_headers=False,
+                                                                cached_plan,
+                                                                dependant,
+                                                                request,
+                                                                Undefined,
+                                                                None,
+                                                                None,
+                                                                overrides,
+                                                                dep_overrides_provider,
+                                                                request_stack,
+                                                                function_stack,
+                                                                embed_body_fields,
+                                                                None,
+                                                                False,
+                                                                False,
+                                                                lazy_stacks_box,
+                                                                mw_context_name
+                                                                if manage_mw_astack
+                                                                else None,
+                                                                active_started_box,
+                                                                False,
                                                             )
                                                     else:
                                                         if not need_all_stacks:
@@ -7922,53 +7957,54 @@ class _FusedAPIRouteApp:
                                                         function_stack,
                                                     ]
                                                 if root_pos_call_fn is not None:
-                                                    pos_or_solved = await _execute_compiled_plan(
-                                                        plan=cached_plan,
-                                                        dependant=dependant,
-                                                        request=request,
-                                                        body=Undefined,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        request_astack=request_stack,
-                                                        function_astack=function_stack,
-                                                        embed_body_fields=embed_body_fields,
-                                                        uses_scopes_cache=None,
-                                                        need_dependency_cache=False,
-                                                        want_pos_args=True,
-                                                        lazy_stacks_box=lazy_stacks_box,
-                                                        lazy_mw_context_name=(
+                                                    pos_or_solved = (
+                                                        await _execute_compiled_plan(
+                                                            cached_plan,
+                                                            dependant,
+                                                            request,
+                                                            Undefined,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            request_stack,
+                                                            function_stack,
+                                                            embed_body_fields,
+                                                            None,
+                                                            False,
+                                                            True,
+                                                            lazy_stacks_box,
                                                             mw_context_name
                                                             if manage_mw_astack
-                                                            else None
-                                                        ),
-                                                        lazy_started_box=active_started_box,
-                                                        lazy_body_no_headers=False,
+                                                            else None,
+                                                            active_started_box,
+                                                            False,
+                                                        )
                                                     )
                                                 else:
-                                                    solved_result = await _execute_compiled_plan(
-                                                        plan=cached_plan,
-                                                        dependant=dependant,
-                                                        request=request,
-                                                        body=Undefined,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        request_astack=request_stack,
-                                                        function_astack=function_stack,
-                                                        embed_body_fields=embed_body_fields,
-                                                        uses_scopes_cache=None,
-                                                        need_dependency_cache=False,
-                                                        lazy_stacks_box=lazy_stacks_box,
-                                                        lazy_mw_context_name=(
+                                                    solved_result = (
+                                                        await _execute_compiled_plan(
+                                                            cached_plan,
+                                                            dependant,
+                                                            request,
+                                                            Undefined,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            request_stack,
+                                                            function_stack,
+                                                            embed_body_fields,
+                                                            None,
+                                                            False,
+                                                            False,
+                                                            lazy_stacks_box,
                                                             mw_context_name
                                                             if manage_mw_astack
-                                                            else None
-                                                        ),
-                                                        lazy_started_box=active_started_box,
-                                                        lazy_body_no_headers=False,
+                                                            else None,
+                                                            active_started_box,
+                                                            False,
+                                                        )
                                                     )
                                     else:
                                         assert request is not None
@@ -8076,6 +8112,28 @@ class _FusedAPIRouteApp:
                                             stream_gen = dependant.call(**solved_values)
                                         else:
                                             stream_gen = dependant.call()
+
+                                    if (
+                                        type(scope) is not dict
+                                        or (
+                                            type(stream_gen)
+                                            is not types.AsyncGeneratorType
+                                            and type(stream_gen)
+                                            is not types.GeneratorType
+                                        )
+                                        or AsyncExitStack.push_async_callback
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+                                        or _DEFAULT_ASYNC_EXIT_STACK.push_async_callback
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+                                        or "push_async_callback"
+                                        in request_stack.__dict__
+                                        or AsyncExitStack.push_async_exit
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_EXIT
+                                        or _DEFAULT_ASYNC_EXIT_STACK.push_async_exit
+                                        is not _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_EXIT
+                                        or "push_async_exit" in request_stack.__dict__
+                                    ):
+                                        stream_toctou_dirty = True
 
                                     dep_raw_headers: (
                                         list[tuple[bytes, bytes]] | None
@@ -8510,6 +8568,7 @@ class _FusedAPIRouteApp:
                                     except KeyError:
                                         fn_has_callbacks = True
                                     if fn_has_callbacks:
+                                        stream_toctou_dirty = True
                                         if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
                                             function_stack,
                                             type(exc),
@@ -8533,11 +8592,13 @@ class _FusedAPIRouteApp:
                                             "_exit_callbacks"
                                         ]
                                     except KeyError:
+                                        stream_toctou_dirty = True
                                         await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
                                             function_stack, None, None, None
                                         )
                                     else:
                                         if fn_callbacks:
+                                            stream_toctou_dirty = True
                                             await _exit_astack_normal_nonempty(
                                                 function_stack, fn_callbacks
                                             )
@@ -8555,35 +8616,37 @@ class _FusedAPIRouteApp:
 
                         if has_fast_stream:
                             if (
-                                _CAN_FAST_STREAMING_RESPONSE_CALL
-                                and _DEFAULT_STREAMING_RESPONSE.__call__
-                                is _DEFAULT_STREAMING_RESPONSE_CALL
-                                and _DEFAULT_STREAMING_RESPONSE.stream_response
-                                is _DEFAULT_STREAMING_RESPONSE_STREAM
-                                and _DEFAULT_STREAMING_RESPONSE.listen_for_disconnect
-                                is _DEFAULT_STREAMING_RESPONSE_LISTEN
-                                and _DEFAULT_STREAMING_RESPONSE.charset == "utf-8"
-                                and _STARLETTE_RESPONSES_NS.get(
-                                    "create_collapsing_task_group"
+                                not stream_toctou_dirty
+                                or (
+                                    _CAN_FAST_STREAMING_RESPONSE_CALL
+                                    and _DEFAULT_STREAMING_RESPONSE.__call__
+                                    is _DEFAULT_STREAMING_RESPONSE_CALL
+                                    and _DEFAULT_STREAMING_RESPONSE.stream_response
+                                    is _DEFAULT_STREAMING_RESPONSE_STREAM
+                                    and _DEFAULT_STREAMING_RESPONSE.listen_for_disconnect
+                                    is _DEFAULT_STREAMING_RESPONSE_LISTEN
+                                    and _DEFAULT_STREAMING_RESPONSE.charset == "utf-8"
+                                    and _STARLETTE_RESPONSES_NS.get(
+                                        "create_collapsing_task_group"
+                                    )
+                                    is _DEFAULT_CREATE_COLLAPSING_TG
+                                    and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
+                                    is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
+                                    and anyio.create_task_group
+                                    is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+                                    and _STARLETTE_UTILS_NS.get("anyio") is anyio
                                 )
-                                is _DEFAULT_CREATE_COLLAPSING_TG
-                                and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
-                                is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
-                                and anyio.create_task_group
-                                is _DEFAULT_ANYIO_CREATE_TASK_GROUP
-                                and _STARLETTE_UTILS_NS.get("anyio") is anyio
-                                and await _fast_stream_response_http_parts(
-                                    stream_status,
-                                    stream_headers,
-                                    stream_content,
-                                    "utf-8",
-                                    stream_bg,
-                                    scope,
-                                    receive,
-                                    send,
-                                    active_started_box,
-                                    request_stack,
-                                )
+                            ) and await _fast_stream_response_http_parts(
+                                stream_status,
+                                stream_headers,
+                                stream_content,
+                                "utf-8",
+                                stream_bg,
+                                scope,
+                                receive,
+                                send,
+                                active_started_box,
+                                request_stack,
                             ):
                                 if (
                                     inline_cb_entry is not None
@@ -8865,23 +8928,9 @@ class _FusedAPIRouteApp:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if self.is_streaming_endpoint:
-            await self._call_streaming_from_fastapi(
-                scope,
-                receive,
-                send,
-                manage_mw_astack=False,
-                mw_context_name="fastapi_middleware_astack",
-                started_box=None,
-            )
+            await self._call_streaming_from_fastapi(scope, receive, send)
         else:
-            await self._call_from_fastapi(
-                scope,
-                receive,
-                send,
-                manage_mw_astack=False,
-                mw_context_name="fastapi_middleware_astack",
-                started_box=None,
-            )
+            await self._call_from_fastapi(scope, receive, send)
 
     async def _call_fallback(
         self,
@@ -9333,8 +9382,14 @@ class _FusedAPIRouteApp:
             fast_json_bytes = _encode_http_json_bytes_with_markers(content)
 
         if fast_json_bytes is not None:
+            n_fjb_s = len(fast_json_bytes)
             fast_resp_headers: list[tuple[bytes, bytes]] = [
-                (b"content-length", str(len(fast_json_bytes)).encode("latin-1")),
+                (
+                    b"content-length",
+                    _CONTENT_LENGTH_BYTES[n_fjb_s]
+                    if n_fjb_s < 4096
+                    else str(n_fjb_s).encode("latin-1"),
+                ),
                 (b"content-type", b"application/json"),
             ]
             if dep_raw_headers:
@@ -9380,8 +9435,14 @@ class _FusedAPIRouteApp:
                 )
             )
         ):
+            n_cb_s = len(content)
             fast_plain_headers: list[tuple[bytes, bytes]] = [
-                (b"content-length", str(len(content)).encode("latin-1")),
+                (
+                    b"content-length",
+                    _CONTENT_LENGTH_BYTES[n_cb_s]
+                    if n_cb_s < 4096
+                    else str(n_cb_s).encode("latin-1"),
+                ),
                 (b"content-type", b"application/json"),
             ]
             if dep_raw_headers:
@@ -9493,31 +9554,43 @@ class _FusedAPIRouteApp:
         scope: Scope,
         receive: Receive,
         send: Send,
-        *,
-        manage_mw_astack: bool,
-        mw_context_name: str,
-        started_box: list[bool] | None,
+        manage_mw_astack: bool = False,
+        mw_context_name: str = "fastapi_middleware_astack",
+        started_box: list[bool] | None = None,
+        trusted_from_fastapi: bool = False,
+        exc_handlers_tuple: tuple[Any, Any] | None = None,
     ) -> None:
         lookup_exc_handler = _DEFAULT_LOOKUP_EXCEPTION_HANDLER
-        if not (
-            _CAN_FAST_REQUEST_RESPONSE
-            and lookup_exc_handler is not None
-            and wrap_app_handling_exceptions is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
-            and _STARLETTE_EXC_HANDLER_NS.get("HTTPException") is HTTPException
-            and _STARLETTE_EXC_HANDLER_NS.get(
-                "_lookup_exception_handler", _SCOPE_MISSING
+        try:
+            fast_entry_ok = (
+                _CAN_FAST_REQUEST_RESPONSE
+                and lookup_exc_handler is not None
+                and wrap_app_handling_exceptions
+                is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
+                and _STARLETTE_EXC_HANDLER_NS["HTTPException"] is HTTPException
+                and _STARLETTE_EXC_HANDLER_NS["_lookup_exception_handler"]
+                is lookup_exc_handler
+                and _STARLETTE_EXC_HANDLER_NS["is_async_callable"] is is_async_callable
+                and _STARLETTE_EXC_HANDLER_NS["run_in_threadpool"] is run_in_threadpool
+                and _CAN_FAST_EXIT_EMPTY_ASTACK
+                and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                and (
+                    trusted_from_fastapi
+                    or (
+                        _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+                        and _DEFAULT_ASYNC_EXIT_STACK.__init__
+                        is _DEFAULT_ASYNC_EXIT_STACK_INIT
+                        and _DEFAULT_ASYNC_EXIT_STACK.__aenter__
+                        is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+                        and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                        is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                        and scope["type"] == "http"
+                    )
+                )
             )
-            is lookup_exc_handler
-            and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable") is is_async_callable
-            and _STARLETTE_EXC_HANDLER_NS.get("run_in_threadpool") is run_in_threadpool
-            and _CAN_FAST_EXIT_EMPTY_ASTACK
-            and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
-            and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
-            and _DEFAULT_ASYNC_EXIT_STACK.__init__ is _DEFAULT_ASYNC_EXIT_STACK_INIT
-            and _DEFAULT_ASYNC_EXIT_STACK.__aenter__ is _DEFAULT_ASYNC_EXIT_STACK_AENTER
-            and _DEFAULT_ASYNC_EXIT_STACK.__aexit__ is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
-            and scope["type"] == "http"
-        ):
+        except KeyError:
+            fast_entry_ok = False
+        if lookup_exc_handler is None or not fast_entry_ok:
             await self._call_fallback(
                 scope,
                 receive,
@@ -9528,10 +9601,15 @@ class _FusedAPIRouteApp:
             )
             return
 
-        try:
-            exception_handlers, status_handlers = scope["starlette.exception_handlers"]
-        except KeyError:
-            exception_handlers, status_handlers = None, None
+        if exc_handlers_tuple is not None:
+            exception_handlers, status_handlers = exc_handlers_tuple
+        else:
+            try:
+                exception_handlers, status_handlers = scope[
+                    "starlette.exception_handlers"
+                ]
+            except KeyError:
+                exception_handlers, status_handlers = None, None
 
         previous_mw_astack = (
             scope.get(mw_context_name, _SCOPE_MISSING)
@@ -9578,6 +9656,7 @@ class _FusedAPIRouteApp:
         need_all_stacks = (
             not can_use_fused_plan
             or cached_plan is None
+            or type(scope) is not dict
             or cached_plan.exposes_connection_to_user
             or previous_mw_astack is not _SCOPE_MISSING
             or previous_inner_astack is not _SCOPE_MISSING
@@ -9681,7 +9760,7 @@ class _FusedAPIRouteApp:
                                     if body_field is not None:
                                         assert request is not None
                                         req_dict = request.__dict__
-                                        if (
+                                        if not need_all_stacks or (
                                             _CAN_FAST_READ_REQUEST_BODY
                                             and _CAN_FAST_PARSE_REQUEST_JSON
                                             and type(request) is Request
@@ -9753,17 +9832,118 @@ class _FusedAPIRouteApp:
                                                                 is _DEFAULT_HEADERS
                                                                 and _DEFAULT_HEADERS.__init__
                                                                 is _DEFAULT_HEADERS_INIT
+                                                                and _DEFAULT_HEADERS.__getitem__
+                                                                is _DEFAULT_HEADERS_GETITEM
+                                                                and _DEFAULT_HEADERS.getlist
+                                                                is _DEFAULT_HEADERS_GETLIST
+                                                                and _DEFAULT_HEADERS.get
+                                                                is _DEFAULT_HEADERS_GET
                                                                 and _STARLETTE_REQ_QP_NS.get(
                                                                     "Headers"
                                                                 )
                                                                 is _DEFAULT_HEADERS
                                                             ):
-                                                                ct_val = _get_header_value_fast(
-                                                                    request,
-                                                                    _CONTENT_TYPE_HEADER_BYTES,
-                                                                    "content-type",
-                                                                )
-                                                                body_read_without_headers = True
+                                                                if (
+                                                                    "_headers"
+                                                                    not in req_dict
+                                                                ):
+                                                                    raw_h_ct: Any = (
+                                                                        scope.get(
+                                                                            "headers",
+                                                                            _SCOPE_MISSING,
+                                                                        )
+                                                                        if type(scope)
+                                                                        is dict
+                                                                        else _SCOPE_MISSING
+                                                                    )
+                                                                    inline_ct_ok = False
+                                                                    ct_val = None
+                                                                    if (
+                                                                        type(raw_h_ct)
+                                                                        is list
+                                                                        or type(
+                                                                            raw_h_ct
+                                                                        )
+                                                                        is tuple
+                                                                    ):
+                                                                        inline_ct_ok = (
+                                                                            True
+                                                                        )
+                                                                        for (
+                                                                            h_pair
+                                                                        ) in raw_h_ct:
+                                                                            if (
+                                                                                type(
+                                                                                    h_pair
+                                                                                )
+                                                                                is tuple
+                                                                                and len(
+                                                                                    h_pair
+                                                                                )
+                                                                                == 2
+                                                                                and type(
+                                                                                    hk
+                                                                                    := h_pair[
+                                                                                        0
+                                                                                    ]
+                                                                                )
+                                                                                is bytes
+                                                                                and type(
+                                                                                    hv
+                                                                                    := h_pair[
+                                                                                        1
+                                                                                    ]
+                                                                                )
+                                                                                is bytes
+                                                                            ):
+                                                                                if (
+                                                                                    hk
+                                                                                    == _CONTENT_TYPE_HEADER_BYTES
+                                                                                ):
+                                                                                    ct_val = hv.decode(
+                                                                                        "latin-1"
+                                                                                    )
+                                                                                    break
+                                                                            else:
+                                                                                inline_ct_ok = False
+                                                                                break
+                                                                    if inline_ct_ok:
+                                                                        body_read_without_headers = True
+                                                                    else:
+                                                                        if (
+                                                                            lazy_stacks_box
+                                                                            is None
+                                                                        ):
+                                                                            lazy_stacks_box = [
+                                                                                mw_stack,
+                                                                                request_stack,
+                                                                                function_stack,
+                                                                            ]
+                                                                        (
+                                                                            request_stack,
+                                                                            function_stack,
+                                                                        ) = _materialize_lazy_stacks(
+                                                                            request,
+                                                                            lazy_stacks_box,
+                                                                            mw_context_name
+                                                                            if manage_mw_astack
+                                                                            else None,
+                                                                            active_started_box,
+                                                                            False,
+                                                                        )
+                                                                        mw_stack = lazy_stacks_box[
+                                                                            0
+                                                                        ]
+                                                                        need_all_stacks = True
+                                                                        ct_val = request.headers.get(
+                                                                            "content-type"
+                                                                        )
+                                                                else:
+                                                                    ct_val = _get_header_value_fast(
+                                                                        request,
+                                                                        _CONTENT_TYPE_HEADER_BYTES,
+                                                                        "content-type",
+                                                                    )
                                                             else:
                                                                 if (
                                                                     lazy_stacks_box
@@ -10085,29 +10265,33 @@ class _FusedAPIRouteApp:
                                                 )
                                             if cached_plan.is_sync_only:
                                                 if root_pos_call_fn is not None:
-                                                    pos_or_solved = _execute_compiled_plan_sync(
-                                                        plan=cached_plan,
-                                                        request=request,
-                                                        body=body,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        embed_body_fields=embed_body_fields,
-                                                        need_dependency_cache=False,
-                                                        want_pos_args=True,
+                                                    pos_or_solved = (
+                                                        _execute_compiled_plan_sync(
+                                                            cached_plan,
+                                                            request,
+                                                            body,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            embed_body_fields,
+                                                            False,
+                                                            True,
+                                                        )
                                                     )
                                                 else:
-                                                    solved_result = _execute_compiled_plan_sync(
-                                                        plan=cached_plan,
-                                                        request=request,
-                                                        body=body,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        embed_body_fields=embed_body_fields,
-                                                        need_dependency_cache=False,
+                                                    solved_result = (
+                                                        _execute_compiled_plan_sync(
+                                                            cached_plan,
+                                                            request,
+                                                            body,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            embed_body_fields,
+                                                            False,
+                                                        )
                                                     )
                                                 if (
                                                     solved_result is None
@@ -10145,52 +10329,49 @@ class _FusedAPIRouteApp:
                                                                 ]
                                                         if root_pos_call_fn is not None:
                                                             pos_or_solved = await _execute_compiled_plan(
-                                                                plan=cached_plan,
-                                                                dependant=dependant,
-                                                                request=request,
-                                                                body=body,
-                                                                background_tasks=None,
-                                                                response=None,
-                                                                overrides=overrides,
-                                                                dependency_overrides_provider=dep_overrides_provider,
-                                                                request_astack=request_stack,
-                                                                function_astack=function_stack,
-                                                                embed_body_fields=embed_body_fields,
-                                                                uses_scopes_cache=None,
-                                                                need_dependency_cache=False,
-                                                                want_pos_args=True,
-                                                                lazy_stacks_box=lazy_stacks_box,
-                                                                lazy_mw_context_name=(
-                                                                    mw_context_name
-                                                                    if manage_mw_astack
-                                                                    else None
-                                                                ),
-                                                                lazy_started_box=active_started_box,
-                                                                lazy_body_no_headers=body_read_without_headers,
+                                                                cached_plan,
+                                                                dependant,
+                                                                request,
+                                                                body,
+                                                                None,
+                                                                None,
+                                                                overrides,
+                                                                dep_overrides_provider,
+                                                                request_stack,
+                                                                function_stack,
+                                                                embed_body_fields,
+                                                                None,
+                                                                False,
+                                                                True,
+                                                                lazy_stacks_box,
+                                                                mw_context_name
+                                                                if manage_mw_astack
+                                                                else None,
+                                                                active_started_box,
+                                                                body_read_without_headers,
                                                             )
                                                         else:
                                                             solved_result = await _execute_compiled_plan(
-                                                                plan=cached_plan,
-                                                                dependant=dependant,
-                                                                request=request,
-                                                                body=body,
-                                                                background_tasks=None,
-                                                                response=None,
-                                                                overrides=overrides,
-                                                                dependency_overrides_provider=dep_overrides_provider,
-                                                                request_astack=request_stack,
-                                                                function_astack=function_stack,
-                                                                embed_body_fields=embed_body_fields,
-                                                                uses_scopes_cache=None,
-                                                                need_dependency_cache=False,
-                                                                lazy_stacks_box=lazy_stacks_box,
-                                                                lazy_mw_context_name=(
-                                                                    mw_context_name
-                                                                    if manage_mw_astack
-                                                                    else None
-                                                                ),
-                                                                lazy_started_box=active_started_box,
-                                                                lazy_body_no_headers=body_read_without_headers,
+                                                                cached_plan,
+                                                                dependant,
+                                                                request,
+                                                                body,
+                                                                None,
+                                                                None,
+                                                                overrides,
+                                                                dep_overrides_provider,
+                                                                request_stack,
+                                                                function_stack,
+                                                                embed_body_fields,
+                                                                None,
+                                                                False,
+                                                                False,
+                                                                lazy_stacks_box,
+                                                                mw_context_name
+                                                                if manage_mw_astack
+                                                                else None,
+                                                                active_started_box,
+                                                                body_read_without_headers,
                                                             )
                                                     else:
                                                         if not need_all_stacks:
@@ -10233,53 +10414,54 @@ class _FusedAPIRouteApp:
                                                             function_stack,
                                                         ]
                                                 if root_pos_call_fn is not None:
-                                                    pos_or_solved = await _execute_compiled_plan(
-                                                        plan=cached_plan,
-                                                        dependant=dependant,
-                                                        request=request,
-                                                        body=body,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        request_astack=request_stack,
-                                                        function_astack=function_stack,
-                                                        embed_body_fields=embed_body_fields,
-                                                        uses_scopes_cache=None,
-                                                        need_dependency_cache=False,
-                                                        want_pos_args=True,
-                                                        lazy_stacks_box=lazy_stacks_box,
-                                                        lazy_mw_context_name=(
+                                                    pos_or_solved = (
+                                                        await _execute_compiled_plan(
+                                                            cached_plan,
+                                                            dependant,
+                                                            request,
+                                                            body,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            request_stack,
+                                                            function_stack,
+                                                            embed_body_fields,
+                                                            None,
+                                                            False,
+                                                            True,
+                                                            lazy_stacks_box,
                                                             mw_context_name
                                                             if manage_mw_astack
-                                                            else None
-                                                        ),
-                                                        lazy_started_box=active_started_box,
-                                                        lazy_body_no_headers=body_read_without_headers,
+                                                            else None,
+                                                            active_started_box,
+                                                            body_read_without_headers,
+                                                        )
                                                     )
                                                 else:
-                                                    solved_result = await _execute_compiled_plan(
-                                                        plan=cached_plan,
-                                                        dependant=dependant,
-                                                        request=request,
-                                                        body=body,
-                                                        background_tasks=None,
-                                                        response=None,
-                                                        overrides=overrides,
-                                                        dependency_overrides_provider=dep_overrides_provider,
-                                                        request_astack=request_stack,
-                                                        function_astack=function_stack,
-                                                        embed_body_fields=embed_body_fields,
-                                                        uses_scopes_cache=None,
-                                                        need_dependency_cache=False,
-                                                        lazy_stacks_box=lazy_stacks_box,
-                                                        lazy_mw_context_name=(
+                                                    solved_result = (
+                                                        await _execute_compiled_plan(
+                                                            cached_plan,
+                                                            dependant,
+                                                            request,
+                                                            body,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            request_stack,
+                                                            function_stack,
+                                                            embed_body_fields,
+                                                            None,
+                                                            False,
+                                                            False,
+                                                            lazy_stacks_box,
                                                             mw_context_name
                                                             if manage_mw_astack
-                                                            else None
-                                                        ),
-                                                        lazy_started_box=active_started_box,
-                                                        lazy_body_no_headers=body_read_without_headers,
+                                                            else None,
+                                                            active_started_box,
+                                                            body_read_without_headers,
+                                                        )
                                                     )
                                     else:
                                         assert request is not None
@@ -10560,15 +10742,20 @@ class _FusedAPIRouteApp:
                                                         dependant, request
                                                     ),
                                                 )
-                                            fast_bytes = ta.serializer.to_json(
-                                                validated_resp,
-                                                include=self.response_model_include,
-                                                exclude=self.response_model_exclude,
-                                                by_alias=self.response_model_by_alias,
-                                                exclude_unset=self.response_model_exclude_unset,
-                                                exclude_defaults=self.response_model_exclude_defaults,
-                                                exclude_none=self.response_model_exclude_none,
-                                            )
+                                            if self.default_stream_ser_flags:
+                                                fast_bytes = ta.serializer.to_json(
+                                                    validated_resp, by_alias=True
+                                                )
+                                            else:
+                                                fast_bytes = ta.serializer.to_json(
+                                                    validated_resp,
+                                                    include=self.response_model_include,
+                                                    exclude=self.response_model_exclude,
+                                                    by_alias=self.response_model_by_alias,
+                                                    exclude_unset=self.response_model_exclude_unset,
+                                                    exclude_defaults=self.response_model_exclude_defaults,
+                                                    exclude_none=self.response_model_exclude_none,
+                                                )
                                         if fast_bytes is not None:
                                             has_fast_inline = True
                                             fast_inline_status = (
@@ -10576,12 +10763,13 @@ class _FusedAPIRouteApp:
                                                 if self.default_status_code is not None
                                                 else 200
                                             )
+                                            n_fb = len(fast_bytes)
                                             fast_inline_headers = [
                                                 (
                                                     b"content-length",
-                                                    str(len(fast_bytes)).encode(
-                                                        "latin-1"
-                                                    ),
+                                                    _CONTENT_LENGTH_BYTES[n_fb]
+                                                    if n_fb < 4096
+                                                    else str(n_fb).encode("latin-1"),
                                                 ),
                                                 (b"content-type", b"application/json"),
                                             ]
