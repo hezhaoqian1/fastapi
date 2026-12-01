@@ -1333,6 +1333,59 @@ class _DirectAsyncGenBatch:
         self._task_ref = None
         self._task_state = None
 
+    def _try_exit_empty_scope_sync(self) -> bool:
+        if self._entries:
+            return False
+        if not self._owns_scope:
+            self._cleanup_scopes = None
+            self._request_stack = None
+            self._owner_callbacks = None
+            self._host_task = None
+            self._task_ref = None
+            self._task_state = None
+            return True
+        if not self._fast_asyncio:
+            return False
+        scope = self._cleanup_scope
+        host_task = self._host_task
+        task_ref = self._task_ref
+        task_state = self._task_state
+        if (
+            _ANYIO_ASYNCIO_CANCEL_SCOPE.__exit__ is _DEFAULT_ASYNCIO_CS_EXIT
+            and _ANYIO_ASYNCIO_MODULE_DICT.get("_task_states")
+            is _ANYIO_ASYNCIO_TASK_STATES
+            and _ANYIO_ASYNCIO_MODULE_DICT.get("current_task")
+            is _DEFAULT_ASYNCIO_CURRENT_TASK
+            and scope._active
+            and not scope._cancel_called
+            and not scope._pending_uncancellations
+            and scope._timeout_handle is None
+            and scope._parent_scope is None
+            and host_task is scope._host_task
+            and host_task is not None
+            and _DEFAULT_ASYNCIO_CURRENT_TASK() is host_task
+            and task_ref is not None
+            and _ANYIO_ASYNCIO_TASK_STATES_DATA.get(task_ref) is task_state
+            and task_state is not None
+            and task_state.cancel_scope is scope
+            and host_task in scope._tasks
+        ):
+            self._owns_scope = False
+            if self._cleanup_scopes is not None and self._request_stack is not None:
+                self._cleanup_scopes.pop(self._request_stack, None)
+            scope._active = False
+            scope._tasks.remove(host_task)
+            task_state.cancel_scope = None
+            scope._host_task = None
+            self._cleanup_scopes = None
+            self._request_stack = None
+            self._owner_callbacks = None
+            self._host_task = None
+            self._task_ref = None
+            self._task_state = None
+            return True
+        return False
+
     async def _aexit_continue(
         self,
         *,

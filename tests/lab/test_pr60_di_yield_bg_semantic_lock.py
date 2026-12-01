@@ -19,15 +19,20 @@ Locks exact pre-PR#60 behavior BEFORE any production edits across:
 """
 
 import asyncio
+import cProfile
 import functools
 import inspect
 import sys
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import contextmanager
-from typing import Any
+from contextvars import ContextVar
+from typing import Any, Literal
 
 import anyio
 import fastapi.background as bg_mod
+import fastapi.concurrency as concurrency_mod
+import fastapi.dependencies.utils as dep_utils_mod
+import fastapi.routing as routing_mod
 import fastapi.telemetry._api as telemetry_api
 import pytest
 import starlette.background as starlette_bg
@@ -869,5 +874,326 @@ def test_pr60_lazy_request_omission_error_parity_on_bg_and_response_routes() -> 
         st, _, b = await _run_asgi(app, "/bg-val-err")
         assert st == 422 and b == b'{"err":"boom-bg"}'
         assert seen_paths == ["/bg-val-err"]
+
+    asyncio.run(_scenario())
+
+
+def test_pr60_cprofile_verifies_fast_bg_fn_batch_and_compiled_nocache() -> None:
+    """Structural lock: zero cellvars on hot functions + cProfile call counts on all 3 PR #60 pillars."""
+    # 7A: Zero cellvars invariant across all hot dispatch / DI / BG / batch functions
+    assert FastAPI.__call__.__code__.co_cellvars == ()
+    assert routing_mod._FusedAPIRouteApp.__call__.__code__.co_cellvars == ()
+    assert routing_mod._FusedAPIRouteApp._call_from_fastapi.__code__.co_cellvars == ()
+    assert (
+        routing_mod._FusedAPIRouteApp._call_streaming_from_fastapi.__code__.co_cellvars
+        == ()
+    )
+    assert dep_utils_mod._execute_compiled_plan.__code__.co_cellvars == ()
+    assert dep_utils_mod._execute_compiled_plan_sync.__code__.co_cellvars == ()
+    assert BackgroundTasks.add_task.__code__.co_cellvars == ()
+    assert BackgroundTasks.__call__.__code__.co_cellvars == ()
+    assert (
+        concurrency_mod._DirectAsyncGenBatch._try_exit_empty_scope_sync.__code__.co_cellvars
+        == ()
+    )
+
+    async def _scenario() -> None:
+        bg_hits = 0
+        nocache_hits = 0
+
+        async def _noop_bg(v: int) -> None:
+            nonlocal bg_hits
+            bg_hits += v
+
+        async def _fn_y1() -> AsyncIterator[int]:
+            yield 1
+
+        async def _fn_y2(
+            a: int = Depends(_fn_y1, scope="function"),
+        ) -> AsyncIterator[int]:
+            yield a + 1
+
+        async def _fn_y3(
+            b: int = Depends(_fn_y2, scope="function"),
+        ) -> AsyncIterator[int]:
+            yield b + 1
+
+        async def _nc_yield() -> AsyncIterator[int]:
+            nonlocal nocache_hits
+            nocache_hits += 1
+            yield nocache_hits
+
+        app = FastAPI()
+
+        @app.get("/bg-empty")
+        async def _ep_bg_empty(bg: BackgroundTasks) -> dict[str, int]:
+            _ = bg
+            return {"ok": 1}
+
+        @app.get("/bg-3async")
+        async def _ep_bg_3async(bg: BackgroundTasks) -> dict[str, int]:
+            bg.add_task(_noop_bg, 1)
+            bg.add_task(_noop_bg, 2)
+            bg.add_task(_noop_bg, 3)
+            return {"ok": 3}
+
+        @app.get("/bg-resp-di", response_model=_ItemOut)
+        async def _ep_bg_resp_di(bg: BackgroundTasks, resp: Response) -> _ItemOut:
+            resp.headers["X-Fast"] = "1"
+            bg.add_task(_noop_bg, 1)
+            return _ItemOut(item_id=7, tag="fast")
+
+        @app.get("/fn-3")
+        async def _ep_fn3(v: int = Depends(_fn_y3, scope="function")) -> dict[str, int]:
+            return {"v": v}
+
+        @app.get("/nocache-y")
+        async def _ep_nocache_y(
+            a: int = Depends(_nc_yield, use_cache=False, scope="function"),
+            b: int = Depends(_nc_yield, use_cache=False, scope="function"),
+        ) -> dict[str, int]:
+            return {"s": a + b}
+
+        async def _profile_path(path: str, n: int = 30) -> dict[tuple[str, str], int]:
+            # Warm route compilation
+            for _ in range(3):
+                st, _, _ = await _run_asgi(app, path)
+                assert st == 200
+            prof = cProfile.Profile()
+            prof.enable()
+            for _ in range(n):
+                st, _, _ = await _run_asgi(app, path)
+                assert st == 200
+            prof.disable()
+            counts: dict[tuple[str, str], int] = {}
+            for entry in prof.getstats():
+                code = entry.code
+                if isinstance(code, str):
+                    continue
+                fn_name = code.co_filename.replace("\\", "/")
+                short_file = fn_name.rsplit("/", 1)[-1]
+                key = (short_file, code.co_qualname)
+                counts[key] = counts.get(key, 0) + entry.callcount
+            return counts
+
+        # 7B: bg-empty -> zero BackgroundTasks.__call__, zero Request construction, zero _extract_pos_call_args
+        c_empty = await _profile_path("/bg-empty", 30)
+        assert c_empty.get(("background.py", "BackgroundTasks.__call__"), 0) == 0
+        assert c_empty.get(("requests.py", "Request.__init__"), 0) == 0
+        assert c_empty.get(("routing.py", "_create_request_obj"), 0) == 0
+        assert c_empty.get(("utils.py", "_extract_pos_call_args"), 0) == 0
+
+        # 7C: bg-3async -> zero BackgroundTask.__init__ / __call__ / is_async_callable, zero Request construction
+        bg_before = bg_hits
+        c_bg3 = await _profile_path("/bg-3async", 30)
+        # 3 warmup + 30 measured, each adds 1+2+3=6
+        assert bg_hits - bg_before == 33 * 6
+        assert c_bg3.get(("background.py", "BackgroundTask.__init__"), 0) == 0
+        assert c_bg3.get(("background.py", "BackgroundTask.__call__"), 0) == 0
+        assert c_bg3.get(("_utils.py", "is_async_callable"), 0) == 0
+        assert c_bg3.get(("requests.py", "Request.__init__"), 0) == 0
+        assert c_bg3.get(("routing.py", "_create_request_obj"), 0) == 0
+        assert c_bg3.get(("utils.py", "_extract_pos_call_args"), 0) == 0
+
+        # 7D: bg-resp-di -> zero Request construction, zero _extract_pos_call_args
+        c_resp = await _profile_path("/bg-resp-di", 30)
+        assert c_resp.get(("requests.py", "Request.__init__"), 0) == 0
+        assert c_resp.get(("routing.py", "_create_request_obj"), 0) == 0
+        assert c_resp.get(("utils.py", "_extract_pos_call_args"), 0) == 0
+
+        # 7E: fn-3 -> 1 prepare, 1 commit, 1 _aexit_fast_no_exc (fn_batch), 1 _try_exit_empty_scope_sync (root_batch) per req
+        c_fn3 = await _profile_path("/fn-3", 30)
+        assert c_fn3.get(("concurrency.py", "_prepare_direct_async_gen_batch"), 0) == 30
+        assert c_fn3.get(("concurrency.py", "_commit_direct_async_gen_batch"), 0) == 30
+        assert (
+            c_fn3.get(("concurrency.py", "_DirectAsyncGenBatch._aexit_fast_no_exc"), 0)
+            == 30
+        )
+        assert (
+            c_fn3.get(
+                ("concurrency.py", "_DirectAsyncGenBatch._try_exit_empty_scope_sync"),
+                0,
+            )
+            == 30
+        )
+
+        # 7F: nocache-y -> compiled plan runs (zero solve_dependencies), 1 prepare, 1 _aexit_fast_no_exc, 1 sync root exit
+        nc_before = nocache_hits
+        c_nc = await _profile_path("/nocache-y", 30)
+        assert nocache_hits - nc_before == 33 * 2
+        assert c_nc.get(("utils.py", "solve_dependencies"), 0) == 0
+        assert c_nc.get(("concurrency.py", "_prepare_direct_async_gen_batch"), 0) == 30
+        assert (
+            c_nc.get(("concurrency.py", "_DirectAsyncGenBatch._aexit_fast_no_exc"), 0)
+            == 30
+        )
+        assert (
+            c_nc.get(
+                ("concurrency.py", "_DirectAsyncGenBatch._try_exit_empty_scope_sync"),
+                0,
+            )
+            == 30
+        )
+
+    asyncio.run(_scenario())
+
+
+def test_pr60_gate2_pass1_adversarial_edge_cases() -> None:
+    """Lock all Gate-2 Pass-1 adversarial findings (descriptor, ContextVar scope, eval order, synthetic DAG)."""
+
+    async def _scenario() -> None:
+        # 8A: Class-level `BackgroundTasks.tasks` data descriptor must NOT be bypassed in add_task
+        # and must be evaluated strictly ONCE during response send (never twice on non-empty BG).
+        reads: list[str] = []
+
+        def _get_tasks(self: Any) -> list[Any]:
+            reads.append("get")
+            return self.__dict__["tasks"]
+
+        def _set_tasks(self: Any, value: Any) -> None:
+            self.__dict__["tasks"] = value
+
+        ran: list[int] = []
+
+        async def _task_fn(x: int) -> None:
+            ran.append(x)
+
+        app_desc = FastAPI()
+
+        @app_desc.get("/desc-nonempty")
+        async def _ep_desc_nonempty(bg: BackgroundTasks) -> dict[str, int]:
+            bg.add_task(_task_fn, 7)
+            return {"ok": 1}
+
+        @app_desc.get("/desc-empty")
+        async def _ep_desc_empty(bg: BackgroundTasks) -> dict[str, int]:
+            _ = bg
+            return {"ok": 0}
+
+        # Warm routes first
+        st, _, _ = await _run_asgi(app_desc, "/desc-nonempty")
+        assert st == 200
+        st, _, _ = await _run_asgi(app_desc, "/desc-empty")
+        assert st == 200
+
+        bg_cls: Any = BackgroundTasks
+        bg_cls.tasks = property(_get_tasks, _set_tasks)
+        try:
+            # Direct add_task must invoke descriptor
+            reads.clear()
+            bg_direct = BackgroundTasks()
+            bg_direct.add_task(_task_fn, 1)
+            assert reads == ["get"]
+
+            # Non-empty route: 1 read in add_task + strictly 1 read in __call__ (NOT 2!)
+            reads.clear()
+            ran.clear()
+            st, _, _ = await _run_asgi(app_desc, "/desc-nonempty")
+            assert st == 200 and ran == [7]
+            assert reads == ["get", "get"]
+
+            # Empty route: strictly 1 read in __call__ (not bypassed by empty-BG skip!)
+            reads.clear()
+            st, _, _ = await _run_asgi(app_desc, "/desc-empty")
+            assert st == 200
+            assert reads == ["get"]
+        finally:
+            del bg_cls.tasks
+
+        # 8B: ContextVar-held ASGI scope clears `fastapi_async_cleanup_scopes` mid-plan
+        # on a route with `exposes_connection_to_user == False` (both req & fn scopes).
+        scope_var: ContextVar[dict[str, Any]] = ContextVar("pr60_scope_var")
+
+        async def _run_ctx_mut(dep_scope: Literal["request", "function"]) -> None:
+            seen_scopes: list[Any] = []
+            app_ctx = FastAPI()
+
+            async def _gen1() -> AsyncIterator[int]:
+                cs_map = scope_var.get().get("fastapi_async_cleanup_scopes", {})
+                seen_scopes.append(next(iter(cs_map.values()), None))
+                yield 1
+
+            async def _mutator() -> str:
+                cs_map = scope_var.get().get("fastapi_async_cleanup_scopes")
+                if cs_map is not None:
+                    cs_map.clear()
+                return "mut"
+
+            async def _gen2(m: str = Depends(_mutator)) -> AsyncIterator[int]:
+                _ = m
+                cs_map = scope_var.get().get("fastapi_async_cleanup_scopes", {})
+                seen_scopes.append(next(iter(cs_map.values()), None))
+                yield 2
+
+            @app_ctx.get("/ctx-mut")
+            async def _ep_ctx_mut(
+                a: int = Depends(_gen1, scope=dep_scope),
+                b: int = Depends(_gen2, scope=dep_scope),
+            ) -> dict[str, int]:
+                return {"a": a, "b": b}
+
+            for _ in range(2):
+                seen_scopes.clear()
+                req_scope: dict[str, Any] = {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.3"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/ctx-mut",
+                    "raw_path": b"/ctx-mut",
+                    "query_string": b"",
+                    "root_path": "",
+                    "headers": [],
+                    "client": ("127.0.0.1", 12345),
+                    "server": ("testserver", 80),
+                }
+
+                async def _recv() -> dict[str, Any]:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+
+                st_code = 0
+
+                async def _send(msg: MutableMapping[str, Any]) -> None:
+                    nonlocal st_code
+                    if msg["type"] == "http.response.start":
+                        st_code = int(msg["status"])
+
+                tok = scope_var.set(req_scope)
+                try:
+                    await app_ctx(req_scope, _recv, _send)
+                finally:
+                    scope_var.reset(tok)
+                assert st_code == 200
+                assert len(seen_scopes) == 2
+                assert seen_scopes[0] is not None
+                assert seen_scopes[1] is not None
+                assert seen_scopes[1] is not seen_scopes[0]
+
+        await _run_ctx_mut("request")
+        await _run_ctx_mut("function")
+
+        # 8C: BackgroundTasks.__call__ evaluates task.func -> task.args -> task.kwargs left-to-right
+        task_missing = starlette_bg.BackgroundTask(_task_fn, 1)
+        del task_missing.func
+        del task_missing.kwargs
+        bg_missing = BackgroundTasks([task_missing])
+        with pytest.raises(AttributeError, match="func"):
+            await bg_missing()
+
+        # 8D: Synthetic Dependant sharing cache_key with mismatched descendant use_cache=False
+        async def _leaf() -> int:
+            return 1
+
+        async def _parent(x: int = Depends(_leaf)) -> int:
+            return x
+
+        d1 = dep_utils_mod.get_dependant(path="/syn", call=_parent, name="p1")
+        d2 = dep_utils_mod.get_dependant(path="/syn", call=_parent, name="p2")
+        d2.dependencies[0].use_cache = False
+        root_syn = dep_utils_mod.Dependant(
+            path="/syn", call=lambda p1, p2: (p1, p2), dependencies=[d1, d2]
+        )
+        assert dep_utils_mod._compile_solve_plan(root_syn, None) is None
 
     asyncio.run(_scenario())

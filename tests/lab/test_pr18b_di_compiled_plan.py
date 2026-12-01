@@ -277,6 +277,15 @@ def test_compiled_plan_uncompilable_cases_fall_back_cleanly() -> None:
     async def conc_dep() -> str:
         return "limited"
 
+    parent_calls = 0
+
+    async def cached_parent_with_uncached_child(
+        c: Annotated[int, Depends(nocache_dep, use_cache=False)],
+    ) -> int:
+        nonlocal parent_calls
+        parent_calls += 1
+        return c
+
     @app.get("/nocache")
     async def ep_nocache(
         a: Annotated[int, Depends(nocache_dep, use_cache=False)],
@@ -290,11 +299,32 @@ def test_compiled_plan_uncompilable_cases_fall_back_cleanly() -> None:
     ) -> dict[str, str]:
         return {"v": v}
 
+    @app.get("/cached-parent-uncached-child")
+    async def ep_cached_parent(
+        p1: Annotated[int, Depends(cached_parent_with_uncached_child, use_cache=True)],
+        p2: Annotated[int, Depends(cached_parent_with_uncached_child, use_cache=True)],
+    ) -> dict[str, int]:
+        return {"p1": p1, "p2": p2, "parent_calls": parent_calls}
+
     client = TestClient(app)
     assert client.get("/nocache").json() == {"a": 1, "b": 2}
+    assert client.get("/nocache").json() == {"a": 3, "b": 4}
     assert client.get("/conc").json() == {"v": "limited"}
+    assert client.get("/cached-parent-uncached-child").json() == {
+        "p1": 5,
+        "p2": 5,
+        "parent_calls": 1,
+    }
+    # Second cached parent re-solved uncached child (nocache_calls == 6)
+    assert nocache_calls == 6
 
-    for path in ("/nocache", "/conc"):
+    # PR #60 compiles direct use_cache=False plans cleanly
+    rt_nc = _get_route_dependant(app, "/nocache")._runtime_cache
+    assert rt_nc is not None
+    assert isinstance(rt_nc.solve_plan, dep_utils._CompiledSolvePlan)
+
+    # Concurrency-limited & repeated use_cache=True parent with use_cache=False descendant remain uncompilable
+    for path in ("/conc", "/cached-parent-uncached-child"):
         rt = _get_route_dependant(app, path)._runtime_cache
         assert rt is not None
         assert isinstance(rt.solve_plan, tuple)

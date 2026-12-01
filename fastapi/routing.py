@@ -74,6 +74,12 @@ from fastapi._compat import (
 )
 from fastapi._compat.v2 import _regenerate_error_with_loc
 from fastapi._form_limits import _FormLimits, _validate_form_limits
+from fastapi.background import (
+    _DEFAULT_FASTAPI_BG_TASKS,
+    _DEFAULT_FASTAPI_BG_TASKS_CALL,
+    _DEFAULT_STARLETTE_BG_TASK,
+    _DEFAULT_STARLETTE_BG_TASKS,
+)
 from fastapi.concurrency import (
     _GET_CURRENT_EXCEPTION,
     _asyncio_checkpoint_is_noop,
@@ -2383,7 +2389,11 @@ def request_response(
                                                     None
                                                 )
                                                 try:
-                                                    await fn_batch._aexit_fast_no_exc()
+                                                    if (
+                                                        fn_batch._entries
+                                                        or not fn_batch._try_exit_empty_scope_sync()
+                                                    ):
+                                                        await fn_batch._aexit_fast_no_exc()
                                                 except BaseException as exc:
                                                     fn_batch_exc = exc
                                                 if fn_batch_exc is not None:
@@ -2454,7 +2464,21 @@ def request_response(
                                         }
                                     )
                                     bg = response.background
-                                    if bg is not None:
+                                    if bg is not None and not (
+                                        type(bg) is _DEFAULT_FASTAPI_BG_TASKS
+                                        and _DEFAULT_FASTAPI_BG_TASKS.__call__
+                                        is _DEFAULT_FASTAPI_BG_TASKS_CALL
+                                        and "__call__" not in bg.__dict__
+                                        and "tasks"
+                                        not in _DEFAULT_FASTAPI_BG_TASKS.__dict__
+                                        and "tasks"
+                                        not in _DEFAULT_STARLETTE_BG_TASKS.__dict__
+                                        and "tasks"
+                                        not in _DEFAULT_STARLETTE_BG_TASK.__dict__
+                                        and type(bg_tasks := bg.__dict__.get("tasks"))
+                                        is list
+                                        and not bg_tasks
+                                    ):
                                         await bg()
                                 elif (
                                     _CAN_FAST_STREAMING_RESPONSE_CALL
@@ -2561,7 +2585,11 @@ def request_response(
                                         req_callbacks.pop()
                                         req_batch_exc: BaseException | None = None
                                         try:
-                                            await req_batch._aexit_fast_no_exc()
+                                            if (
+                                                req_batch._entries
+                                                or not req_batch._try_exit_empty_scope_sync()
+                                            ):
+                                                await req_batch._aexit_fast_no_exc()
                                         except BaseException as exc:
                                             req_batch_exc = exc
                                         if req_batch_exc is not None:
@@ -6815,7 +6843,8 @@ async def _exit_astack_normal_nonempty(
         callbacks.pop()
         batch_exc: BaseException | None = None
         try:
-            await batch._aexit_fast_no_exc()
+            if batch._entries or not batch._try_exit_empty_scope_sync():
+                await batch._aexit_fast_no_exc()
         except BaseException as exc:
             batch_exc = exc
         if batch_exc is not None:
@@ -8788,7 +8817,11 @@ class _FusedAPIRouteApp:
                                     req_callbacks.pop()
                                     req_batch_exc: BaseException | None = None
                                     try:
-                                        await req_batch._aexit_fast_no_exc()
+                                        if (
+                                            req_batch._entries
+                                            or not req_batch._try_exit_empty_scope_sync()
+                                        ):
+                                            await req_batch._aexit_fast_no_exc()
                                     except BaseException as exc:
                                         req_batch_exc = exc
                                     if req_batch_exc is not None:
@@ -9281,15 +9314,20 @@ class _FusedAPIRouteApp:
                                             dependant, request
                                         ),
                                     )
-                                content = ta.serializer.to_json(
-                                    validated_resp,
-                                    include=self.response_model_include,
-                                    exclude=self.response_model_exclude,
-                                    by_alias=self.response_model_by_alias,
-                                    exclude_unset=self.response_model_exclude_unset,
-                                    exclude_defaults=self.response_model_exclude_defaults,
-                                    exclude_none=self.response_model_exclude_none,
-                                )
+                                if self.default_stream_ser_flags:
+                                    content = ta.serializer.to_json(
+                                        validated_resp, by_alias=True
+                                    )
+                                else:
+                                    content = ta.serializer.to_json(
+                                        validated_resp,
+                                        include=self.response_model_include,
+                                        exclude=self.response_model_exclude,
+                                        by_alias=self.response_model_by_alias,
+                                        exclude_unset=self.response_model_exclude_unset,
+                                        exclude_defaults=self.response_model_exclude_defaults,
+                                        exclude_none=self.response_model_exclude_none,
+                                    )
                             else:
                                 content = _validate_and_serialize_response(
                                     field=response_field,
@@ -9707,7 +9745,7 @@ class _FusedAPIRouteApp:
                 not need_all_stacks
                 and body_field is None
                 and cached_plan is not None
-                and cached_plan.is_empty
+                and not cached_plan.needs_request
             ):
                 request = None
             elif can_fast_create_req:
@@ -10245,7 +10283,6 @@ class _FusedAPIRouteApp:
                                     if can_use_fused_plan:
                                         assert cached_plan is not None
                                         if not cached_plan.is_empty:
-                                            assert request is not None
                                             if (
                                                 is_coroutine
                                                 and run_endpoint_function
@@ -10297,6 +10334,13 @@ class _FusedAPIRouteApp:
                                                     solved_result is None
                                                     and pos_or_solved is None
                                                 ):
+                                                    if request is None:
+                                                        request = _create_request_obj(
+                                                            scope,
+                                                            receive,
+                                                            req_send,
+                                                            can_fast_create_req,
+                                                        )
                                                     overrides = (
                                                         dep_overrides_provider.dependency_overrides
                                                         if dep_overrides_provider
@@ -10406,6 +10450,13 @@ class _FusedAPIRouteApp:
                                                             embed_body_fields=embed_body_fields,
                                                         )
                                             else:
+                                                if request is None:
+                                                    request = _create_request_obj(
+                                                        scope,
+                                                        receive,
+                                                        req_send,
+                                                        can_fast_create_req,
+                                                    )
                                                 if not need_all_stacks:
                                                     if lazy_stacks_box is None:
                                                         lazy_stacks_box = [
@@ -10888,7 +10939,20 @@ class _FusedAPIRouteApp:
                                     "body": fast_inline_body,
                                 }
                             )
-                            if fast_inline_bg is not None:
+                            if fast_inline_bg is not None and not (
+                                type(fast_inline_bg) is _DEFAULT_FASTAPI_BG_TASKS
+                                and _DEFAULT_FASTAPI_BG_TASKS.__call__
+                                is _DEFAULT_FASTAPI_BG_TASKS_CALL
+                                and "__call__" not in fast_inline_bg.__dict__
+                                and "tasks" not in _DEFAULT_FASTAPI_BG_TASKS.__dict__
+                                and "tasks" not in _DEFAULT_STARLETTE_BG_TASKS.__dict__
+                                and "tasks" not in _DEFAULT_STARLETTE_BG_TASK.__dict__
+                                and type(
+                                    bg_tasks := fast_inline_bg.__dict__.get("tasks")
+                                )
+                                is list
+                                and not bg_tasks
+                            ):
                                 await fast_inline_bg()
                             response_awaited = True
                         elif response is not _SCOPE_MISSING:
@@ -10919,7 +10983,21 @@ class _FusedAPIRouteApp:
                                     }
                                 )
                                 bg = response.background
-                                if bg is not None:
+                                if bg is not None and not (
+                                    type(bg) is _DEFAULT_FASTAPI_BG_TASKS
+                                    and _DEFAULT_FASTAPI_BG_TASKS.__call__
+                                    is _DEFAULT_FASTAPI_BG_TASKS_CALL
+                                    and "__call__" not in bg.__dict__
+                                    and "tasks"
+                                    not in _DEFAULT_FASTAPI_BG_TASKS.__dict__
+                                    and "tasks"
+                                    not in _DEFAULT_STARLETTE_BG_TASKS.__dict__
+                                    and "tasks"
+                                    not in _DEFAULT_STARLETTE_BG_TASK.__dict__
+                                    and type(bg_tasks := bg.__dict__.get("tasks"))
+                                    is list
+                                    and not bg_tasks
+                                ):
                                     await bg()
                             elif (
                                 _CAN_FAST_STREAMING_RESPONSE_CALL
@@ -11029,7 +11107,11 @@ class _FusedAPIRouteApp:
                                         req_callbacks.pop()
                                         req_batch_exc: BaseException | None = None
                                         try:
-                                            await req_batch._aexit_fast_no_exc()
+                                            if (
+                                                req_batch._entries
+                                                or not req_batch._try_exit_empty_scope_sync()
+                                            ):
+                                                await req_batch._aexit_fast_no_exc()
                                         except BaseException as exc:
                                             req_batch_exc = exc
                                         if req_batch_exc is not None:

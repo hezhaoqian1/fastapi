@@ -68,7 +68,15 @@ from fastapi._compat.v2 import (
     _canonicalize_cacheable_annotation,
     _regenerate_error_with_loc,
 )
-from fastapi.background import BackgroundTasks
+from fastapi.background import (
+    _CAN_FAST_BG_TASK,
+    _DEFAULT_FASTAPI_BG_TASKS,
+    _DEFAULT_FASTAPI_BG_TASKS_INIT,
+    _DEFAULT_STARLETTE_BG_TASK,
+    _DEFAULT_STARLETTE_BG_TASKS,
+    _DEFAULT_STARLETTE_BG_TASKS_INIT,
+    BackgroundTasks,
+)
 from fastapi.concurrency import (
     _ANYIO_ASYNCIO_CANCEL_SCOPE,
     _DEFAULT_ASYNC_EXIT_STACK,
@@ -3650,6 +3658,23 @@ def _create_empty_response() -> Response:
     return response
 
 
+def _create_empty_background_tasks() -> BackgroundTasks:
+    if (
+        _CAN_FAST_BG_TASK
+        and BackgroundTasks is _DEFAULT_FASTAPI_BG_TASKS
+        and BackgroundTasks.__new__ is object.__new__
+        and BackgroundTasks.__init__ is _DEFAULT_FASTAPI_BG_TASKS_INIT
+        and _DEFAULT_STARLETTE_BG_TASKS.__init__ is _DEFAULT_STARLETTE_BG_TASKS_INIT
+        and "tasks" not in _DEFAULT_FASTAPI_BG_TASKS.__dict__
+        and "tasks" not in _DEFAULT_STARLETTE_BG_TASKS.__dict__
+        and "tasks" not in _DEFAULT_STARLETTE_BG_TASK.__dict__
+    ):
+        bg = _DEFAULT_FASTAPI_BG_TASKS.__new__(_DEFAULT_FASTAPI_BG_TASKS)
+        bg.tasks = []
+        return bg
+    return BackgroundTasks()
+
+
 class _SolvedDependencyBase:
     __slots__ = ("_response",)
     _response: Response | None
@@ -4275,7 +4300,7 @@ async def _solve_dependant(
         values[dependant.websocket_param_name] = request
     if dependant.background_tasks_param_name:
         if background_tasks is None:
-            background_tasks = BackgroundTasks()
+            background_tasks = _create_empty_background_tasks()
         if values is None:
             values = {}
         values[dependant.background_tasks_param_name] = background_tasks
@@ -6286,6 +6311,7 @@ _STEP_SEC_HEADER_POS = 6
 _ROOT_POS_GENERAL = 0
 _ROOT_POS_SINGLE_PATH = 1
 _ROOT_POS_SINGLE_BODY = 2
+_ROOT_POS_SPECIAL_ONLY = 3
 
 _PosSolvedTuple = tuple[
     Sequence[Any],
@@ -7050,7 +7076,7 @@ def _extract_pos_call_args(
             args[pos_plan.ws_pos] = request
         if pos_plan.bg_pos >= 0:
             if background_tasks is None:
-                background_tasks = BackgroundTasks()
+                background_tasks = _create_empty_background_tasks()
             args[pos_plan.bg_pos] = background_tasks
         if pos_plan.resp_pos >= 0:
             if response is None:
@@ -7105,6 +7131,7 @@ class _PlanNode:
     call: Callable[..., Any]
     call_kind: int
     cache_key: DependencyCacheKey
+    write_cache: bool
     use_function_stack: bool
     named_deps: tuple[tuple[str, int], ...]
     is_pure_dep_only: bool
@@ -7175,6 +7202,7 @@ class _CompiledSolvePlan:
     untracked_lists: tuple[tuple[list[Any], tuple[Any, ...]], ...]
     is_empty: bool
     is_sync_only: bool
+    needs_request: bool
     exposes_connection_to_user: bool
     has_function_gen: bool
     has_request_gen: bool
@@ -7226,6 +7254,8 @@ def _arm_subtree_lists(
         visited_dep_ids.add(dep_id)
         if type(dep).__setattr__ is not Dependant.__setattr__:
             return False
+        if dep is not root and not dep.use_cache:
+            return False
         if dep._runtime_cache is None:
             _get_dependant_runtime_cache(
                 dependant=dep,
@@ -7255,12 +7285,14 @@ def _compile_plan_visit_children(
     uses_scopes_cache: _UsesScopesCache | None,
     steps: list[_PlanNode],
     key_to_slot: dict[DependencyCacheKey, int],
+    slot_has_uncached_descendant: list[bool],
     untracked_lists: list[tuple[list[Any], tuple[Any, ...]]],
     seen_list_ids: set[int],
     active_call_ids: set[int],
     active_dep_ids: set[int],
-) -> tuple[tuple[str, int], ...] | None:
+) -> tuple[tuple[tuple[str, int], ...], bool] | None:
     named_deps: list[tuple[str, int]] = []
+    any_uncached = False
     for idx, sub_dep in enumerate(parent_dep.dependencies):
         if type(sub_dep).__setattr__ is not Dependant.__setattr__:
             return None
@@ -7270,7 +7302,7 @@ def _compile_plan_visit_children(
         )
         _arm_or_record_dependant_lists(sub_dep, untracked_lists, seen_list_ids)
         call = sub_dep.call
-        if call is None or not sub_dep.use_cache or sub_dep.concurrency is not None:
+        if call is None or sub_dep.concurrency is not None:
             return None
         call_id = id(call)
         sub_dep_id = id(sub_dep)
@@ -7281,7 +7313,9 @@ def _compile_plan_visit_children(
             existing_slot = key_to_slot.get(ck)
         except TypeError:
             return None
-        if existing_slot is not None:
+        if existing_slot is not None and sub_dep.use_cache:
+            if slot_has_uncached_descendant[existing_slot]:
+                return None
             if sub_dep.dependencies and not _arm_subtree_lists(
                 sub_dep, untracked_lists, seen_list_ids, uses_scopes_cache
             ):
@@ -7298,12 +7332,13 @@ def _compile_plan_visit_children(
         active_call_ids.add(call_id)
         active_dep_ids.add(sub_dep_id)
         try:
-            sub_named = _compile_plan_visit_children(
+            sub_result = _compile_plan_visit_children(
                 sub_dep,
                 child_ancestors,
                 uses_scopes_cache=uses_scopes_cache,
                 steps=steps,
                 key_to_slot=key_to_slot,
+                slot_has_uncached_descendant=slot_has_uncached_descendant,
                 untracked_lists=untracked_lists,
                 seen_list_ids=seen_list_ids,
                 active_call_ids=active_call_ids,
@@ -7312,10 +7347,18 @@ def _compile_plan_visit_children(
         finally:
             active_call_ids.remove(call_id)
             active_dep_ids.remove(sub_dep_id)
-        if sub_named is None or ck in key_to_slot:
+        if sub_result is None:
+            return None
+        sub_named, sub_has_uncached = sub_result
+        if existing_slot is None and ck in key_to_slot:
             return None
         slot_idx = len(steps)
-        key_to_slot[ck] = slot_idx
+        write_cache = existing_slot is None
+        if write_cache:
+            key_to_slot[ck] = slot_idx
+        slot_has_uncached_descendant.append(sub_has_uncached)
+        if not sub_dep.use_cache or sub_has_uncached:
+            any_uncached = True
         path_p = sub_dep.path_params or None
         query_p = sub_dep.query_params or None
         header_p = sub_dep.header_params or None
@@ -7469,6 +7512,7 @@ def _compile_plan_visit_children(
                 call=call,
                 call_kind=sub_rt.call_kind,
                 cache_key=ck,
+                write_cache=write_cache,
                 use_function_stack=(sub_dep.scope == "function"),
                 named_deps=sub_named,
                 is_pure_dep_only=is_pure,
@@ -7504,7 +7548,7 @@ def _compile_plan_visit_children(
         )
         if sub_dep.name is not None:
             named_deps.append((sub_dep.name, slot_idx))
-    return tuple(named_deps)
+    return tuple(named_deps), any_uncached
 
 
 def _compile_solve_plan(
@@ -7515,6 +7559,7 @@ def _compile_solve_plan(
         return None
     steps: list[_PlanNode] = []
     key_to_slot: dict[DependencyCacheKey, int] = {}
+    slot_has_uncached_descendant: list[bool] = []
     untracked_lists: list[tuple[list[Any], tuple[Any, ...]]] = []
     seen_list_ids: set[int] = set()
     active_call_ids: set[int] = set()
@@ -7530,19 +7575,21 @@ def _compile_solve_plan(
     if root_dependant.call is not None:
         active_call_ids.add(id(root_dependant.call))
 
-    root_named = _compile_plan_visit_children(
+    root_result = _compile_plan_visit_children(
         root_dependant,
         (),
         uses_scopes_cache=uses_scopes_cache,
         steps=steps,
         key_to_slot=key_to_slot,
+        slot_has_uncached_descendant=slot_has_uncached_descendant,
         untracked_lists=untracked_lists,
         seen_list_ids=seen_list_ids,
         active_call_ids=active_call_ids,
         active_dep_ids=active_dep_ids,
     )
-    if root_named is None:
+    if root_result is None:
         return None
+    root_named, _ = root_result
     root_sec_nm = root_dependant.security_scopes_param_name or None
     root_oauth_scopes: tuple[str, ...] = (
         _get_dependant_runtime_cache(
@@ -7592,6 +7639,9 @@ def _compile_solve_plan(
             )
             for step in steps_tuple
         )
+    )
+    needs_request = bool(
+        steps_tuple or root_has_http_params or exposes_connection_to_user
     )
     has_function_gen = any(
         step.use_function_stack
@@ -7656,6 +7706,13 @@ def _compile_solve_plan(
                     ordered_slots[arg_pos] = slot_idx
                 root_pos_arg_slots = tuple(ordered_slots)
                 root_pos_kind = _ROOT_POS_SINGLE_BODY
+        elif (
+            not root_has_http_params
+            and root_pos_plan.http_conn_pos < 0
+            and root_pos_plan.req_pos < 0
+            and root_pos_plan.ws_pos < 0
+        ):
+            root_pos_kind = _ROOT_POS_SPECIAL_ONLY
     root_plan = _RootPlan(
         named_deps=root_named,
         is_pure_dep_only=not root_has_non_dep_input,
@@ -7690,6 +7747,7 @@ def _compile_solve_plan(
         untracked_lists=tuple(untracked_lists),
         is_empty=is_empty,
         is_sync_only=is_sync_only,
+        needs_request=needs_request,
         exposes_connection_to_user=exposes_connection_to_user,
         has_function_gen=has_function_gen,
         has_request_gen=has_request_gen,
@@ -8025,6 +8083,10 @@ async def _execute_compiled_plan(
         req_batch_entry: Any = None
         req_batch_cbs: Any = None
         req_batch_fast = False
+        fn_batch: _DirectAsyncGenBatch | None = None
+        fn_batch_entry: Any = None
+        fn_batch_cbs: Any = None
+        fn_batch_fast = False
     else:
         plan_version = 0
         has_untracked = False
@@ -8033,6 +8095,10 @@ async def _execute_compiled_plan(
         req_batch_entry = None
         req_batch_cbs = None
         req_batch_fast = False
+        fn_batch = None
+        fn_batch_entry = None
+        fn_batch_cbs = None
+        fn_batch_fast = False
 
     for idx, step in enumerate(steps):
         step_kind = step.fast_step_kind
@@ -8176,7 +8242,9 @@ async def _execute_compiled_plan(
                                 assert function_astack is not None
                                 if dependency_cache is None:
                                     dependency_cache = {
-                                        steps[i].cache_key: slots[i] for i in range(idx)
+                                        steps[i].cache_key: slots[i]
+                                        for i in range(idx)
+                                        if steps[i].write_cache
                                     }
                                 return await _resume_from_plan_bailout(
                                     root_dependant=dependant,
@@ -8267,7 +8335,9 @@ async def _execute_compiled_plan(
                             assert function_astack is not None
                             if dependency_cache is None:
                                 dependency_cache = {
-                                    steps[i].cache_key: slots[i] for i in range(idx)
+                                    steps[i].cache_key: slots[i]
+                                    for i in range(idx)
+                                    if steps[i].write_cache
                                 }
                             return await _resume_from_plan_bailout(
                                 root_dependant=dependant,
@@ -8376,7 +8446,9 @@ async def _execute_compiled_plan(
                         assert function_astack is not None
                         if dependency_cache is None:
                             dependency_cache = {
-                                steps[i].cache_key: slots[i] for i in range(idx)
+                                steps[i].cache_key: slots[i]
+                                for i in range(idx)
+                                if steps[i].write_cache
                             }
                         return await _resume_from_plan_bailout(
                             root_dependant=dependant,
@@ -8416,9 +8488,9 @@ async def _execute_compiled_plan(
                         fast_agen = raw_res
 
         if fast_agen is not None:
+            use_fn = step.use_function_stack
             if (
-                request_astack is None
-                or (step.use_function_stack and function_astack is None)
+                request_astack is None or (use_fn and function_astack is None)
             ) and lazy_stacks_box is not None:
                 request_astack, function_astack = _materialize_lazy_stacks(
                     request,
@@ -8429,26 +8501,35 @@ async def _execute_compiled_plan(
                 )
                 lazy_stacks_box = None
             assert request_astack is not None
+            use_stack = function_astack if use_fn else request_astack
+            assert use_stack is not None
+            cached_batch = fn_batch if use_fn else req_batch
+            cached_entry = fn_batch_entry if use_fn else req_batch_entry
+            cached_cbs = fn_batch_cbs if use_fn else req_batch_cbs
+            cached_fast = fn_batch_fast if use_fn else req_batch_fast
             if (
-                not step.use_function_stack
-                and req_batch is not None
+                cached_batch is not None
                 and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
                 and _concurrency_mod.AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
                 and _DEFAULT_ASYNC_EXIT_STACK.enter_async_context
                 is _DEFAULT_ASYNC_EXIT_STACK_ENTER_ASYNC_CONTEXT
                 and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
                 is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
-                and "enter_async_context" not in request_astack.__dict__
-                and "__aexit__" not in request_astack.__dict__
-                and request_astack.__dict__.get("_exit_callbacks") is req_batch_cbs
-                and req_batch_cbs
-                and req_batch_cbs[-1] is req_batch_entry
+                and "enter_async_context" not in use_stack.__dict__
+                and "__aexit__" not in use_stack.__dict__
+                and use_stack.__dict__.get("_exit_callbacks") is cached_cbs
+                and cached_cbs
+                and cached_cbs[-1] is cached_entry
+                and type(req_scope_ag := request.scope) is dict
+                and type(cs_map := req_scope_ag.get("fastapi_async_cleanup_scopes"))
+                is dict
+                and cs_map.get(request_astack) is cached_batch._cleanup_scope
             ):
-                r_scope = req_batch._cleanup_scope
+                r_scope: Any = cached_batch._cleanup_scope
                 p_ws: bool = (
                     r_scope._shield
                     if (
-                        req_batch_fast
+                        cached_fast
                         and _ANYIO_ASYNCIO_CANCEL_SCOPE.shield
                         is _DEFAULT_ASYNCIO_CS_SHIELD
                     )
@@ -8462,15 +8543,11 @@ async def _execute_compiled_plan(
                 except BaseException:
                     r_scope.shield = p_ws
                     raise
-                cur_cbs = request_astack.__dict__.get("_exit_callbacks")
-                if (
-                    cur_cbs is req_batch_cbs
-                    and cur_cbs
-                    and cur_cbs[-1] is req_batch_entry
-                ):
-                    req_batch._entries.append((fast_agen, p_ws))
+                cur_cbs = use_stack.__dict__.get("_exit_callbacks")
+                if cur_cbs is cached_cbs and cur_cbs and cur_cbs[-1] is cached_entry:
+                    cached_batch._entries.append((fast_agen, p_ws))
                 elif type(cur_cbs) is deque:
-                    req_batch, req_batch_entry = _commit_direct_async_gen_batch(
+                    new_batch, new_entry = _commit_direct_async_gen_batch(
                         cur_cbs,
                         r_scope,
                         fast_agen,
@@ -8478,21 +8555,27 @@ async def _execute_compiled_plan(
                         None,
                         None,
                         None,
-                        req_batch_fast,
+                        cached_fast,
                     )
-                    req_batch_cbs = cur_cbs
+                    if use_fn:
+                        fn_batch = new_batch
+                        fn_batch_entry = new_entry
+                        fn_batch_cbs = cur_cbs
+                    else:
+                        req_batch = new_batch
+                        req_batch_entry = new_entry
+                        req_batch_cbs = cur_cbs
                 else:
-                    _push_direct_async_gen_fallback(
-                        request_astack, fast_agen, r_scope, p_ws
-                    )
-                    req_batch = None
-                    req_batch_entry = None
-                    req_batch_cbs = None
+                    _push_direct_async_gen_fallback(use_stack, fast_agen, r_scope, p_ws)
+                    if use_fn:
+                        fn_batch = None
+                        fn_batch_entry = None
+                        fn_batch_cbs = None
+                    else:
+                        req_batch = None
+                        req_batch_entry = None
+                        req_batch_cbs = None
             else:
-                use_stack = (
-                    function_astack if step.use_function_stack else request_astack
-                )
-                assert use_stack is not None
                 prep = _prepare_direct_async_gen_batch(
                     request.scope,
                     request_astack,
@@ -8551,7 +8634,12 @@ async def _execute_compiled_plan(
                         )
                         committed_batch = None
                         committed_entry = None
-                    if not step.use_function_stack:
+                    if use_fn:
+                        fn_batch = committed_batch
+                        fn_batch_entry = committed_entry
+                        fn_batch_cbs = cur_cbs if committed_batch is not None else None
+                        fn_batch_fast = p_fast
+                    else:
                         req_batch = committed_batch
                         req_batch_entry = committed_entry
                         req_batch_cbs = cur_cbs if committed_batch is not None else None
@@ -8752,7 +8840,7 @@ async def _execute_compiled_plan(
                         step_vals[step.websocket_param_name] = request
                     if step.background_tasks_param_name is not None:
                         if background_tasks is None:
-                            background_tasks = BackgroundTasks()
+                            background_tasks = _create_empty_background_tasks()
                         step_vals[step.background_tasks_param_name] = background_tasks
                     if step.response_param_name is not None:
                         if response is None:
@@ -8778,7 +8866,9 @@ async def _execute_compiled_plan(
                     assert function_astack is not None
                     if dependency_cache is None:
                         dependency_cache = {
-                            steps[i].cache_key: slots[i] for i in range(idx)
+                            steps[i].cache_key: slots[i]
+                            for i in range(idx)
+                            if steps[i].write_cache
                         }
                     return await _resume_from_plan_bailout(
                         root_dependant=dependant,
@@ -8862,7 +8952,7 @@ async def _execute_compiled_plan(
             cached_raw_h = _MISSING
 
         slots[idx] = solved
-        if dependency_cache is not None:
+        if dependency_cache is not None and step.write_cache:
             dependency_cache[step.cache_key] = solved
 
         if (
@@ -8887,7 +8977,9 @@ async def _execute_compiled_plan(
             assert function_astack is not None
             if dependency_cache is None:
                 dependency_cache = {
-                    steps[i].cache_key: slots[i] for i in range(idx + 1)
+                    steps[i].cache_key: slots[i]
+                    for i in range(idx + 1)
+                    if steps[i].write_cache
                 }
             return await _resume_from_plan_bailout(
                 root_dependant=dependant,
@@ -9096,6 +9188,36 @@ async def _execute_compiled_plan(
                     background_tasks,
                     response,
                 )
+        elif r_pk == _ROOT_POS_SPECIAL_ONLY:
+            r_pp_sp = root.pos_plan
+            r_arity_sp = r_pp_sp.arity
+            r_bg_p = r_pp_sp.bg_pos
+            r_resp_p = r_pp_sp.resp_pos
+            r_sec_p = r_pp_sp.sec_pos
+            if r_arity_sp == 1 and r_bg_p == 0:
+                if background_tasks is None:
+                    background_tasks = _create_empty_background_tasks()
+                return ((background_tasks,), None, background_tasks, response)
+            if r_arity_sp == 1 and r_resp_p == 0:
+                if response is None:
+                    response = _create_empty_response()
+                return ((response,), None, background_tasks, response)
+            r_args_sp: list[Any] = [None] * r_arity_sp
+            for arg_pos, slot_idx in r_pp_sp.slot_binds:
+                r_args_sp[arg_pos] = slots[slot_idx]
+            if r_bg_p >= 0:
+                if background_tasks is None:
+                    background_tasks = _create_empty_background_tasks()
+                r_args_sp[r_bg_p] = background_tasks
+            if r_resp_p >= 0:
+                if response is None:
+                    response = _create_empty_response()
+                r_args_sp[r_resp_p] = response
+            if r_sec_p >= 0:
+                r_args_sp[r_sec_p] = _make_security_scopes(
+                    root.oauth_scopes, root.oauth_scope_str
+                )
+            return (r_args_sp, None, background_tasks, response)
         else:
             (
                 r_pos_handled,
@@ -9247,7 +9369,7 @@ async def _execute_compiled_plan(
             root_vals[root.websocket_param_name] = request
         if root.background_tasks_param_name is not None:
             if background_tasks is None:
-                background_tasks = BackgroundTasks()
+                background_tasks = _create_empty_background_tasks()
             root_vals[root.background_tasks_param_name] = background_tasks
         if root.response_param_name is not None:
             if response is None:
@@ -9269,7 +9391,7 @@ async def _execute_compiled_plan(
 @overload
 def _execute_compiled_plan_sync(
     plan: _CompiledSolvePlan,
-    request: Request | WebSocket,
+    request: Request | WebSocket | None,
     body: Any,
     background_tasks: StarletteBackgroundTasks | None,
     response: Response | None,
@@ -9284,7 +9406,7 @@ def _execute_compiled_plan_sync(
 @overload
 def _execute_compiled_plan_sync(
     plan: _CompiledSolvePlan,
-    request: Request | WebSocket,
+    request: Request | WebSocket | None,
     body: Any,
     background_tasks: StarletteBackgroundTasks | None,
     response: Response | None,
@@ -9299,7 +9421,7 @@ def _execute_compiled_plan_sync(
 @overload
 def _execute_compiled_plan_sync(
     plan: _CompiledSolvePlan,
-    request: Request | WebSocket,
+    request: Request | WebSocket | None,
     body: Any,
     background_tasks: StarletteBackgroundTasks | None,
     response: Response | None,
@@ -9314,7 +9436,7 @@ def _execute_compiled_plan_sync(
 
 def _execute_compiled_plan_sync(
     plan: _CompiledSolvePlan,
-    request: Request | WebSocket,
+    request: Request | WebSocket | None,
     body: Any,
     background_tasks: StarletteBackgroundTasks | None,
     response: Response | None,
@@ -9334,8 +9456,63 @@ def _execute_compiled_plan_sync(
             response=response,
             dependency_cache={},
         )
-    steps = plan.steps
     root = plan.root
+    if not plan.needs_request:
+        if (
+            want_pos_args
+            and root.pos_plan is not None
+            and root.root_pos_kind == _ROOT_POS_SPECIAL_ONLY
+        ):
+            r_pp_nr = root.pos_plan
+            r_arity_nr = r_pp_nr.arity
+            r_bg_p_nr = r_pp_nr.bg_pos
+            r_resp_p_nr = r_pp_nr.resp_pos
+            r_sec_p_nr = r_pp_nr.sec_pos
+            if r_arity_nr == 1 and r_bg_p_nr == 0:
+                if background_tasks is None:
+                    background_tasks = _create_empty_background_tasks()
+                return ((background_tasks,), None, background_tasks, response)
+            if r_arity_nr == 1 and r_resp_p_nr == 0:
+                if response is None:
+                    response = _create_empty_response()
+                return ((response,), None, background_tasks, response)
+            r_args_nr: list[Any] = [None] * r_arity_nr
+            if r_bg_p_nr >= 0:
+                if background_tasks is None:
+                    background_tasks = _create_empty_background_tasks()
+                r_args_nr[r_bg_p_nr] = background_tasks
+            if r_resp_p_nr >= 0:
+                if response is None:
+                    response = _create_empty_response()
+                r_args_nr[r_resp_p_nr] = response
+            if r_sec_p_nr >= 0:
+                r_args_nr[r_sec_p_nr] = _make_security_scopes(
+                    root.oauth_scopes, root.oauth_scope_str
+                )
+            return (r_args_nr, None, background_tasks, response)
+        root_vals_nr: dict[str, Any] = {}
+        if root.background_tasks_param_name is not None:
+            if background_tasks is None:
+                background_tasks = _create_empty_background_tasks()
+            root_vals_nr[root.background_tasks_param_name] = background_tasks
+        if root.response_param_name is not None:
+            if response is None:
+                response = _create_empty_response()
+            root_vals_nr[root.response_param_name] = response
+        if root.security_scopes_param_name is not None:
+            root_vals_nr[root.security_scopes_param_name] = _make_security_scopes(
+                root.oauth_scopes, root.oauth_scope_str
+            )
+        return SolvedDependency(
+            values=root_vals_nr,
+            errors=[],
+            background_tasks=background_tasks,
+            response=response,
+            dependency_cache={},
+        )
+    if request is None:
+        return None
+    steps = plan.steps
     if steps and type(request) not in (Request, WebSocket):
         return None
     root_fast_body = root.fast_single_body
@@ -9379,7 +9556,7 @@ def _execute_compiled_plan_sync(
             if not handled_sec:
                 return None
             slots[idx] = solved_sec
-            if dependency_cache is not None:
+            if dependency_cache is not None and step.write_cache:
                 dependency_cache[step.cache_key] = solved_sec
             if (
                 overrides
@@ -9583,6 +9760,36 @@ def _execute_compiled_plan_sync(
                     background_tasks,
                     response,
                 )
+        elif r_pk == _ROOT_POS_SPECIAL_ONLY:
+            r_pp_sp = root.pos_plan
+            r_arity_sp = r_pp_sp.arity
+            r_bg_p = r_pp_sp.bg_pos
+            r_resp_p = r_pp_sp.resp_pos
+            r_sec_p = r_pp_sp.sec_pos
+            if r_arity_sp == 1 and r_bg_p == 0:
+                if background_tasks is None:
+                    background_tasks = _create_empty_background_tasks()
+                return ((background_tasks,), None, background_tasks, response)
+            if r_arity_sp == 1 and r_resp_p == 0:
+                if response is None:
+                    response = _create_empty_response()
+                return ((response,), None, background_tasks, response)
+            r_args_sp: list[Any] = [None] * r_arity_sp
+            for arg_pos, slot_idx in r_pp_sp.slot_binds:
+                r_args_sp[arg_pos] = slots[slot_idx]
+            if r_bg_p >= 0:
+                if background_tasks is None:
+                    background_tasks = _create_empty_background_tasks()
+                r_args_sp[r_bg_p] = background_tasks
+            if r_resp_p >= 0:
+                if response is None:
+                    response = _create_empty_response()
+                r_args_sp[r_resp_p] = response
+            if r_sec_p >= 0:
+                r_args_sp[r_sec_p] = _make_security_scopes(
+                    root.oauth_scopes, root.oauth_scope_str
+                )
+            return (r_args_sp, None, background_tasks, response)
         else:
             (
                 r_pos_handled,
@@ -9711,7 +9918,7 @@ def _execute_compiled_plan_sync(
             root_vals[root.websocket_param_name] = request
         if root.background_tasks_param_name is not None:
             if background_tasks is None:
-                background_tasks = BackgroundTasks()
+                background_tasks = _create_empty_background_tasks()
             root_vals[root.background_tasks_param_name] = background_tasks
         if root.response_param_name is not None:
             if response is None:
