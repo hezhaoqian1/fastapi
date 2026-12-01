@@ -1,5 +1,7 @@
 import asyncio
+import cProfile
 import gc
+import pstats
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator, MutableMapping
@@ -815,5 +817,382 @@ def test_pr55_async_sse_f2_no_deadlock_keepalive_and_backpressure(
         )
         assert "bg:sse-err" not in events
         assert events == ["dep:enter", "sse-err:finally", "dep:exit"]
+
+    anyio.run(_run, backend="asyncio")
+
+
+def test_pr55_fast_path_eliminates_anyio_task_group_on_unscoped_asyncio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+
+    async def req_dep() -> AsyncGenerator[str, None]:
+        yield "db"
+
+    @app.get("/raw")
+    async def raw_ep(
+        _d: Annotated[str, Depends(req_dep, scope="request")],
+    ) -> StreamingResponse:
+        async def _g() -> AsyncIterator[bytes]:
+            yield b"a"
+            yield b"b"
+
+        return StreamingResponse(_g())
+
+    @app.get("/sse", response_class=EventSourceResponse)
+    async def sse_ep(
+        _d: Annotated[str, Depends(req_dep, scope="request")],
+    ) -> AsyncIterator[_EventModel]:
+        yield _EventModel(seq=1, msg="one")
+        yield _EventModel(seq=2, msg="two")
+
+    async def _run() -> None:
+        async def _hit(path: str) -> bytes:
+            done = asyncio.Event()
+            chunks: list[bytes] = []
+
+            async def recv() -> dict[str, Any]:
+                await done.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(msg: MutableMapping[str, Any]) -> None:
+                if msg["type"] == "http.response.body":
+                    chunks.append(bytes(msg.get("body", b"")))
+                    if not msg.get("more_body", False):
+                        done.set()
+
+            await app(_make_scope(path, spec_version="2.3"), recv, send)
+            return b"".join(chunks)
+
+        # Warm up
+        assert await _hit("/raw") == b"ab"
+        assert b'"seq":1' in await _hit("/sse")
+
+        # Profile unscoped asyncio calls (matching uvicorn): zero AnyIO TaskGroup overhead
+        pr = cProfile.Profile()
+        pr.enable()
+        assert await _hit("/raw") == b"ab"
+        assert b'"seq":2' in await _hit("/sse")
+        pr.disable()
+
+        ps: Any = pstats.Stats(pr)
+        tg_calls = 0
+        for (_fn, _ln, name), (_cc, nc, _tt, _ct, _callers) in ps.stats.items():
+            if name in ("create_collapsing_task_group", "create_task_group"):
+                tg_calls += nc
+        assert tg_calls == 0, f"Expected 0 AnyIO TaskGroup calls, got {tg_calls}"
+
+        # Monkeypatch fallbacks MUST still fire on unscoped asyncio too
+        mp_hits: list[str] = []
+        orig_tg = anyio.create_task_group
+
+        def spy_tg() -> Any:
+            mp_hits.append("tg")
+            return orig_tg()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(anyio, "create_task_group", spy_tg)
+            assert await _hit("/raw") == b"ab"
+            assert b'"seq":1' in await _hit("/sse")
+        assert len(mp_hits) >= 2
+
+    anyio.run(_run, backend="asyncio")
+
+
+def test_pr55_gate2_pass1_concurrency_and_edge_case_regressions() -> None:
+    # Covers Gate-1 P0-0 and Gate-2 P0-1, P0-2, P0-3, P0-4, P1-1, P1-2, P2-1
+    app = FastAPI()
+    events: list[str] = []
+
+    async def req_dep() -> AsyncGenerator[str, None]:
+        events.append("dep:enter")
+        try:
+            yield "db"
+        finally:
+            events.append("dep:exit")
+
+    @app.get("/sync-fast")
+    async def sync_fast() -> StreamingResponse:
+        async def _g() -> AsyncIterator[bytes]:
+            yield b"fast"
+
+        return StreamingResponse(_g())
+
+    @app.get("/prestart-bg")
+    async def prestart_bg(bg: BackgroundTasks) -> StreamingResponse:
+        bg.add_task(events.append, "bg:ran")
+
+        async def _g() -> AsyncIterator[bytes]:
+            await asyncio.sleep(0.05)
+            yield b"late"
+
+        return StreamingResponse(_g())
+
+    @app.get("/double-cancel")
+    async def double_cancel(
+        _d: Annotated[str, Depends(req_dep, scope="request")],
+    ) -> StreamingResponse:
+        async def _g() -> AsyncIterator[bytes]:
+            try:
+                yield b"c0"
+                await asyncio.sleep(10)
+            finally:
+                with CancelScope(shield=True):
+                    await asyncio.sleep(0.02)
+                    events.append("stream:clean-done")
+
+        return StreamingResponse(_g())
+
+    @app.get("/sse-clean-cancel", response_class=EventSourceResponse)
+    async def sse_clean_cancel(
+        _d: Annotated[str, Depends(req_dep, scope="request")],
+    ) -> AsyncIterator[dict[str, int]]:
+        try:
+            yield {"i": 0}
+            await asyncio.sleep(10)
+        finally:
+            with CancelScope(shield=True):
+                await asyncio.sleep(0.02)
+                events.append("sse:clean-done")
+
+    @app.get("/sse-err-bg", response_class=EventSourceResponse)
+    async def sse_err_bg(bg: BackgroundTasks) -> AsyncIterator[dict[str, int]]:
+        bg.add_task(events.append, "bg:ran")
+        try:
+            yield {"i": 0}
+            raise ValueError("sse-crash")
+        finally:
+            events.append("gen:closed")
+
+    @app.get("/sse-transform-cleanup-err", response_class=EventSourceResponse)
+    async def sse_transform_cleanup_err() -> AsyncIterator[_EventModel]:
+        try:
+            bad: Any = {"seq": "not-an-int", "msg": "bad"}
+            yield bad
+        finally:
+            raise RuntimeError("cleanup-boom")
+
+    @app.get("/gen-raises-cancel")
+    async def gen_raises_cancel(bg: BackgroundTasks) -> StreamingResponse:
+        bg.add_task(events.append, "bg:ran")
+
+        async def _g() -> AsyncIterator[bytes]:
+            yield b"x"
+            raise asyncio.CancelledError()
+
+        return StreamingResponse(_g())
+
+    async def _run() -> None:
+        # Gate-1 P0-0: non-suspending receive() returning http.disconnect on tick 0
+        # with non-suspending send() still lets stream_task take its initial step
+        sent0: list[dict[str, Any]] = []
+
+        async def recv_sync_disc() -> dict[str, Any]:
+            return {"type": "http.disconnect"}
+
+        async def send_sync(msg: MutableMapping[str, Any]) -> None:
+            sent0.append(dict(msg))
+
+        await app(
+            _make_scope("/sync-fast", spec_version="2.3"), recv_sync_disc, send_sync
+        )
+        assert any(m["type"] == "http.response.start" for m in sent0)
+        assert any(m.get("body") == b"fast" for m in sent0)
+
+        # P0-1: external host_task.cancel() racing pre-start disconnect must NOT be swallowed
+        events.clear()
+        disc_ready = asyncio.Event()
+
+        async def recv_prestart() -> dict[str, Any]:
+            await disc_ready.wait()
+            return {"type": "http.disconnect"}
+
+        async def send_slow_start(msg: MutableMapping[str, Any]) -> None:
+            await asyncio.sleep(0.05)
+
+        t1 = asyncio.create_task(
+            app(
+                _make_scope("/prestart-bg", spec_version="2.3"),
+                recv_prestart,
+                send_slow_start,
+            )
+        )
+        await asyncio.sleep(0)
+        disc_ready.set()
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        assert "bg:ran" not in events
+
+        # P0-2: repeated external host_task.cancel() must NOT orphan stream_task before dep:exit
+        events.clear()
+        got_c0 = asyncio.Event()
+
+        async def recv_never() -> dict[str, Any]:
+            await asyncio.Future()
+            return {"type": "http.disconnect"}
+
+        async def send_c0(msg: MutableMapping[str, Any]) -> None:
+            if msg["type"] == "http.response.body" and msg.get("body") == b"c0":
+                got_c0.set()
+
+        t2 = asyncio.create_task(
+            app(_make_scope("/double-cancel", spec_version="2.3"), recv_never, send_c0)
+        )
+        await got_c0.wait()
+        t2.cancel()
+        await asyncio.sleep(0)
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+        assert events == ["dep:enter", "stream:clean-done", "dep:exit"]
+
+        # P0-3: external host_task.cancel() during SSE shielded cleanup must NOT orphan SSE task
+        events.clear()
+        sse_c0 = asyncio.Event()
+        sse_disc = asyncio.Event()
+
+        async def recv_sse_disc() -> dict[str, Any]:
+            await sse_disc.wait()
+            return {"type": "http.disconnect"}
+
+        async def send_sse_c0(msg: MutableMapping[str, Any]) -> None:
+            if msg["type"] == "http.response.body" and msg.get("body"):
+                sse_c0.set()
+
+        t3 = asyncio.create_task(
+            app(
+                _make_scope("/sse-clean-cancel", spec_version="2.3"),
+                recv_sse_disc,
+                send_sse_c0,
+            )
+        )
+        await sse_c0.wait()
+        sse_disc.set()
+        await asyncio.sleep(0.005)
+        t3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t3
+        assert events == ["dep:enter", "sse:clean-done", "dep:exit"]
+
+        # P0-4a: crashed SSE generator must NOT run BackgroundTasks when disconnect races slow send
+        events.clear()
+        in_send = asyncio.Event()
+        allow_send_done = asyncio.Event()
+
+        async def recv_race_disc() -> dict[str, Any]:
+            await in_send.wait()
+            await asyncio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def send_race(msg: MutableMapping[str, Any]) -> None:
+            if msg["type"] == "http.response.body" and msg.get("body"):
+                in_send.set()
+                await allow_send_done.wait()
+
+        with pytest.raises(ExceptionGroup):
+            await app(
+                _make_scope("/sse-err-bg", spec_version="2.3"),
+                recv_race_disc,
+                send_race,
+            )
+        assert events == ["gen:closed"]
+        assert "bg:ran" not in events
+
+        # P0-4b: crashed SSE generator must promptly cancel in-flight stalled/slow send()
+        events.clear()
+        send_cancelled = False
+        in_stalled_send = asyncio.Event()
+
+        @app.get("/sse-err-after-send", response_class=EventSourceResponse)
+        async def sse_err_after_send(
+            bg: BackgroundTasks,
+        ) -> AsyncIterator[dict[str, int]]:
+            bg.add_task(events.append, "bg:ran")
+            try:
+                yield {"i": 0}
+                await in_stalled_send.wait()
+                raise ValueError("sse-crash-mid-send")
+            finally:
+                events.append("gen:closed")
+
+        async def send_stalled(msg: MutableMapping[str, Any]) -> None:
+            nonlocal send_cancelled
+            if msg["type"] == "http.response.body" and msg.get("body"):
+                in_stalled_send.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    send_cancelled = True
+                    raise
+
+        with pytest.raises(ExceptionGroup):
+            await asyncio.wait_for(
+                app(
+                    _make_scope("/sse-err-after-send", spec_version="2.3"),
+                    recv_never,
+                    send_stalled,
+                ),
+                timeout=1.0,
+            )
+        assert send_cancelled is True
+        assert "bg:ran" not in events
+
+        # P0-4c: receive() swallowing CancelledError from crashed SSE producer must NOT run bg
+        events.clear()
+        in_stalled_send.clear()
+
+        async def recv_swallow_sse_err() -> dict[str, Any]:
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return {"type": "http.disconnect"}
+            return {"type": "http.disconnect"}
+
+        async def send_trigger_err(msg: MutableMapping[str, Any]) -> None:
+            if msg["type"] == "http.response.body" and msg.get("body"):
+                in_stalled_send.set()
+                await asyncio.sleep(5.0)
+
+        with pytest.raises(ExceptionGroup):
+            await asyncio.wait_for(
+                app(
+                    _make_scope("/sse-err-after-send", spec_version="2.3"),
+                    recv_swallow_sse_err,
+                    send_trigger_err,
+                ),
+                timeout=1.0,
+            )
+        assert events == ["gen:closed"]
+        assert "bg:ran" not in events
+
+        # P1-1: user-raised CancelledError in streaming generator matches Starlette (returns + bg runs)
+        events.clear()
+
+        async def send_discard(msg: MutableMapping[str, Any]) -> None:
+            pass
+
+        await app(
+            _make_scope("/gen-raises-cancel", spec_version="2.3"),
+            recv_never,
+            send_discard,
+        )
+        assert events == ["bg:ran"]
+
+        # P1-2: SSE transform error + cleanup error chains via try/finally (1-leaf RuntimeError)
+        with pytest.raises(ExceptionGroup) as eg_p12:
+            await app(
+                _make_scope("/sse-transform-cleanup-err", spec_version="2.3"),
+                recv_never,
+                send_discard,
+            )
+        assert [type(e) for e in eg_p12.value.exceptions] == [RuntimeError]
+        assert eg_p12.value.exceptions[0].__context__ is not None
+
+        # P2-1: scope["asgi"] = None falls back to Starlette and raises AttributeError
+        bad_scope = _make_scope("/sync-fast", spec_version="2.3")
+        bad_scope["asgi"] = None
+        with pytest.raises(AttributeError):
+            await app(bad_scope, recv_never, send_discard)
 
     anyio.run(_run, backend="asyncio")

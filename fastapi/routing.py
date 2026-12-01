@@ -70,7 +70,10 @@ from fastapi._form_limits import _FormLimits, _validate_form_limits
 from fastapi.concurrency import (
     _GET_CURRENT_EXCEPTION,
     _asyncio_checkpoint_is_noop,
+    _create_and_enter_cleanup_scope_fast,
     _DirectAsyncGenBatch,
+    _exit_cleanup_scope_fast,
+    _get_fast_asyncio_unscoped_host,
 )
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.dependencies import models as _dep_models
@@ -285,7 +288,55 @@ _STARLETTE_RESPONSES_NS: dict[str, Any] = (
     else {}
 )
 _DEFAULT_STREAMING_RESPONSE = StreamingResponse
+_DEFAULT_EVENT_SOURCE_RESPONSE = EventSourceResponse
 _DEFAULT_STREAMING_RESPONSE_INIT: Any = StreamingResponse.__init__
+_DEFAULT_STREAMING_RESPONSE_CALL: Any = StreamingResponse.__call__
+_DEFAULT_STREAMING_RESPONSE_STREAM: Any = StreamingResponse.stream_response
+_DEFAULT_STREAMING_RESPONSE_LISTEN: Any = StreamingResponse.listen_for_disconnect
+_DEFAULT_CREATE_COLLAPSING_TG: Any = _STARLETTE_RESPONSES_NS.get(
+    "create_collapsing_task_group"
+)
+_DEFAULT_STARLETTE_CLIENT_DISCONNECT: Any = _STARLETTE_RESPONSES_NS.get(
+    "ClientDisconnect"
+)
+_DEFAULT_ANYIO_CREATE_TASK_GROUP: Any = anyio.create_task_group
+_STARLETTE_UTILS_NS: dict[str, Any] = (
+    getattr(
+        _DEFAULT_CREATE_COLLAPSING_TG, "__wrapped__", _DEFAULT_CREATE_COLLAPSING_TG
+    ).__globals__
+    if isinstance(
+        getattr(
+            _DEFAULT_CREATE_COLLAPSING_TG, "__wrapped__", _DEFAULT_CREATE_COLLAPSING_TG
+        ),
+        types.FunctionType,
+    )
+    else {}
+)
+_CAN_FAST_STREAMING_RESPONSE_CALL: bool = (
+    isinstance(_DEFAULT_STREAMING_RESPONSE_CALL, types.FunctionType)
+    and _DEFAULT_STREAMING_RESPONSE_CALL.__module__ == "starlette.responses"
+    and _DEFAULT_STREAMING_RESPONSE_CALL.__qualname__ == "StreamingResponse.__call__"
+    and not hasattr(_DEFAULT_STREAMING_RESPONSE_CALL, "__wrapped__")
+    and isinstance(_DEFAULT_STREAMING_RESPONSE_STREAM, types.FunctionType)
+    and _DEFAULT_STREAMING_RESPONSE_STREAM.__module__ == "starlette.responses"
+    and _DEFAULT_STREAMING_RESPONSE_STREAM.__qualname__
+    == "StreamingResponse.stream_response"
+    and not hasattr(_DEFAULT_STREAMING_RESPONSE_STREAM, "__wrapped__")
+    and isinstance(_DEFAULT_STREAMING_RESPONSE_LISTEN, types.FunctionType)
+    and _DEFAULT_STREAMING_RESPONSE_LISTEN.__module__ == "starlette.responses"
+    and _DEFAULT_STREAMING_RESPONSE_LISTEN.__qualname__
+    == "StreamingResponse.listen_for_disconnect"
+    and not hasattr(_DEFAULT_STREAMING_RESPONSE_LISTEN, "__wrapped__")
+    and EventSourceResponse.__call__ is _DEFAULT_STREAMING_RESPONSE_CALL
+    and EventSourceResponse.stream_response is _DEFAULT_STREAMING_RESPONSE_STREAM
+    and EventSourceResponse.listen_for_disconnect is _DEFAULT_STREAMING_RESPONSE_LISTEN
+    and isinstance(_DEFAULT_CREATE_COLLAPSING_TG, types.FunctionType)
+    and _DEFAULT_CREATE_COLLAPSING_TG.__module__ == "starlette._utils"
+    and _DEFAULT_CREATE_COLLAPSING_TG.__qualname__ == "create_collapsing_task_group"
+    and _DEFAULT_STARLETTE_CLIENT_DISCONNECT is ClientDisconnect
+    and _STARLETTE_UTILS_NS.get("__name__") == "starlette._utils"
+    and _STARLETTE_UTILS_NS.get("anyio") is anyio
+)
 _DEFAULT_ITERATE_IN_THREADPOOL: Any = iterate_in_threadpool
 _DEFAULT_TO_THREAD_RUN_SYNC: Any = to_thread.run_sync
 _CAN_FAST_SYNC_STREAM_BRIDGE: bool = (
@@ -767,6 +818,251 @@ _CAN_FAST_STREAM_ITEM_FIELD: bool = (
 )
 
 
+async def _fast_stream_response_http(
+    response: StreamingResponse,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    started_box: list[bool],
+    request_stack: AsyncExitStack,
+) -> bool:
+    asgi_info = scope.get("asgi", _SCOPE_MISSING)
+    if asgi_info is _SCOPE_MISSING:
+        is_asgi_24 = False
+    elif type(asgi_info) is dict:
+        spec_ver_str = asgi_info.get("spec_version", "2.0")
+        if (
+            spec_ver_str == "2.3"
+            or spec_ver_str == "2.0"
+            or spec_ver_str == "2.1"
+            or spec_ver_str == "2.2"
+        ):
+            is_asgi_24 = False
+        elif spec_ver_str == "2.4" or spec_ver_str == "2.5":
+            is_asgi_24 = True
+        elif type(spec_ver_str) is str:
+            try:
+                is_asgi_24 = tuple(map(int, spec_ver_str.split("."))) >= (2, 4)
+            except ValueError:
+                return False
+        else:
+            return False
+    else:
+        return False
+
+    if is_asgi_24:
+        os_err: OSError | None = None
+        try:
+            started_box[0] = True
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": response.status_code,
+                    "headers": response.raw_headers,
+                }
+            )
+            charset = response.charset
+            async for chunk in response.body_iterator:
+                if (
+                    type(chunk) is not bytes
+                    and type(chunk) is not memoryview
+                    and not isinstance(chunk, bytes | memoryview)
+                ):
+                    chunk = chunk.encode(charset)
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": chunk,
+                        "more_body": True,
+                    }
+                )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b"",
+                    "more_body": False,
+                }
+            )
+        except OSError as exc:
+            os_err = exc
+        if os_err is not None:
+            cd_err = ClientDisconnect()
+            cd_err.__context__ = os_err
+            raise cd_err
+        bg = response.background
+        if bg is not None:
+            await bg()
+        return True
+
+    host_info = _get_fast_asyncio_unscoped_host(scope, request_stack)
+    if host_info is None:
+        return False
+    loop, host_task = host_info
+
+    stream_scope: Any = None
+    cancel_stream_requested = False
+    listen_exited = False
+    cancelled_by_stream = False
+    stream_exc: BaseException | None = None
+
+    async def _run_stream() -> None:
+        nonlocal stream_scope, cancelled_by_stream, stream_exc
+        (
+            sc,
+            st_task,
+            st_ref,
+            st_state,
+            st_fast,
+        ) = _create_and_enter_cleanup_scope_fast()
+        stream_scope = sc
+        if cancel_stream_requested:
+            # Match AnyIO TaskGroup (_task_started): calling sc.cancel() from
+            # current task schedules delivery via call_soon so synchronous
+            # non-suspending stream paths run their initial step while any
+            # suspending send()/body_iterator cancels immediately.
+            sc.cancel()
+        exc_type: type[BaseException] | None = None
+        exc_val: BaseException | None = None
+        exc_tb: types.TracebackType | None = None
+        try:
+            try:
+                started_box[0] = True
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": response.status_code,
+                        "headers": response.raw_headers,
+                    }
+                )
+                charset = response.charset
+                async for chunk in response.body_iterator:
+                    if (
+                        type(chunk) is not bytes
+                        and type(chunk) is not memoryview
+                        and not isinstance(chunk, bytes | memoryview)
+                    ):
+                        chunk = chunk.encode(charset)
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": chunk,
+                            "more_body": True,
+                        }
+                    )
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"",
+                        "more_body": False,
+                    }
+                )
+            except BaseException as exc:
+                exc_type = type(exc)
+                exc_val = exc
+                exc_tb = exc.__traceback__
+                if not _exit_cleanup_scope_fast(
+                    sc, st_task, st_ref, st_state, st_fast, exc_type, exc_val, exc_tb
+                ):
+                    if not isinstance(exc, asyncio.CancelledError):
+                        stream_exc = exc
+            else:
+                _exit_cleanup_scope_fast(
+                    sc, st_task, st_ref, st_state, st_fast, None, None, None
+                )
+        finally:
+            exc_tb = None
+            exc_val = None
+            exc_type = None
+            if not listen_exited and not host_task.done():
+                cancelled_by_stream = True
+                host_task.cancel()
+
+    stream_task = loop.create_task(_run_stream())
+    host_exc: BaseException | None = None
+    ext_cancel_during_teardown: asyncio.CancelledError | None = None
+    outer_cancelled = False
+    uncancelled = False
+    try:
+        try:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    break
+        except asyncio.CancelledError as cancel_exc:
+            if cancelled_by_stream:
+                host_task.uncancel()
+                uncancelled = True
+                if (
+                    host_task.cancelling() > 0
+                    or not _asyncio_checkpoint_is_noop(checkpoint_if_cancelled)[0]
+                ):
+                    outer_cancelled = True
+                    host_exc = cancel_exc
+            else:
+                outer_cancelled = True
+                host_exc = cancel_exc
+        except BaseException as exc:
+            host_exc = exc
+        finally:
+            listen_exited = True
+            if cancelled_by_stream and not uncancelled:
+                host_task.uncancel()
+                uncancelled = True
+            if not outer_cancelled and (
+                host_task.cancelling() > 0
+                or not _asyncio_checkpoint_is_noop(checkpoint_if_cancelled)[0]
+            ):
+                outer_cancelled = True
+    finally:
+        if not stream_task.done():
+            cancel_stream_requested = True
+            if stream_scope is not None:
+                stream_scope.cancel()
+            with anyio.CancelScope(shield=True):
+                while not stream_task.done():
+                    try:
+                        await asyncio.shield(stream_task)
+                    except asyncio.CancelledError as c_exc:
+                        if (
+                            not stream_task.done()
+                            or host_task.cancelling() > 0
+                            or not _asyncio_checkpoint_is_noop(checkpoint_if_cancelled)[
+                                0
+                            ]
+                        ):
+                            outer_cancelled = True
+                            if ext_cancel_during_teardown is None:
+                                ext_cancel_during_teardown = c_exc
+        if stream_task.done() and not stream_task.cancelled():
+            task_exc = stream_task.exception()
+            if task_exc is not None and stream_exc is None:
+                stream_exc = task_exc
+        stream_scope = None
+
+    if outer_cancelled:
+        if stream_exc is not None:
+            raise stream_exc
+        if host_exc is not None:
+            raise host_exc
+        if ext_cancel_during_teardown is not None:
+            raise ext_cancel_during_teardown
+        await checkpoint_if_cancelled()
+        raise asyncio.CancelledError()
+    if host_exc is not None and stream_exc is not None:
+        raise BaseExceptionGroup(
+            "unhandled errors in a TaskGroup", [host_exc, stream_exc]
+        )
+    if stream_exc is not None:
+        raise stream_exc
+    if host_exc is not None:
+        raise host_exc
+
+    bg = response.background
+    if bg is not None:
+        await bg()
+    return True
+
+
 # Copy of starlette.routing.request_response modified to include the
 # dependencies' AsyncExitStack
 def request_response(
@@ -948,6 +1244,60 @@ def request_response(
                                     bg = response.background
                                     if bg is not None:
                                         await bg()
+                                elif (
+                                    _CAN_FAST_STREAMING_RESPONSE_CALL
+                                    and scope["type"] == "http"
+                                    and (
+                                        resp_type is _DEFAULT_STREAMING_RESPONSE
+                                        or resp_type is _DEFAULT_EVENT_SOURCE_RESPONSE
+                                    )
+                                    and resp_type.__call__
+                                    is _DEFAULT_STREAMING_RESPONSE_CALL
+                                    and resp_type.stream_response
+                                    is _DEFAULT_STREAMING_RESPONSE_STREAM
+                                    and resp_type.listen_for_disconnect
+                                    is _DEFAULT_STREAMING_RESPONSE_LISTEN
+                                    and "__call__" not in response.__dict__
+                                    and "stream_response" not in response.__dict__
+                                    and "listen_for_disconnect" not in response.__dict__
+                                    and _STARLETTE_RESPONSES_NS.get(
+                                        "create_collapsing_task_group"
+                                    )
+                                    is _DEFAULT_CREATE_COLLAPSING_TG
+                                    and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
+                                    is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
+                                    and anyio.create_task_group
+                                    is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+                                    and _STARLETTE_UTILS_NS.get("anyio") is anyio
+                                ):
+                                    stream_started = [False]
+                                    try:
+                                        handled_stream = (
+                                            await _fast_stream_response_http(
+                                                cast(StreamingResponse, response),
+                                                scope,
+                                                receive,
+                                                send,
+                                                stream_started,
+                                                request_stack,
+                                            )
+                                        )
+                                    finally:
+                                        if stream_started[0]:
+                                            response_started = True
+                                    if not handled_stream:
+
+                                        async def _sender_stream_fb(
+                                            message: Message,
+                                        ) -> None:
+                                            nonlocal response_started
+                                            if message["type"] == "http.response.start":
+                                                response_started = True
+                                            await send(message)
+
+                                        await response(
+                                            scope, receive, _sender_stream_fb
+                                        )
                                 else:
 
                                     async def _sender(message: Message) -> None:
@@ -2567,6 +2917,7 @@ class _AsyncSSEChannel:
         "_send_closed",
         "_recv_closed",
         "_producer_woken",
+        "_exc",
     )
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -2578,6 +2929,7 @@ class _AsyncSSEChannel:
         self._send_closed = False
         self._recv_closed = False
         self._producer_woken = False
+        self._exc: BaseException | None = None
 
     async def send(self, item: bytes) -> bool:
         if self._recv_closed or self._send_closed:
@@ -2611,7 +2963,9 @@ class _AsyncSSEChannel:
         self._buf_has_item = True
         return True
 
-    def close_send(self) -> None:
+    def close_send(self, exc: BaseException | None = None) -> None:
+        if exc is not None and self._exc is None:
+            self._exc = exc
         if self._send_closed:
             return
         self._send_closed = True
@@ -2670,6 +3024,10 @@ class _AsyncSSEChannel:
             raise StopAsyncIteration
         if self._send_closed:
             await checkpoint_if_cancelled()
+            if self._exc is not None:
+                exc = self._exc
+                self._exc = None
+                raise exc
             raise StopAsyncIteration
         waiter: asyncio.Future[Any] = self._loop.create_future()
         self._item_waiter = waiter
@@ -2685,9 +3043,179 @@ class _AsyncSSEChannel:
         if res is _STREAM_END:
             if self._recv_closed:
                 await checkpoint_if_cancelled()
+                raise StopAsyncIteration
+            if self._exc is not None:
+                exc = self._exc
+                self._exc = None
+                raise exc
             raise StopAsyncIteration
         assert isinstance(res, bytes)
         return res
+
+
+class _AsyncSSEProducer:
+    """Direct single-task asyncio SSE producer without an AnyIO TaskGroup wrapper.
+
+    Spawns a single asyncio Task driving the async generator into `_AsyncSSEChannel`
+    and registers `__aexit__` directly on the request-scoped `AsyncExitStack`.
+    """
+
+    __slots__ = (
+        "_gen",
+        "_aiter",
+        "_transform",
+        "_loop",
+        "_host_task",
+        "_channel",
+        "_task",
+        "_closing",
+        "_finishing",
+        "_cleanup_done",
+        "_cancelled_host",
+        "_exc",
+    )
+
+    def __init__(
+        self,
+        gen: Any,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        host_task: asyncio.Task[Any],
+        transform: Callable[[Any], bytes],
+    ) -> None:
+        self._gen: Any = gen
+        self._aiter: AsyncIterator[Any] | None = None
+        self._transform: Callable[[Any], bytes] | None = transform
+        self._loop = loop
+        self._host_task: asyncio.Task[Any] | None = host_task
+        self._channel = _AsyncSSEChannel(loop)
+        self._closing = False
+        self._finishing = False
+        self._cleanup_done = False
+        self._cancelled_host = False
+        self._exc: BaseExceptionGroup[BaseException] | None = None
+        self._task: asyncio.Task[None] | None = loop.create_task(self._run())
+
+    async def _cleanup(self) -> None:
+        if self._cleanup_done:
+            return
+        self._cleanup_done = True
+        aiter = self._aiter
+        gen = self._gen
+        self._aiter = None
+        self._gen = None
+        self._transform = None
+        with anyio.CancelScope(shield=True):
+            await _close_async_iterable(aiter, gen)
+
+    async def _run(self) -> None:
+        final_exc: BaseException | None = None
+        try:
+            try:
+                if not self._closing:
+                    gen = self._gen
+                    transform = self._transform
+                    assert transform is not None
+                    channel = self._channel
+                    aiter: AsyncIterator[Any] = gen.__aiter__()
+                    self._aiter = aiter
+                    async for raw_item in aiter:
+                        if self._closing:
+                            break
+                        if not await channel.send(transform(raw_item)):
+                            break
+            finally:
+                self._finishing = True
+                await self._cleanup()
+        except asyncio.CancelledError as cancel_exc:
+            if not self._closing:
+                final_exc = cancel_exc
+        except BaseException as exc:
+            final_exc = exc
+
+        if final_exc is not None:
+            wrapped = BaseExceptionGroup("unhandled errors in a TaskGroup", [final_exc])
+            self._exc = wrapped
+            self._channel.close_send(wrapped)
+            host_task = self._host_task
+            if not self._closing and host_task is not None and not host_task.done():
+                self._cancelled_host = True
+                host_task.cancel()
+            final_exc = None
+        else:
+            self._channel.close_send()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: types.TracebackType | None,
+    ) -> bool:
+        self._closing = True
+        channel = self._channel
+        channel.close_receive()
+        host_task = self._host_task
+        if self._cancelled_host and host_task is not None:
+            self._cancelled_host = False
+            host_task.uncancel()
+        task = self._task
+        ext_cancel: asyncio.CancelledError | None = None
+        try:
+            if task is not None and not task.done():
+                with anyio.CancelScope(shield=True):
+                    if not self._finishing:
+                        task.cancel()
+                    while not task.done():
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError as c_exc:
+                            if (
+                                not task.done()
+                                or (
+                                    host_task is not None and host_task.cancelling() > 0
+                                )
+                                or not _asyncio_checkpoint_is_noop(
+                                    checkpoint_if_cancelled
+                                )[0]
+                            ):
+                                if ext_cancel is None:
+                                    ext_cancel = c_exc
+            if task is not None and task.done() and not task.cancelled():
+                task.exception()
+            if not self._cleanup_done:
+                await self._cleanup()
+            if self._cancelled_host and host_task is not None:
+                self._cancelled_host = False
+                host_task.uncancel()
+            pending = self._exc
+            if ext_cancel is not None:
+                if pending is not None and channel._exc is not None:
+                    channel._exc = None
+                    self._exc = None
+                    raise pending
+                raise ext_cancel
+            if pending is not None and channel._exc is not None:
+                channel._exc = None
+                self._exc = None
+                if exc_val is None or isinstance(exc_val, asyncio.CancelledError):
+                    raise pending
+                raise BaseExceptionGroup(
+                    "unhandled errors in a TaskGroup",
+                    [exc_val, *pending.exceptions],
+                )
+        finally:
+            if self._cancelled_host and host_task is not None:
+                self._cancelled_host = False
+                host_task.uncancel()
+            self._task = None
+            self._host_task = None
+            self._exc = None
+            channel._exc = None
+            self._gen = None
+            self._aiter = None
+            self._transform = None
+            ext_cancel = None
+        return False
 
 
 def _create_async_stream_content(
@@ -3408,12 +3936,20 @@ def get_request_handler(
                 sync_sse_guard: _SyncGeneratorStreamGuard | None = None
                 sse_aiter: AsyncIterator[Any] | None = None
                 sse_asyncio_loop: asyncio.AbstractEventLoop | None = None
+                sse_unscoped_host: (
+                    tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]] | None
+                ) = None
                 sync_sse_bridge_loop: asyncio.AbstractEventLoop | None = None
                 if is_async_gen:
-                    try:
-                        sse_asyncio_loop = asyncio.get_running_loop()
-                    except RuntimeError:
-                        sse_asyncio_loop = None
+                    if anyio.create_task_group is _DEFAULT_ANYIO_CREATE_TASK_GROUP:
+                        sse_unscoped_host = _get_fast_asyncio_unscoped_host(
+                            request.scope, async_exit_stack
+                        )
+                    if sse_unscoped_host is None:
+                        try:
+                            sse_asyncio_loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            sse_asyncio_loop = None
                 else:
                     sync_sse_bridge_loop = _get_sync_bridge_loop()
                     if sync_sse_bridge_loop is None:
@@ -3432,6 +3968,15 @@ def get_request_handler(
                     sse_stream_content: AsyncIterator[bytes] | Iterator[bytes] = (
                         sync_sse_bridge
                     )
+                elif sse_unscoped_host is not None:
+                    sse_producer = _AsyncSSEProducer(
+                        sse_gen,
+                        loop=sse_unscoped_host[0],
+                        host_task=sse_unscoped_host[1],
+                        transform=_serialize_sse_item,
+                    )
+                    async_exit_stack.push_async_exit(sse_producer.__aexit__)
+                    sse_stream_content = sse_producer._channel
                 elif sse_asyncio_loop is not None:
 
                     @asynccontextmanager

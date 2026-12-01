@@ -481,6 +481,135 @@ def _create_and_enter_cleanup_scope_fast() -> tuple[
     return scope_fallback.__enter__(), None, None, None, False
 
 
+def _exit_cleanup_scope_fast(
+    scope: Any,
+    host_task: asyncio.Task[Any] | None,
+    task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None,
+    task_state: Any,
+    fast_asyncio: bool,
+    exc_type: type[BaseException] | None,
+    exc_val: BaseException | None,
+    exc_tb: TracebackType | None,
+) -> bool:
+    if (
+        fast_asyncio
+        and exc_val is None
+        and _ANYIO_ASYNCIO_CANCEL_SCOPE.__exit__ is _DEFAULT_ASYNCIO_CS_EXIT
+        and _ANYIO_ASYNCIO_MODULE_DICT["_task_states"] is _ANYIO_ASYNCIO_TASK_STATES
+        and _ANYIO_ASYNCIO_MODULE_DICT["current_task"] is _DEFAULT_ASYNCIO_CURRENT_TASK
+        and scope._active
+        and not scope._cancel_called
+        and not scope._pending_uncancellations
+        and scope._timeout_handle is None
+        and scope._parent_scope is None
+        and host_task is scope._host_task
+        and host_task is not None
+        and _DEFAULT_ASYNCIO_CURRENT_TASK() is host_task
+        and task_ref is not None
+        and _ANYIO_ASYNCIO_TASK_STATES_DATA.get(task_ref) is task_state
+        and task_state is not None
+        and task_state.cancel_scope is scope
+        and host_task in scope._tasks
+    ):
+        scope._active = False
+        scope._tasks.remove(host_task)
+        task_state.cancel_scope = None
+        scope._host_task = None
+        return False
+    return bool(scope.__exit__(exc_type, exc_val, exc_tb))
+
+
+def _get_fast_asyncio_unscoped_host(
+    request_scope: Any,
+    request_stack: AsyncExitStack,
+) -> tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]] | None:
+    if (
+        _CAN_FAST_ASYNCIO_CANCEL_SCOPE_LIFECYCLE
+        and CancelScope is _DEFAULT_ANYIO_CANCEL_SCOPE
+    ):
+        try:
+            try:
+                lb_ok = _ANYIO_LOADED_BACKENDS["asyncio"] is _ANYIO_ASYNCIO_BACKEND
+            except KeyError:
+                lb_ok = True
+            if (
+                lb_ok
+                and _DEFAULT_ANYIO_CANCEL_SCOPE.__new__
+                is _DEFAULT_ANYIO_CANCEL_SCOPE_NEW
+                and _ANYIO_TASKS_DICT["get_async_backend"]
+                is _DEFAULT_ANYIO_GET_ASYNC_BACKEND
+                and _ANYIO_EVENTLOOP_DICT["current_async_library"]
+                is _DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY
+                and _ANYIO_EVENTLOOP_DICT["loaded_backends"] is _ANYIO_LOADED_BACKENDS
+                and _ANYIO_EVENTLOOP_DICT["sniffio"] is _DEFAULT_EVENTLOOP_SNIFFIO
+                and _ANYIO_ASYNCIO_MODULE_DICT["backend_class"]
+                is _ANYIO_ASYNCIO_BACKEND
+                and _ANYIO_ASYNCIO_MODULE_DICT["CancelScope"]
+                is _ANYIO_ASYNCIO_CANCEL_SCOPE
+                and _ANYIO_ASYNCIO_MODULE_DICT["TaskState"] is _ANYIO_ASYNCIO_TASK_STATE
+                and _ANYIO_ASYNCIO_MODULE_DICT["_task_states"]
+                is _ANYIO_ASYNCIO_TASK_STATES
+                and _ANYIO_ASYNCIO_MODULE_DICT["current_task"]
+                is _DEFAULT_ASYNCIO_CURRENT_TASK
+                and _ANYIO_ASYNCIO_BACKEND_DICT["create_cancel_scope"]
+                is _DEFAULT_ASYNCIO_CREATE_CANCEL_SCOPE_ATTR
+                and _ANYIO_ASYNCIO_CANCEL_SCOPE.__new__ is _DEFAULT_ASYNCIO_CS_NEW
+                and _ANYIO_ASYNCIO_CANCEL_SCOPE.__init__ is _DEFAULT_ASYNCIO_CS_INIT
+                and _ANYIO_ASYNCIO_CANCEL_SCOPE.__enter__ is _DEFAULT_ASYNCIO_CS_ENTER
+                and _ANYIO_ASYNCIO_CANCEL_SCOPE.__exit__ is _DEFAULT_ASYNCIO_CS_EXIT
+                and _ANYIO_ASYNCIO_TASK_STATE.__init__
+                is _DEFAULT_ASYNCIO_TASK_STATE_INIT
+                and (
+                    not _HAS_SNIFFIO
+                    or (
+                        _SNIFFIO_MODULE_DICT["current_async_library"]
+                        is _DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY
+                        and (
+                            (tl_name := _SNIFFIO_THREAD_LOCAL.name) is None
+                            or tl_name == "asyncio"
+                        )
+                        and (
+                            (cvar_val := _SNIFFIO_CVAR.get()) is None
+                            or cvar_val == "asyncio"
+                        )
+                    )
+                )
+            ):
+                host_task = _DEFAULT_ASYNCIO_CURRENT_TASK()
+                if host_task is not None and host_task.cancelling() == 0:
+                    loop = host_task.get_loop()
+                    if loop.get_task_factory() is None:
+                        state = _ANYIO_ASYNCIO_TASK_STATES_DATA.get(
+                            weakref.ref(host_task)
+                        )
+                        if state is not None and state.cancel_scope is not None:
+                            cs = state.cancel_scope
+                            cleanup_scopes = (
+                                request_scope.get("fastapi_async_cleanup_scopes")
+                                if type(request_scope) is dict
+                                else None
+                            )
+                            req_cs = (
+                                cleanup_scopes.get(request_stack)
+                                if type(cleanup_scopes) is dict
+                                else None
+                            )
+                            if (
+                                req_cs is None
+                                or cs is not req_cs
+                                or type(cs) is not _ANYIO_ASYNCIO_CANCEL_SCOPE
+                                or cs._parent_scope is not None
+                                or cs._cancel_called
+                                or cs._deadline != _MATH_INF
+                                or cs._shield
+                            ):
+                                return None
+                        return loop, host_task
+        except (KeyError, RuntimeError):
+            pass
+    return None
+
+
 def _asyncio_checkpoint_is_noop(
     caller_checkpoint_fn: Any,
     cached_task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None,
