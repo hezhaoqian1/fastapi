@@ -9,7 +9,7 @@
 - **只本地提交，暂停 `git push`**：GitHub 登录尚未恢复，**不要运行 `git push`**，等用户明确通知后再推。
 - **子代理模型规则**：派子代理一律使用 `Model: "inherit"`（Neon xhigh），**不要显式指定旧模型 key**（曾触发 `unknown model key MODEL_PLACEHOLDER_M535`）。
 - **开发流程与门禁**：严格「Step 0 语义锁测试在未改生产代码前跑绿并提交 → 实现 → 静态检查 + Gate-1 全量 `pytest` + Gate-2 `Model: "inherit"` 只读对抗 diff 审查 → 双通过后本地提交」；零作弊门禁（新增/修改代码及测试中零 `pytest.skip` / `.skip(` / `xfail` / `# type: ignore` / `# ty: ignore` / `# noqa` / `time.sleep`）；不改原生 `tests/` 断言；Windows PowerShell 5.1 命令串联用 `;` 不用 `&&`。
-- **子代理 / 后台任务**：当前常驻只读 `diff-reviewer`（Neon xhigh `inherit`）：`51eac379-9dfb-4e1c-b50e-8377b952e6c3`（PR #56 Pass-1/2/3 `APPROVE`，按 `SUBAGENT_POLICY.md` 长期复用）；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-17`。
+- **子代理 / 后台任务**：当前常驻只读 `diff-reviewer`（Neon xhigh `inherit`）：`3eec275d-a45c-4ce8-a00c-f10517aa050b`（PR #57 Pass-2/3 `APPROVE`，替代已结束的旧 `51eac379`）；常驻深度调研 `deep-investigator`：`c325a5fd-53d8-4ea0-a840-da48008af0af`；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-495`。
 
 ### 2. 近期已完成并提交（均在 `ai-lab/fastapi-hardening` 本地，双门禁全过）
 - **`5eb27ee`（PR #52）**：受约束标量 Header 快速提取 + `_PlanNode` 位置参数分发 + 惰性 `dependency_cache`（`6,108 passed`；6 层纯 async DI `-20.5%`，5 层含 yield `-9.6%`）。
@@ -20,9 +20,13 @@
   - vs PR #55 `ccea864`：`json_all` **`2,675.8 → 2,817.3 req/s`（`+5.3%`，3/3，峰值 `3,206.7`）**，`mixed`（5 对）**`2,325.4 → 2,492.0 req/s`（`+7.2%`，峰值 `3,034.1`）**，`jsonl-sync` p50/p95 **`15.0/23.0 → 13.0/19.0 ms`**；
   - vs 上游 `05e6df7`：`mixed` **`770.7 → 2,099.2 req/s`（`2.72×`，p50 `17.0→4.0ms`）**，Server RSS **`103.75 → 78.65 MiB`（`-24.2%`）**；
   - `bench_uvicorn_realistic.py --profile` 总调用 **`146,772`**，`tracemalloc` 峰值 **`0.292 MiB`**，`iterencode`/`_encode_dict`/`jsonable_encoder`/`JSONResponse.render` 全部清零。
+- **`68fdde4`（Step 0）+ `0ff79cb`（PR #57）**：融合直接 HTTP 分发 & 零包装路由执行 `_FusedAPIRouteApp`（`co_cellvars == ()`，返回绑定协程方法 `__call__` 原生兼容 Python 3.11–3.15）+ 按需延迟物化 `AsyncExitStack`（自有 3 槽 `lazy_stacks_box`）+ 跳过 `Request.__init__`/`JSONResponse.__init__`（`6,159 passed`，新 `diff-reviewer` `3eec275d` Pass-3 `APPROVE`）。200 路由真实 `uvicorn + Locust` 交替 A/B（`u=16`，0 失败 0/0 泄漏）：
+  - vs PR #56 `bfca5b5`：`mixed`（5 对）**`1,891.8 → 2,182.6 req/s`（`1.15×` / `+15.4%`，4/5 胜，峰值 `2,590.1`，p50/p95/p99 `6/20/28 → 5/17/22 ms`）**，`json_all`（3 对）**`3,251.1 → 3,341.7 req/s`（`+2.8%`，峰值 **`3,477.6 req/s`**）**；
+  - vs 上游 `05e6df7`：`mixed`（3 对）中位 **`836.9 → 1,740.7 req/s`（`2.08×`，3/3 全胜，安静首对 `3.34×` `2,507.1 req/s`）**，Server RSS **`105.38 → 79.22 MiB`（`-24.8%`）**；
+  - `bench_uvicorn_realistic.py --profile` 总调用再创新低 **`142,163`（较 `49dee75` 少 `10.01×`）**，`tracemalloc` 峰值 **`0.287 MiB`**，Server RSS Peak **`86.61 MiB`**。
 
 ### 3. 下一步计划
-- 分析 PR #56 11,410 请求实时 Locust `cProfile`（剩余热点在 `routing.py:request_response` / `get_request_handler` / `APIRouter.app` / `utils.py:_execute_compiled_plan` / `applications.py:__call__`），选定并启动 **PR #57**（Step 0 语义锁 → 实现 → 双门禁）。
+- 分析 PR #57 19,811 请求实时 Locust `cProfile`（剩余最大热点：`routing.py:_run_stream` `2.373s` / `_AsyncGeneratorStreamRunner` 双任务双 Future 乒乓 + 流式端点仍回退 `routing.py:4429(app)` + `_wake_consumer_from_worker` + `_prepare_json_response_value` `0.347s`），由 `deep-investigator`（`c325a5fd`）定稿 **PR #58** 蓝图并按 Step 0 → 实现 → 双门禁推进。
 
 ### 6. 常用测试与基准命令（PowerShell 5.1，严格单重任务不并发）
 ```powershell
