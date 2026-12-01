@@ -1,4 +1,4 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 02:15 Milestone (Audit-13B `4e660f7` 零遗留 + PR #51 `c57f822` 跨路由 DI 分析与子树缓存落地，`6,100 passed`，Neon xhigh Gate-2 `APPROVE`)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 15:05 Milestone (PR #52 `5eb27ee` + PR #53 `b8e7169` 单请求 DI 与 `async yield` 清理双刀落地，`6,122 passed`，Neon xhigh Gate-2 `APPROVE`，已推 `github`)
 
 ## PR #9 – PR #32 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入）** — `5,640 passed`，`diff-reviewer` `APPROVE`，`SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零。
@@ -146,6 +146,13 @@
     - `500r_modular_2lvl`（312 schemas）：注册 **`309.86 → 257.11 ms`（`1.21×`，`-17.0%`）**；
     - `500r_enterprise_3lvl`（312 schemas）：注册 **`287.08 → 249.46 ms`（`1.15×`，`-13.1%`）**；
   - **两道门禁验收**：Gate-1 全量 **`6,100 passed, 41 skipped, 1 xfailed, 0 failed`（91.45s）**，`ruff`/`format`/`ty`/`mypy` 全 0 错（57 源文件）；**Gate-2 升级为 Neon xhigh（`Model: "inherit"`）** 首轮揪出 5 项真实 P1/P2 边界缺陷并经修复后复审实测给出 **`VERDICT: APPROVE`**！
+- **PR #51 P3 收口（`eaac9b4`）**：**✅ 可以并（已合入并推 `github`）** — 对齐 varargs+kwonly 签名快照顺序并收窄 `Decimal`/`datetime` 不可变判定，`6,100 passed`，Neon xhigh Gate-2 `APPROVE`。
+- **PR #52（`5eb27ee`，受约束标量 Header 快速提取 + 位置参数步骤分发 + 惰性 `dependency_cache`）**：**✅ 可以并（已合入并推 `github`）** — [dependencies/utils.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py) + [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 扩展 `_compile_fast_headers` 覆盖受约束标量 Header（预绑定 `ta.validator.validate_python` + `pydantic_complete` 守卫修复 Neon xhigh Pass-1 捕出的未解析 `ForwardRef`/`defer_build` `MockValSer` P1 崩溃），在 `_PlanNode` 引入无 kwarg 位置直调快路径并延迟 `dependency_cache` 分配：
+  - **5–6 层 DI 3 组交替 A/B 中位数（`eaac9b4 → 5eb27ee`，15k req/run）**：`direct_di_w2`（6 层纯 async DI）**`16.52 → 13.13 µs`（`-20.5%` / `1.26×`）**，`direct_di_w1`（5 层含 2× `async yield`）**`32.67 → 29.54 µs`（`-9.6%` / `1.11×`）**，E2E ASGI `w2_6layer_async` **`-4.6%`**（`122 → 112` calls/req）、`w1_5layer_yield` **`-4.0%`**（`208 → 198` calls/req）、`w0_no_di` **`-3.1%`**（`85 → 82` calls/req）；
+  - +8 条语义锁单测（[test_pr52_fast_constrained_headers_and_compiled_plan_dispatch.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr52_fast_constrained_headers_and_compiled_plan_dispatch.py)），全量 **`6,108 passed, 41 skipped, 1 xfailed, 0 failed`（87.87s）**，Neon xhigh Gate-2 Pass-2 **`VERDICT: APPROVE`**！
+- **PR #53（`b8e7169`，连续 `async yield` 依赖批量清理 + 快速 AnyIO `CancelScope` 生命周期 + 单入口直接退出）**：**✅ 可以并（已合入并推 `github`）** — [concurrency.py](file:///D:/oss-labs/fastapi/fastapi/concurrency.py) + [dependencies/utils.py](file:///D:/oss-labs/fastapi/fastapi/dependencies/utils.py) + [routing.py](file:///D:/oss-labs/fastapi/fastapi/routing.py) 新增 slotted `_DirectAsyncGenBatch`（合并连续 `async yield` 清理回调、导入期探测 `_EXPECTED_ASYNCIO_CS_SLOTS` 实现未篡改 AnyIO `CancelScope`/`TaskState` 内联进出、`_aexit_fast_no_exc` 复用 `scope_verified_clean`）、在 `_execute_compiled_plan` 缓存同请求 `req_batch` 省去第 2..N 步包装协程，并在 `request_response` 对单条目 `function_stack`/`request_stack` 走直接退出（完整守卫 Neon xhigh Pass-1 揪出的 3 项真实 P1：外层活跃 `except` 块 `_GET_CURRENT_EXCEPTION() is None` 与 `frame_exc`、迟注册回调退出 `except` 块后再调 `_DEFAULT_ASYNC_EXIT_STACK_AEXIT`、以及 `AsyncExitStack.pop_all()` 跨步/预 yield 重读 `_exit_callbacks` 与非 `deque` 回退）：
+  - **实测收益（`5eb27ee → b8e7169`）**：隔离 `async yield` 微基准 2-dep **`16.37 → 8.73 µs`（`-46.7%` / `1.88×`，退出阶段 `2.48×`）**、10-dep **`32.38 → 20.42 µs`（`-37.0%` / `1.59×`）**；5 组交替 A/B 端到端 ASGI：`w1_5layer_yield` calls **`198 → 151`（`-23.7%`，wall `-10.7%`）**，`w4_10yield` calls **`383 → 224`（`-41.5%`，CPU `-6.4%` 5/5 全胜）**，`direct_di_w4_10yield` CPU **`-12.5%`（`1.14×`）**；
+  - +14 条语义锁与 Gate-2 回归单测（[test_pr53_direct_async_gen_batch_semantic_lock.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr53_direct_async_gen_batch_semantic_lock.py)，覆盖 `asyncio`+`trio`、混合 scope、迟回调异常链、外层 `except`、`pop_all()`、`gc.disable()` 零引用环与全量 monkeypatch），全量 **`6,122 passed, 41 skipped, 1 xfailed, 0 failed`（135.93s）**，`ruff`/`format`/`ty`/`mypy` 全 0 错（57 源文件），Neon xhigh Gate-2 Pass-2 **`VERDICT: APPROVE`**！
 
 ## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：
@@ -166,7 +173,7 @@
 | `diamond_depth10_security` | `409.18 -> 0.90 ms` (**455.7×**) | `2,048 -> 22` | `8,280.90 -> 30.60 µs` (**270.6×**) | — |
 | `diamond_depth8_uploadfile` | `93.42 -> 0.39 ms` (**240.8×**) | `512 -> 18` | `296,010.55 -> 401.35 µs` (**737.5×**) | — |
 
-- **当前状态**：Audit-13B（`4e660f7`）与 PR #51 跨路由 DI 分析与子树缓存（`c57f822`，`6,100 passed`，Neon xhigh Gate-2 `APPROVE`）已全部双闸门落地于本地分支 `ai-lab/fastapi-hardening`（遵循用户要求暂不 `git push`）。重依赖 500 路由真实应用上，共享 DI 子树开销已从注册阶段占比 ~27% 压至 ~7%；剩余约 75% 的注册开销主要位于唯一端点参数与 `response_model` / `responses={404: ErrorEnvelope}` 的 `create_model_field` + `compile_path`。
+- **当前状态**：PR #51（`c57f822`/`eaac9b4`）、PR #52（`5eb27ee`）、PR #53（`b8e7169`，`6,122 passed`，Neon xhigh Gate-2 `APPROVE`）已全部双闸门落地并推送至 `github/ai-lab/fastapi-hardening`。下一步正在开展 **200 路由真实 `uvicorn + Locust` A/B 整机 RPS 压测（`05e6df7` vs `HEAD`）与服务端 `cProfile`**，据此锁定最大剩余热点继续深度推进。
 
 ## Ready-to-PR Upstream Branches (`origin/master` @ `05e6df7`, FastAPI `0.165.0`)
 | # | Branch Name | Commit | What It Fixes & Verified Impact | Native Gate & Review | Fork `github` Sync |
