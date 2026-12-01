@@ -39,6 +39,7 @@ from typing import (
 )
 
 from anyio import CancelScope
+from anyio import to_thread as _anyio_to_thread
 from fastapi import concurrency as _concurrency_mod
 from fastapi import params
 from fastapi._compat import (
@@ -174,6 +175,7 @@ from starlette.requests import HTTPConnection, Request
 from starlette.responses import Response
 from starlette.types import Message, Send
 from starlette.websockets import WebSocket
+from typing_extensions import Doc as _DOC_TYPE
 from typing_inspection.typing_objects import is_typealiastype
 
 multipart_not_installed_error = (
@@ -5735,6 +5737,883 @@ def _extract_fast_single_body(
     return True, _validate_fast_single_body_committed(spec, body, out_vals)
 
 
+_DEFAULT_FORM_DATA_GET: Any = FormData.get
+_DEFAULT_FORM_DATA_GETITEM: Any = FormData.__getitem__
+_DEFAULT_FORM_DATA_GETLIST: Any = FormData.getlist
+_DEFAULT_RUN_IN_THREADPOOL: Any = run_in_threadpool
+_DEFAULT_TO_THREAD_RUN_SYNC: Any = _anyio_to_thread.run_sync
+
+_FastCookieFieldTuple = _FastQueryFieldTuple
+_FastFormFieldTuple = _FastQueryFieldTuple
+
+
+@dataclass(frozen=True, slots=True)
+class _FastCookieModelSpec:
+    field: ModelField
+    field_info: Any
+    config: Any
+    field_name: str
+    type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any]
+    model: type[BaseModel]
+    core_schema: Any
+    model_config: Any
+    in_value: str
+    scalar_entries: tuple[tuple[str, str], ...]
+    single_processed_keys: frozenset[str]
+
+
+_FastCookieSpec = _FastCookieModelSpec | tuple[_FastCookieFieldTuple, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _FastFormModelSpec:
+    field: ModelField
+    field_info: Any
+    config: Any
+    field_name: str
+    type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any]
+    model: type[BaseModel]
+    core_schema: Any
+    model_config: Any
+    scalar_entries: tuple[tuple[str, str], ...]
+    single_processed_keys: frozenset[str]
+
+
+_FastFormSpec = _FastFormModelSpec | tuple[_FastFormFieldTuple, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _FastOAuth2FormSpec:
+    expected_cls: type[Any]
+    expected_init: Any
+    base_cls: type[Any]
+    expected_base_init: Any
+    form_specs: tuple[_FastFormFieldTuple, ...]
+
+
+def _compile_fast_cookies(
+    fields: list[ModelField] | None,
+) -> _FastCookieSpec | None:
+    if not fields:
+        return None
+    if len(fields) == 1:
+        f0 = fields[0]
+        meta0 = _get_param_field_meta(f0)
+        model = meta0.param_model
+        if model is not None:
+            fi0 = f0.field_info
+            ann0: Any = fi0.annotation
+            if (
+                type(f0) is not ModelField
+                or ann0 is not model
+                or fi0.metadata
+                or meta0.in_value is None
+            ):
+                return None
+            plan = _get_param_model_plan(
+                f0,
+                meta0,
+                model,
+                is_headers=False,
+                default_convert_underscores=False,
+            )
+            if not plan.skip_extras or plan.single_processed_keys is None:
+                return None
+            ta0 = f0._type_adapter
+            if type(ta0) is not TypeAdapter or not getattr(
+                ta0, "pydantic_complete", False
+            ):
+                return None
+            scalar_list: list[tuple[str, str]] = []
+            seen_keys: set[str] = set()
+            for (
+                _sub_f,
+                f_meta,
+                _als,
+                s_alias,
+                s_req_alias,
+                _h_loc,
+            ) in plan.entries:
+                if (
+                    s_alias is None
+                    or s_req_alias is None
+                    or f_meta.is_sequence
+                    or f_meta.is_json
+                    or s_req_alias in seen_keys
+                ):
+                    return None
+                seen_keys.add(s_req_alias)
+                scalar_list.append((s_req_alias, s_alias))
+            val0 = ta0.validator
+            return _FastCookieModelSpec(
+                field=f0,
+                field_info=fi0,
+                config=f0.config,
+                field_name=f0.name,
+                type_adapter=ta0,
+                validator=val0,
+                validate_python=val0.validate_python,
+                model=model,
+                core_schema=plan.core_schema,
+                model_config=plan.model_config,
+                in_value=meta0.in_value,
+                scalar_entries=tuple(scalar_list),
+                single_processed_keys=plan.single_processed_keys,
+            )
+    specs: list[_FastCookieFieldTuple] = []
+    for field in fields:
+        if type(field) is not ModelField:
+            return None
+        ta = field._type_adapter
+        if type(ta) is not TypeAdapter or not getattr(ta, "pydantic_complete", False):
+            return None
+        meta = _get_param_field_meta(field)
+        if (
+            meta.param_model is not None
+            or meta.is_json
+            or meta.is_sequence
+            or meta.single_request_alias is None
+            or meta.single_loc is None
+        ):
+            return None
+        fi = field.field_info
+        if fi.default_factory is not None or fi.validate_default:
+            return None
+        is_required = fi.is_required()
+        if not is_required and meta.immutable_default is _MISSING:
+            return None
+        validator = ta.validator
+        specs.append(
+            (
+                field,
+                fi,
+                field.config,
+                field.name,
+                ta,
+                validator,
+                validator.validate_python,
+                meta.single_request_alias,
+                meta.single_loc,
+                fi.alias,
+                fi.validation_alias,
+                fi.annotation,
+                fi.default,
+                meta.immutable_default,
+                meta.is_plain_str,
+            )
+        )
+    return tuple(specs)
+
+
+def _can_extract_fast_cookie_model(spec: _FastCookieModelSpec) -> bool:
+    f = spec.field
+    fi = spec.field_info
+    ta = spec.type_adapter
+    return (
+        ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+        and request_params_to_args is _DEFAULT_REQUEST_PARAMS_TO_ARGS
+        and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+        and f.field_info is fi
+        and f.config is spec.config
+        and f.name == spec.field_name
+        and f._type_adapter is ta
+        and "validate" not in f.__dict__
+        and "validate_python" not in ta.__dict__
+        and ta.validator is spec.validator
+        and fi.annotation is spec.model
+        and not fi.metadata
+        and getattr(spec.model, "__pydantic_core_schema__", None) is spec.core_schema
+        and spec.model.model_config == spec.model_config
+    )
+
+
+def _validate_fast_cookie_model_committed(
+    spec: _FastCookieModelSpec,
+    cookies: dict[str, str],
+) -> tuple[Any, list[Any] | None]:
+    params_to_process: dict[str, Any] = {}
+    ck_get = cookies.get
+    for req_alias, target_alias in spec.scalar_entries:
+        raw = ck_get(req_alias)
+        if raw is not None:
+            params_to_process[target_alias] = raw
+    try:
+        return spec.validate_python(params_to_process, from_attributes=True), None
+    except ValidationError as exc:
+        errors_ = _regenerate_error_with_loc(
+            errors=exc.errors(include_url=False),
+            loc_prefix=(spec.in_value,),
+        )
+        extras_loaded = False
+        extras_items: list[tuple[str, Any]] | None = None
+        processed = spec.single_processed_keys
+        for error in errors_:
+            err_input = error.get("input")
+            if err_input is params_to_process:
+                if not extras_loaded:
+                    for k, v in cookies.items():
+                        if k not in processed:
+                            params_to_process[k] = v
+                    extras_loaded = True
+            elif (
+                error.get("type") == "missing"
+                and len(error["loc"]) == 2
+                and isinstance(err_input, dict)
+            ):
+                if extras_items is None:
+                    extras_items = [
+                        (k, v) for k, v in cookies.items() if k not in processed
+                    ]
+                if extras_items:
+                    err_input.update(extras_items)
+        return None, errors_
+
+
+def _can_extract_fast_cookie_scalars(
+    specs: tuple[_FastCookieFieldTuple, ...],
+) -> bool:
+    if (
+        ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+        or request_params_to_args is not _DEFAULT_REQUEST_PARAMS_TO_ARGS
+        or not _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        or TypeAdapter.validate_python is not _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+    ):
+        return False
+    for (
+        cf,
+        cfi,
+        ccfg,
+        cname,
+        cta,
+        cval,
+        _cvpy,
+        _cal,
+        _cloc,
+        cea,
+        ceva,
+        ceann,
+        cedef,
+        _cimm,
+        cplain,
+    ) in specs:
+        if (
+            cf.field_info is not cfi
+            or cf._type_adapter is not cta
+            or cf.config is not ccfg
+            or cf.name != cname
+            or "validate" in cf.__dict__
+            or "validate_python" in cta.__dict__
+            or cta.validator is not cval
+            or cfi.default is not cedef
+            or cfi.annotation is not ceann
+            or cfi.default_factory is not None
+            or cfi.validate_default
+            or cfi.alias != cea
+            or cfi.validation_alias != ceva
+            or (cplain and cfi.metadata)
+        ):
+            return False
+    return True
+
+
+def _extract_fast_cookies(
+    specs: _FastCookieSpec,
+    request: Request | WebSocket,
+    out_vals: dict[str, Any],
+) -> tuple[bool, list[Any] | None]:
+    if not _can_get_cookies_fast(request):
+        return False, None
+    if type(specs) is _FastCookieModelSpec:
+        if not _can_extract_fast_cookie_model(specs):
+            return False, None
+        cookies = _get_cookies_fast(request)
+        c_val, c_errs = _validate_fast_cookie_model_committed(specs, cookies)
+        if c_errs is None:
+            out_vals[specs.field_name] = c_val
+        return True, c_errs
+    assert isinstance(specs, tuple)
+    if not _can_extract_fast_cookie_scalars(specs):
+        return False, None
+    cookies = _get_cookies_fast(request)
+    ck_get = cookies.get
+    errs: list[Any] | None = None
+    for (
+        _cf,
+        _cfi,
+        _ccfg,
+        cname,
+        _cta,
+        _cval,
+        cvpy,
+        cal,
+        cloc,
+        _cea,
+        _ceva,
+        _ceann,
+        _cedef,
+        cimm,
+        cplain,
+    ) in specs:
+        raw_c = ck_get(cal)
+        if raw_c is None:
+            if cimm is not _MISSING:
+                out_vals[cname] = cimm
+            else:
+                m_err = get_missing_field_error(loc=cloc)
+                if errs is None:
+                    errs = [m_err]
+                else:
+                    errs.append(m_err)
+        elif cplain and type(raw_c) is str:
+            out_vals[cname] = raw_c
+        else:
+            try:
+                out_vals[cname] = cvpy(raw_c, from_attributes=True)
+            except ValidationError as exc:
+                c_err = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=cloc,
+                )
+                if errs is None:
+                    errs = c_err
+                else:
+                    errs.extend(c_err)
+    return True, errs
+
+
+def _compile_fast_form(
+    body_params: list[ModelField] | None,
+) -> _FastFormSpec | None:
+    if not body_params:
+        return None
+    if len(body_params) == 1:
+        f0 = body_params[0]
+        fi0 = f0.field_info
+        if isinstance(fi0, params.Form) and not isinstance(fi0, params.File):
+            meta0 = _get_param_field_meta(f0)
+            if (
+                len(meta0.form_models) == 1
+                and not meta0.is_nullable_form_model
+                and not meta0.is_embed
+                and not meta0.is_json
+            ):
+                model = meta0.form_models[0]
+                ann0: Any = fi0.annotation
+                if type(f0) is not ModelField or ann0 is not model or fi0.metadata:
+                    return None
+                plan = _get_param_model_plan(
+                    f0,
+                    meta0,
+                    model,
+                    is_headers=False,
+                    default_convert_underscores=False,
+                )
+                if not plan.skip_extras or plan.single_processed_keys is None:
+                    return None
+                ta0 = f0._type_adapter
+                if type(ta0) is not TypeAdapter or not getattr(
+                    ta0, "pydantic_complete", False
+                ):
+                    return None
+                scalar_list: list[tuple[str, str]] = []
+                seen_keys: set[str] = set()
+                for (
+                    _sub_f,
+                    f_meta,
+                    _als,
+                    s_alias,
+                    s_req_alias,
+                    _h_loc,
+                ) in plan.entries:
+                    if (
+                        s_alias is None
+                        or s_req_alias is None
+                        or s_alias != s_req_alias
+                        or len(f_meta.body_aliases) != 1
+                        or f_meta.body_aliases[0] != s_alias
+                        or f_meta.is_file
+                        or f_meta.is_bytes_file
+                        or f_meta.is_bytes_seq_file
+                        or f_meta.is_sequence
+                        or f_meta.is_json
+                        or s_req_alias in seen_keys
+                    ):
+                        return None
+                    seen_keys.add(s_req_alias)
+                    scalar_list.append((s_req_alias, s_alias))
+                val0 = ta0.validator
+                return _FastFormModelSpec(
+                    field=f0,
+                    field_info=fi0,
+                    config=f0.config,
+                    field_name=f0.name,
+                    type_adapter=ta0,
+                    validator=val0,
+                    validate_python=val0.validate_python,
+                    model=model,
+                    core_schema=plan.core_schema,
+                    model_config=plan.model_config,
+                    scalar_entries=tuple(scalar_list),
+                    single_processed_keys=plan.single_processed_keys,
+                )
+    specs: list[_FastFormFieldTuple] = []
+    seen_names: set[str] = set()
+    for field in body_params:
+        if type(field) is not ModelField:
+            return None
+        fi = field.field_info
+        if not isinstance(fi, params.Form) or isinstance(fi, params.File):
+            return None
+        if field.name in seen_names:
+            return None
+        seen_names.add(field.name)
+        ta = field._type_adapter
+        if type(ta) is not TypeAdapter or not getattr(ta, "pydantic_complete", False):
+            return None
+        meta = _get_param_field_meta(field)
+        if (
+            meta.is_file
+            or meta.is_bytes_file
+            or meta.is_bytes_seq_file
+            or meta.form_models
+            or meta.is_sequence
+            or meta.is_json
+            or len(meta.body_aliases) != 1
+        ):
+            return None
+        if fi.default_factory is not None or fi.validate_default:
+            return None
+        is_required = fi.is_required()
+        if not is_required and meta.immutable_default is _MISSING:
+            return None
+        alias = meta.body_aliases[0]
+        validator = ta.validator
+        specs.append(
+            (
+                field,
+                fi,
+                field.config,
+                field.name,
+                ta,
+                validator,
+                validator.validate_python,
+                alias,
+                ("body", alias),
+                fi.alias,
+                fi.validation_alias,
+                fi.annotation,
+                fi.default,
+                meta.immutable_default,
+                meta.is_plain_str,
+            )
+        )
+    return tuple(specs)
+
+
+def _can_extract_fast_form_container(body: Any) -> bool:
+    return (
+        type(body) is FormData
+        and FormData.get is _DEFAULT_FORM_DATA_GET
+        and FormData.__getitem__ is _DEFAULT_FORM_DATA_GETITEM
+        and FormData.getlist is _DEFAULT_FORM_DATA_GETLIST
+        and "get" not in body.__dict__
+        and "__getitem__" not in body.__dict__
+        and "getlist" not in body.__dict__
+        and request_body_to_args is _DEFAULT_REQUEST_BODY_TO_ARGS
+        and ModelField.validate is _DEFAULT_MODEL_FIELD_VALIDATE
+        and _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+    )
+
+
+def _can_extract_fast_form_model(spec: _FastFormModelSpec, body: Any) -> bool:
+    if not _can_extract_fast_form_container(body):
+        return False
+    f = spec.field
+    fi = spec.field_info
+    ta = spec.type_adapter
+    if (
+        f.field_info is not fi
+        or f.config is not spec.config
+        or f.name != spec.field_name
+        or f._type_adapter is not ta
+        or "validate" in f.__dict__
+        or "validate_python" in ta.__dict__
+        or ta.validator is not spec.validator
+        or fi.annotation is not spec.model
+        or fi.metadata
+        or getattr(spec.model, "__pydantic_core_schema__", None) is not spec.core_schema
+        or spec.model.model_config != spec.model_config
+    ):
+        return False
+    fd_dict: dict[str, Any] = body._dict
+    for req_alias, _ in spec.scalar_entries:
+        raw = fd_dict.get(req_alias)
+        if raw is not None and type(raw) is not str:
+            return False
+    return True
+
+
+def _validate_fast_form_model_committed(
+    spec: _FastFormModelSpec,
+    body: FormData,
+) -> tuple[Any, list[Any] | None]:
+    fd_dict: dict[str, Any] = body._dict
+    fd_get = fd_dict.get
+    params_to_process: dict[str, Any] = {}
+    for req_alias, target_alias in spec.scalar_entries:
+        raw = fd_get(req_alias)
+        if raw is not None and raw != "":
+            params_to_process[target_alias] = raw
+    try:
+        return spec.validate_python(params_to_process, from_attributes=True), None
+    except ValidationError as exc:
+        errors_ = _regenerate_error_with_loc(
+            errors=exc.errors(include_url=False),
+            loc_prefix=("body",),
+        )
+        extras_loaded = False
+        extras_items: list[tuple[str, Any]] | None = None
+        processed = spec.single_processed_keys
+        for error in errors_:
+            err_input = error.get("input")
+            if err_input is params_to_process:
+                if not extras_loaded:
+                    params_to_process.update(_get_multidict_extras(body, processed))
+                    extras_loaded = True
+            elif (
+                error.get("type") == "missing"
+                and len(error["loc"]) == 2
+                and isinstance(err_input, dict)
+            ):
+                if extras_items is None:
+                    extras_items = list(_get_multidict_extras(body, processed))
+                if extras_items:
+                    err_input.update(extras_items)
+        return None, errors_
+
+
+def _can_extract_fast_form_scalars(
+    specs: tuple[_FastFormFieldTuple, ...],
+    body: Any,
+) -> bool:
+    if not _can_extract_fast_form_container(body):
+        return False
+    fd_dict: dict[str, Any] = body._dict
+    fd_get = fd_dict.get
+    for (
+        ff,
+        ffi,
+        fcfg,
+        fname,
+        fta,
+        fval,
+        _fvpy,
+        fal,
+        _floc,
+        fea,
+        feva,
+        feann,
+        fedef,
+        _fimm,
+        fplain,
+    ) in specs:
+        if (
+            ff.field_info is not ffi
+            or ff._type_adapter is not fta
+            or ff.config is not fcfg
+            or ff.name != fname
+            or "validate" in ff.__dict__
+            or "validate_python" in fta.__dict__
+            or fta.validator is not fval
+            or ffi.default is not fedef
+            or ffi.annotation is not feann
+            or ffi.default_factory is not None
+            or ffi.validate_default
+            or ffi.alias != fea
+            or ffi.validation_alias != feva
+            or (fplain and ffi.metadata)
+        ):
+            return False
+        raw = fd_get(fal)
+        if raw is not None and type(raw) is not str:
+            return False
+    return True
+
+
+def _can_extract_fast_form(specs: _FastFormSpec, body: Any) -> bool:
+    if type(specs) is _FastFormModelSpec:
+        return _can_extract_fast_form_model(specs, body)
+    assert isinstance(specs, tuple)
+    return _can_extract_fast_form_scalars(specs, body)
+
+
+def _validate_fast_form_committed(
+    specs: _FastFormSpec,
+    body: FormData,
+    out_vals: dict[str, Any],
+) -> list[Any] | None:
+    if type(specs) is _FastFormModelSpec:
+        f_val, f_errs = _validate_fast_form_model_committed(specs, body)
+        if f_errs is None:
+            out_vals[specs.field_name] = f_val
+        return f_errs
+    assert isinstance(specs, tuple)
+    fd_get = body._dict.get
+    errs: list[Any] | None = None
+    for (
+        _ff,
+        _ffi,
+        _fcfg,
+        fname,
+        _fta,
+        _fval,
+        fvpy,
+        fal,
+        floc,
+        _fea,
+        _feva,
+        _feann,
+        _fedef,
+        fimm,
+        fplain,
+    ) in specs:
+        raw_f = fd_get(fal)
+        if raw_f is None or raw_f == "":
+            if fimm is not _MISSING:
+                out_vals[fname] = fimm
+            else:
+                m_err = get_missing_field_error(loc=floc)
+                if errs is None:
+                    errs = [m_err]
+                else:
+                    errs.append(m_err)
+        elif fplain:
+            out_vals[fname] = raw_f
+        else:
+            try:
+                out_vals[fname] = fvpy(raw_f, from_attributes=True)
+            except ValidationError as exc:
+                f_err = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=floc,
+                )
+                if errs is None:
+                    errs = f_err
+                else:
+                    errs.extend(f_err)
+    return errs
+
+
+def _extract_fast_form(
+    specs: _FastFormSpec,
+    body: Any,
+    out_vals: dict[str, Any],
+) -> tuple[bool, list[Any] | None]:
+    if not _can_extract_fast_form(specs, body):
+        return False, None
+    return True, _validate_fast_form_committed(specs, body, out_vals)
+
+
+_OAUTH2_FORM_FIELD_NAMES = (
+    "grant_type",
+    "username",
+    "password",
+    "scope",
+    "client_id",
+    "client_secret",
+)
+
+
+def _compile_fast_oauth2_form(
+    *,
+    call: Callable[..., Any],
+    has_sub_deps: bool,
+    has_other_params: bool,
+    fast_form: _FastFormSpec | None,
+) -> _FastOAuth2FormSpec | None:
+    if (
+        has_sub_deps
+        or has_other_params
+        or not isinstance(call, type)
+        or call.__module__ != "fastapi.security.oauth2"
+        or not isinstance(fast_form, tuple)
+        or len(fast_form) != 6
+    ):
+        return None
+    oauth2_mod = sys.modules.get("fastapi.security.oauth2")
+    if oauth2_mod is None:
+        return None
+    base_cls = getattr(oauth2_mod, "_DEFAULT_OAUTH2_PASSWORD_REQUEST_FORM_CLS", None)
+    expected_base_init = getattr(
+        oauth2_mod, "_DEFAULT_OAUTH2_PASSWORD_REQUEST_FORM_INIT", None
+    )
+    if base_cls is None or expected_base_init is None:
+        return None
+    if call is base_cls:
+        expected_init = expected_base_init
+    elif call is getattr(
+        oauth2_mod, "_DEFAULT_OAUTH2_PASSWORD_REQUEST_FORM_STRICT_CLS", None
+    ):
+        expected_init = getattr(
+            oauth2_mod, "_DEFAULT_OAUTH2_PASSWORD_REQUEST_FORM_STRICT_INIT", None
+        )
+    else:
+        return None
+    if expected_init is None:
+        return None
+    for idx, exp_nm in enumerate(_OAUTH2_FORM_FIELD_NAMES):
+        if fast_form[idx][3] != exp_nm:
+            return None
+    oa_specs: list[_FastFormFieldTuple] = []
+    for f_tup in fast_form:
+        if (
+            not f_tup[14]
+            and len(f_tup[1].metadata) == 1
+            and type(f_tup[1].metadata[0]) is _DOC_TYPE
+            and _is_strict_plain_str_schema(f_tup[4].core_schema)
+        ):
+            oa_specs.append((*f_tup[:14], True))
+        else:
+            oa_specs.append(f_tup)
+    return _FastOAuth2FormSpec(
+        expected_cls=call,
+        expected_init=expected_init,
+        base_cls=base_cls,
+        expected_base_init=expected_base_init,
+        form_specs=tuple(oa_specs),
+    )
+
+
+def _can_solve_fast_oauth2_form(
+    spec: _FastOAuth2FormSpec,
+    call: Callable[..., Any],
+    body: Any,
+) -> bool:
+    cls: Any = spec.expected_cls
+    if call is not cls:
+        return False
+    cls_new: Any = cls.__new__
+    if not (
+        cls.__init__ is spec.expected_init
+        and spec.base_cls.__init__ is spec.expected_base_init
+        and cls_new is object.__new__
+        and run_in_threadpool is _DEFAULT_RUN_IN_THREADPOOL
+        and _anyio_to_thread.run_sync is _DEFAULT_TO_THREAD_RUN_SYNC
+        and _can_extract_fast_form_container(body)
+    ):
+        return False
+    fd_get = body._dict.get
+    for (
+        ff,
+        ffi,
+        fcfg,
+        fname,
+        fta,
+        fval,
+        _fvpy,
+        fal,
+        _floc,
+        fea,
+        feva,
+        feann,
+        fedef,
+        _fimm,
+        fplain,
+    ) in spec.form_specs:
+        if (
+            ff.field_info is not ffi
+            or ff._type_adapter is not fta
+            or ff.config is not fcfg
+            or ff.name != fname
+            or "validate" in ff.__dict__
+            or "validate_python" in fta.__dict__
+            or fta.validator is not fval
+            or ffi.default is not fedef
+            or ffi.annotation is not feann
+            or ffi.default_factory is not None
+            or ffi.validate_default
+            or ffi.alias != fea
+            or ffi.validation_alias != feva
+            or (
+                fplain
+                and ffi.metadata
+                and not (len(ffi.metadata) == 1 and type(ffi.metadata[0]) is _DOC_TYPE)
+            )
+        ):
+            return False
+        raw = fd_get(fal)
+        if raw is not None and type(raw) is not str:
+            return False
+    return True
+
+
+def _solve_fast_oauth2_form_committed(
+    spec: _FastOAuth2FormSpec,
+    body: FormData,
+) -> tuple[Any, list[Any] | None]:
+    fd_get = body._dict.get
+    vals: list[Any] = [None, None, None, "", None, None]
+    errs: list[Any] | None = None
+    for idx, (
+        _ff,
+        _ffi,
+        _fcfg,
+        _fname,
+        _fta,
+        _fval,
+        fvpy,
+        fal,
+        floc,
+        _fea,
+        _feva,
+        _feann,
+        _fedef,
+        fimm,
+        fplain,
+    ) in enumerate(spec.form_specs):
+        raw_f = fd_get(fal)
+        if raw_f is None or raw_f == "":
+            if fimm is not _MISSING:
+                vals[idx] = fimm
+            else:
+                m_err = get_missing_field_error(loc=floc)
+                if errs is None:
+                    errs = [m_err]
+                else:
+                    errs.append(m_err)
+        elif fplain:
+            vals[idx] = raw_f
+        else:
+            try:
+                vals[idx] = fvpy(raw_f, from_attributes=True)
+            except ValidationError as exc:
+                f_err = _regenerate_error_with_loc(
+                    errors=exc.errors(include_url=False),
+                    loc_prefix=floc,
+                )
+                if errs is None:
+                    errs = f_err
+                else:
+                    errs.extend(f_err)
+    if errs is not None:
+        return None, errs
+    cls: Any = spec.expected_cls
+    obj: Any = cls.__new__(cls)
+    obj.grant_type = vals[0]
+    obj.username = vals[1]
+    obj.password = vals[2]
+    obj.scopes = vals[3].split()
+    obj.client_id = vals[4]
+    obj.client_secret = vals[5]
+    return obj, None
+
+
 _AUTHORIZATION_HEADER_BYTES = b"authorization"
 _FAST_SEC_HEADER = 0
 _FAST_SEC_COOKIE = 1
@@ -6307,6 +7186,7 @@ _STEP_SEC_SCOPES_POS = 3
 _STEP_SINGLE_HEADER_POS = 4
 _STEP_COMPILED_POS = 5
 _STEP_SEC_HEADER_POS = 6
+_STEP_FAST_OAUTH2_FORM = 7
 
 _ROOT_POS_GENERAL = 0
 _ROOT_POS_SINGLE_PATH = 1
@@ -6334,7 +7214,11 @@ class _PosCallPlan:
     query_empty_defaults_binds: tuple[tuple[int, _FastEmptyQueryDefaultSpec], ...]
     query_scalar_binds: tuple[tuple[int, _FastQueryFieldTuple], ...]
     header_binds: tuple[tuple[int, _FastHeaderSpec], ...]
+    cookie_model_bind: tuple[int, _FastCookieModelSpec] | None
+    cookie_scalar_binds: tuple[tuple[int, _FastCookieFieldTuple], ...]
     body_bind: tuple[int, _FastSingleBodySpec] | None
+    form_model_bind: tuple[int, _FastFormModelSpec] | None
+    form_scalar_binds: tuple[tuple[int, _FastFormFieldTuple], ...]
     http_conn_pos: int
     req_pos: int
     ws_pos: int
@@ -6358,7 +7242,9 @@ def _compile_pos_call_plan(
     fast_empty_query: _FastEmptyQuerySpec | None,
     fast_query: _FastQuerySpec | None,
     fast_headers: _FastHeadersSpec | None,
+    fast_cookies: _FastCookieSpec | None,
     fast_single_body: _FastSingleBodySpec | None,
+    fast_form: _FastFormSpec | None,
     http_connection_param_name: str | None,
     request_param_name: str | None,
     websocket_param_name: str | None,
@@ -6371,7 +7257,6 @@ def _compile_pos_call_plan(
         or type(call) is not types.FunctionType
         or "__signature__" in call.__dict__
         or "__wrapped__" in call.__dict__
-        or cookie_params is not None
     ):
         return None
     if path_params is not None and fast_path is None:
@@ -6380,7 +7265,9 @@ def _compile_pos_call_plan(
         return None
     if header_params is not None and not isinstance(fast_headers, tuple):
         return None
-    if body_params is not None and fast_single_body is None:
+    if cookie_params is not None and fast_cookies is None:
+        return None
+    if body_params is not None and fast_single_body is None and fast_form is None:
         return None
     code = call.__code__
     if (
@@ -6459,12 +7346,43 @@ def _compile_pos_call_plan(
                 return None
             header_binds_list.append((p, h_spec))
 
+    cookie_model_bind: tuple[int, _FastCookieModelSpec] | None = None
+    cookie_scalar_list: list[tuple[int, _FastCookieFieldTuple]] = []
+    if fast_cookies is not None:
+        if type(fast_cookies) is _FastCookieModelSpec:
+            p = _claim(fast_cookies.field_name)
+            if p is None:
+                return None
+            cookie_model_bind = (p, fast_cookies)
+        else:
+            assert isinstance(fast_cookies, tuple)
+            for c_tup in fast_cookies:
+                p = _claim(c_tup[3])
+                if p is None:
+                    return None
+                cookie_scalar_list.append((p, c_tup))
+
     body_bind: tuple[int, _FastSingleBodySpec] | None = None
+    form_model_bind: tuple[int, _FastFormModelSpec] | None = None
+    form_scalar_list: list[tuple[int, _FastFormFieldTuple]] = []
     if fast_single_body is not None:
         p = _claim(fast_single_body.field_name)
         if p is None:
             return None
         body_bind = (p, fast_single_body)
+    elif fast_form is not None:
+        if type(fast_form) is _FastFormModelSpec:
+            p = _claim(fast_form.field_name)
+            if p is None:
+                return None
+            form_model_bind = (p, fast_form)
+        else:
+            assert isinstance(fast_form, tuple)
+            for f_tup in fast_form:
+                p = _claim(f_tup[3])
+                if p is None:
+                    return None
+                form_scalar_list.append((p, f_tup))
 
     http_conn_pos = -1
     if http_connection_param_name is not None:
@@ -6515,7 +7433,11 @@ def _compile_pos_call_plan(
         or query_model_bind is not None
         or query_scalar_list
         or header_binds_list
+        or cookie_model_bind is not None
+        or cookie_scalar_list
         or body_bind is not None
+        or form_model_bind is not None
+        or form_scalar_list
     )
     has_special = (
         http_conn_pos >= 0
@@ -6535,7 +7457,11 @@ def _compile_pos_call_plan(
         query_empty_defaults_binds=tuple(query_empty_defaults_list),
         query_scalar_binds=tuple(query_scalar_list),
         header_binds=tuple(header_binds_list),
+        cookie_model_bind=cookie_model_bind,
+        cookie_scalar_binds=tuple(cookie_scalar_list),
         body_bind=body_bind,
+        form_model_bind=form_model_bind,
+        form_scalar_binds=tuple(form_scalar_list),
         http_conn_pos=http_conn_pos,
         req_pos=req_pos,
         ws_pos=ws_pos,
@@ -6717,13 +7643,105 @@ def _extract_pos_call_args(
                 ):
                     return False, None, None, background_tasks, response, cached_raw_h
 
-        # 3. Body pre-guard (side-effect-free; run BEFORE query param access)
+        # 3. Cookie pre-guards (side-effect-free; run BEFORE query param access)
+        cm_bind = pos_plan.cookie_model_bind
+        cs_binds = pos_plan.cookie_scalar_binds
+        if cm_bind is not None:
+            if not _can_get_cookies_fast(request) or not _can_extract_fast_cookie_model(
+                cm_bind[1]
+            ):
+                return False, None, None, background_tasks, response, cached_raw_h
+        elif cs_binds:
+            if not _can_get_cookies_fast(request) or not can_direct_ta:
+                return False, None, None, background_tasks, response, cached_raw_h
+            for _cp, (
+                cf,
+                cfi,
+                ccfg,
+                cname,
+                cta,
+                cval,
+                _cvpy,
+                _cal,
+                _cloc,
+                cea,
+                ceva,
+                ceann,
+                cedef,
+                _cimm,
+                cplain,
+            ) in cs_binds:
+                if (
+                    cf.field_info is not cfi
+                    or cf._type_adapter is not cta
+                    or cf.config is not ccfg
+                    or cf.name != cname
+                    or "validate" in cf.__dict__
+                    or "validate_python" in cta.__dict__
+                    or cta.validator is not cval
+                    or cfi.default is not cedef
+                    or cfi.annotation is not ceann
+                    or cfi.default_factory is not None
+                    or cfi.validate_default
+                    or cfi.alias != cea
+                    or cfi.validation_alias != ceva
+                    or (cplain and cfi.metadata)
+                ):
+                    return False, None, None, background_tasks, response, cached_raw_h
+
+        # 4. Body / Form pre-guards (side-effect-free; run BEFORE query param access)
         body_bind = pos_plan.body_bind
+        fm_bind = pos_plan.form_model_bind
+        fs_binds = pos_plan.form_scalar_binds
         if body_bind is not None:
             if not _can_extract_fast_single_body(body_bind[1], body, embed_body_fields):
                 return False, None, None, background_tasks, response, cached_raw_h
+        elif fm_bind is not None:
+            if not _can_extract_fast_form_model(fm_bind[1], body):
+                return False, None, None, background_tasks, response, cached_raw_h
+        elif fs_binds:
+            if not _can_extract_fast_form_container(body):
+                return False, None, None, background_tasks, response, cached_raw_h
+            fd_pre_get = body._dict.get
+            for _fp, (
+                ff,
+                ffi,
+                fcfg,
+                fname,
+                fta,
+                fval,
+                _fvpy,
+                fal,
+                _floc,
+                fea,
+                feva,
+                feann,
+                fedef,
+                _fimm,
+                fplain,
+            ) in fs_binds:
+                if (
+                    ff.field_info is not ffi
+                    or ff._type_adapter is not fta
+                    or ff.config is not fcfg
+                    or ff.name != fname
+                    or "validate" in ff.__dict__
+                    or "validate_python" in fta.__dict__
+                    or fta.validator is not fval
+                    or ffi.default is not fedef
+                    or ffi.annotation is not feann
+                    or ffi.default_factory is not None
+                    or ffi.validate_default
+                    or ffi.alias != fea
+                    or ffi.validation_alias != feva
+                    or (fplain and ffi.metadata)
+                ):
+                    return False, None, None, background_tasks, response, cached_raw_h
+                raw_fp = fd_pre_get(fal)
+                if raw_fp is not None and type(raw_fp) is not str:
+                    return False, None, None, background_tasks, response, cached_raw_h
 
-        # 4. Query pre-guards LAST: all other pre-guards have already passed, so
+        # 5. Query pre-guards LAST: all other pre-guards have already passed, so
         # resolving query_params here cannot cause a post-access Pass-1 bailout.
         qm_bind = pos_plan.query_model_bind
         qs_binds = pos_plan.query_scalar_binds
@@ -7039,8 +8057,68 @@ def _extract_pos_call_args(
                     else:
                         args[h_pos] = h_spec.expected_default
 
-        # 4. Body
+        # 4. Cookie
+        cm_bind = pos_plan.cookie_model_bind
+        cs_binds = pos_plan.cookie_scalar_binds
+        if cm_bind is not None:
+            c_pos, cm_spec = cm_bind
+            cookies_m = _get_cookies_fast(request)
+            cm_val, cm_err = _validate_fast_cookie_model_committed(cm_spec, cookies_m)
+            if cm_err is None:
+                args[c_pos] = cm_val
+            elif errs is None:
+                errs = cm_err
+            else:
+                errs.extend(cm_err)
+        elif cs_binds:
+            cookies_s = _get_cookies_fast(request)
+            ck_get = cookies_s.get
+            for c_pos, (
+                _cf,
+                _cfi,
+                _ccfg,
+                _cname,
+                _cta,
+                _cval,
+                cvpy,
+                cal,
+                cloc,
+                _cea,
+                _ceva,
+                _ceann,
+                _cedef,
+                cimm,
+                cplain,
+            ) in cs_binds:
+                raw_c = ck_get(cal)
+                if raw_c is None:
+                    if cimm is not _MISSING:
+                        args[c_pos] = cimm
+                    else:
+                        m_err = get_missing_field_error(loc=cloc)
+                        if errs is None:
+                            errs = [m_err]
+                        else:
+                            errs.append(m_err)
+                elif cplain and type(raw_c) is str:
+                    args[c_pos] = raw_c
+                else:
+                    try:
+                        args[c_pos] = cvpy(raw_c, from_attributes=True)
+                    except ValidationError as exc:
+                        c_err = _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False),
+                            loc_prefix=cloc,
+                        )
+                        if errs is None:
+                            errs = c_err
+                        else:
+                            errs.extend(c_err)
+
+        # 5. Body / Form
         body_bind = pos_plan.body_bind
+        fm_bind = pos_plan.form_model_bind
+        fs_binds = pos_plan.form_scalar_binds
         if body_bind is not None:
             b_pos, b_spec = body_bind
             bta = b_spec.type_adapter
@@ -7063,6 +8141,58 @@ def _extract_pos_call_args(
                     errs = b_err
                 else:
                     errs.extend(b_err)
+        elif fm_bind is not None:
+            f_pos, fm_spec = fm_bind
+            fm_val, fm_err = _validate_fast_form_model_committed(fm_spec, body)
+            if fm_err is None:
+                args[f_pos] = fm_val
+            elif errs is None:
+                errs = fm_err
+            else:
+                errs.extend(fm_err)
+        elif fs_binds:
+            fd_get = body._dict.get
+            for f_pos, (
+                _ff,
+                _ffi,
+                _fcfg,
+                _fname,
+                _fta,
+                _fval,
+                fvpy,
+                fal,
+                floc,
+                _fea,
+                _feva,
+                _feann,
+                _fedef,
+                fimm,
+                fplain,
+            ) in fs_binds:
+                raw_f = fd_get(fal)
+                if raw_f is None or raw_f == "":
+                    if fimm is not _MISSING:
+                        args[f_pos] = fimm
+                    else:
+                        m_err = get_missing_field_error(loc=floc)
+                        if errs is None:
+                            errs = [m_err]
+                        else:
+                            errs.append(m_err)
+                elif fplain:
+                    args[f_pos] = raw_f
+                else:
+                    try:
+                        args[f_pos] = fvpy(raw_f, from_attributes=True)
+                    except ValidationError as exc:
+                        f_err = _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False),
+                            loc_prefix=floc,
+                        )
+                        if errs is None:
+                            errs = f_err
+                        else:
+                            errs.extend(f_err)
 
     slot_binds = pos_plan.slot_binds
     for arg_pos, slot_idx in slot_binds:
@@ -7144,6 +8274,7 @@ class _PlanNode:
     pos_plan: _PosCallPlan | None
     fast_single_header: _FastHeaderSpec | None
     fast_security: _FastSecuritySpec | None
+    fast_oauth2_form: _FastOAuth2FormSpec | None
     path_params: list[ModelField] | None
     query_params: list[ModelField] | None
     header_params: list[ModelField] | None
@@ -7153,7 +8284,9 @@ class _PlanNode:
     fast_empty_query: _FastEmptyQuerySpec | None
     fast_query: _FastQuerySpec | None
     fast_headers: _FastHeadersSpec | None
+    fast_cookies: _FastCookieSpec | None
     fast_single_body: _FastSingleBodySpec | None
+    fast_form: _FastFormSpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
     websocket_param_name: str | None
@@ -7183,7 +8316,9 @@ class _RootPlan:
     fast_empty_query: _FastEmptyQuerySpec | None
     fast_query: _FastQuerySpec | None
     fast_headers: _FastHeadersSpec | None
+    fast_cookies: _FastCookieSpec | None
     fast_single_body: _FastSingleBodySpec | None
+    fast_form: _FastFormSpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
     websocket_param_name: str | None
@@ -7389,7 +8524,17 @@ def _compile_plan_visit_children(
         fast_empty_query = _compile_fast_empty_query(query_p)
         fast_query = _compile_fast_query(query_p)
         fast_headers = _compile_fast_headers(header_p)
+        fast_cookies = _compile_fast_cookies(cookie_p)
         fast_single_body = _compile_fast_single_body(body_p)
+        fast_form = _compile_fast_form(body_p)
+        fast_oauth2_form = _compile_fast_oauth2_form(
+            call=call,
+            has_sub_deps=bool(sub_named or sub_dep.dependencies),
+            has_other_params=bool(
+                has_special_params or path_p or query_p or header_p or cookie_p
+            ),
+            fast_form=fast_form,
+        )
         fast_step_kind = _STEP_GENERAL
         call_fn: types.FunctionType | None = None
         expected_code: types.CodeType | None = None
@@ -7398,6 +8543,8 @@ def _compile_plan_visit_children(
         fast_single_header: _FastHeaderSpec | None = None
         if fast_sec is not None:
             fast_step_kind = _STEP_FAST_SEC
+        elif fast_oauth2_form is not None:
+            fast_step_kind = _STEP_FAST_OAUTH2_FORM
         elif sub_rt.call_kind == _CALL_CORO or sub_rt.call_kind == _CALL_ASYNC_GEN:
             if is_pure:
                 compiled_pos = _compile_pos_arg_slots(call, sub_named)
@@ -7493,7 +8640,9 @@ def _compile_plan_visit_children(
                     fast_empty_query=fast_empty_query,
                     fast_query=fast_query,
                     fast_headers=fast_headers,
+                    fast_cookies=fast_cookies,
                     fast_single_body=fast_single_body,
+                    fast_form=fast_form,
                     http_connection_param_name=http_nm,
                     request_param_name=req_nm,
                     websocket_param_name=ws_nm,
@@ -7525,6 +8674,7 @@ def _compile_plan_visit_children(
                 pos_plan=step_pos_plan,
                 fast_single_header=fast_single_header,
                 fast_security=fast_sec,
+                fast_oauth2_form=fast_oauth2_form,
                 path_params=path_p,
                 query_params=query_p,
                 header_params=header_p,
@@ -7534,7 +8684,9 @@ def _compile_plan_visit_children(
                 fast_empty_query=fast_empty_query,
                 fast_query=fast_query,
                 fast_headers=fast_headers,
+                fast_cookies=fast_cookies,
                 fast_single_body=fast_single_body,
+                fast_form=fast_form,
                 http_connection_param_name=http_nm,
                 request_param_name=req_nm,
                 websocket_param_name=ws_nm,
@@ -7613,7 +8765,9 @@ def _compile_solve_plan(
     r_fast_empty_query = _compile_fast_empty_query(r_query)
     r_fast_query = _compile_fast_query(r_query)
     r_fast_headers = _compile_fast_headers(r_header)
+    r_fast_cookies = _compile_fast_cookies(r_cookie)
     r_fast_single_body = _compile_fast_single_body(r_body)
+    r_fast_form = _compile_fast_form(r_body)
     if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
         return None
     root_has_http_params = bool(r_path or r_query or r_header or r_cookie or r_body)
@@ -7623,15 +8777,17 @@ def _compile_solve_plan(
     root_has_non_dep_input = root_has_http_params or root_has_special_params
     steps_tuple = tuple(steps)
     is_empty = not steps_tuple and not root_has_non_dep_input
-    is_sync_only = all(step.fast_security is not None for step in steps_tuple) and (
-        r_body is None or r_fast_single_body is not None
-    )
+    is_sync_only = all(
+        step.fast_security is not None or step.fast_oauth2_form is not None
+        for step in steps_tuple
+    ) and (r_body is None or r_fast_single_body is not None or r_fast_form is not None)
     exposes_connection_to_user = bool(
         r_http
         or r_req
         or r_ws
         or any(
             step.fast_security is None
+            and step.fast_oauth2_form is None
             and (
                 step.http_connection_param_name is not None
                 or step.request_param_name is not None
@@ -7665,7 +8821,9 @@ def _compile_solve_plan(
         fast_empty_query=r_fast_empty_query,
         fast_query=r_fast_query,
         fast_headers=r_fast_headers,
+        fast_cookies=r_fast_cookies,
         fast_single_body=r_fast_single_body,
+        fast_form=r_fast_form,
         http_connection_param_name=r_http,
         request_param_name=r_req,
         websocket_param_name=r_ws,
@@ -7687,7 +8845,11 @@ def _compile_solve_plan(
                 and root_pos_plan.query_model_bind is None
                 and not root_pos_plan.query_scalar_binds
                 and not root_pos_plan.header_binds
+                and root_pos_plan.cookie_model_bind is None
+                and not root_pos_plan.cookie_scalar_binds
                 and root_pos_plan.body_bind is None
+                and root_pos_plan.form_model_bind is None
+                and not root_pos_plan.form_scalar_binds
             ):
                 ordered_slots = [-1] * root_pos_plan.arity
                 for arg_pos, slot_idx in root_pos_plan.slot_binds:
@@ -7700,6 +8862,10 @@ def _compile_solve_plan(
                 and root_pos_plan.query_model_bind is None
                 and not root_pos_plan.query_scalar_binds
                 and not root_pos_plan.header_binds
+                and root_pos_plan.cookie_model_bind is None
+                and not root_pos_plan.cookie_scalar_binds
+                and root_pos_plan.form_model_bind is None
+                and not root_pos_plan.form_scalar_binds
             ):
                 ordered_slots = [-1] * root_pos_plan.arity
                 for arg_pos, slot_idx in root_pos_plan.slot_binds:
@@ -7730,7 +8896,9 @@ def _compile_solve_plan(
         fast_empty_query=r_fast_empty_query,
         fast_query=r_fast_query,
         fast_headers=r_fast_headers,
+        fast_cookies=r_fast_cookies,
         fast_single_body=r_fast_single_body,
+        fast_form=r_fast_form,
         http_connection_param_name=r_http,
         request_param_name=r_req,
         websocket_param_name=r_ws,
@@ -8191,6 +9359,49 @@ async def _execute_compiled_plan(
                 if handled_sec:
                     solved = solved_sec
                     fast_handled = True
+        elif step_kind == _STEP_FAST_OAUTH2_FORM:
+            fast_oa = step.fast_oauth2_form
+            assert fast_oa is not None
+            if _can_solve_fast_oauth2_form(fast_oa, step.call, body):
+                solved_oa, errs_oa = _solve_fast_oauth2_form_committed(fast_oa, body)
+                if errs_oa is not None:
+                    if lazy_stacks_box is not None:
+                        request_astack, function_astack = _materialize_lazy_stacks(
+                            request,
+                            lazy_stacks_box,
+                            lazy_mw_context_name,
+                            lazy_started_box,
+                            lazy_body_no_headers,
+                        )
+                        lazy_stacks_box = None
+                    assert request_astack is not None
+                    assert function_astack is not None
+                    if dependency_cache is None:
+                        dependency_cache = {
+                            steps[i].cache_key: slots[i]
+                            for i in range(idx)
+                            if steps[i].write_cache
+                        }
+                    return await _resume_from_plan_bailout(
+                        root_dependant=dependant,
+                        request=request,
+                        body=body,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_overrides_provider=dependency_overrides_provider,
+                        dependency_cache=dependency_cache,
+                        request_astack=request_astack,
+                        function_astack=function_astack,
+                        embed_body_fields=embed_body_fields,
+                        uses_scopes_cache=uses_scopes_cache,
+                        slots=slots,
+                        step=step,
+                        step_failed_errors=errs_oa,
+                        step_succeeded_val=None,
+                    )
+                solved = solved_oa
+                fast_handled = True
+                keep_raw_h = cached_raw_h is not _MISSING and cached_raw_h is not None
         elif step_kind == _STEP_SEC_SCOPES_POS or step_kind == _STEP_SINGLE_HEADER_POS:
             call_fn = step.call_fn
             call_kind = step.call_kind
@@ -8777,16 +9988,38 @@ async def _execute_compiled_plan(
                                 else:
                                     errs.extend(he)
                     if step.cookie_params is not None:
-                        cv, ce = request_params_to_args(
-                            step.cookie_params, _get_cookies_fast(request)
-                        )
-                        if cv:
-                            step_vals.update(cv)
-                        if ce:
-                            if errs is None:
-                                errs = ce
+                        if step.fast_cookies is not None:
+                            handled_c, fce = _extract_fast_cookies(
+                                step.fast_cookies, request, step_vals
+                            )
+                            if handled_c:
+                                if fce:
+                                    if errs is None:
+                                        errs = fce
+                                    else:
+                                        errs.extend(fce)
                             else:
-                                errs.extend(ce)
+                                cv, ce = request_params_to_args(
+                                    step.cookie_params, _get_cookies_fast(request)
+                                )
+                                if cv:
+                                    step_vals.update(cv)
+                                if ce:
+                                    if errs is None:
+                                        errs = ce
+                                    else:
+                                        errs.extend(ce)
+                        else:
+                            cv, ce = request_params_to_args(
+                                step.cookie_params, _get_cookies_fast(request)
+                            )
+                            if cv:
+                                step_vals.update(cv)
+                            if ce:
+                                if errs is None:
+                                    errs = ce
+                                else:
+                                    errs.extend(ce)
                     if step.body_params is not None:
                         if step.fast_single_body is not None:
                             handled, fbe = _extract_fast_single_body(
@@ -8801,6 +10034,31 @@ async def _execute_compiled_plan(
                                         errs = fbe
                                     else:
                                         errs.extend(fbe)
+                            else:
+                                bv, be = await request_body_to_args(
+                                    body_fields=step.body_params,
+                                    received_body=body,
+                                    embed_body_fields=embed_body_fields,
+                                )
+                                if bv:
+                                    step_vals.update(bv)
+                                if be:
+                                    if errs is None:
+                                        errs = be
+                                    else:
+                                        errs.extend(be)
+                        elif step.fast_form is not None:
+                            handled_f, ffe = _extract_fast_form(
+                                step.fast_form,
+                                body,
+                                step_vals,
+                            )
+                            if handled_f:
+                                if ffe:
+                                    if errs is None:
+                                        errs = ffe
+                                    else:
+                                        errs.extend(ffe)
                             else:
                                 bv, be = await request_body_to_args(
                                     body_fields=step.body_params,
@@ -9325,13 +10583,29 @@ async def _execute_compiled_plan(
                 if he:
                     root_errs.extend(he)
         if root.cookie_params is not None:
-            cv, ce = request_params_to_args(
-                root.cookie_params, _get_cookies_fast(request)
-            )
-            if cv:
-                root_vals.update(cv)
-            if ce:
-                root_errs.extend(ce)
+            if root.fast_cookies is not None:
+                handled_c, fce = _extract_fast_cookies(
+                    root.fast_cookies, request, root_vals
+                )
+                if handled_c:
+                    if fce:
+                        root_errs.extend(fce)
+                else:
+                    cv, ce = request_params_to_args(
+                        root.cookie_params, _get_cookies_fast(request)
+                    )
+                    if cv:
+                        root_vals.update(cv)
+                    if ce:
+                        root_errs.extend(ce)
+            else:
+                cv, ce = request_params_to_args(
+                    root.cookie_params, _get_cookies_fast(request)
+                )
+                if cv:
+                    root_vals.update(cv)
+                if ce:
+                    root_errs.extend(ce)
         if root.body_params is not None:
             if root.fast_single_body is not None:
                 handled, fbe = _extract_fast_single_body(
@@ -9340,6 +10614,21 @@ async def _execute_compiled_plan(
                 if handled:
                     if fbe:
                         root_errs.extend(fbe)
+                else:
+                    bv, be = await request_body_to_args(
+                        body_fields=root.body_params,
+                        received_body=body,
+                        embed_body_fields=embed_body_fields,
+                    )
+                    if bv:
+                        root_vals.update(bv)
+                    if be:
+                        root_errs.extend(be)
+            elif root.fast_form is not None:
+                handled_f, ffe = _extract_fast_form(root.fast_form, body, root_vals)
+                if handled_f:
+                    if ffe:
+                        root_errs.extend(ffe)
                 else:
                     bv, be = await request_body_to_args(
                         body_fields=root.body_params,
@@ -9516,11 +10805,33 @@ def _execute_compiled_plan_sync(
     if steps and type(request) not in (Request, WebSocket):
         return None
     root_fast_body = root.fast_single_body
+    root_fast_form = root.fast_form
+    root_form_prechecked = False
     if root.body_params is not None:
-        if root_fast_body is None or not _can_extract_fast_single_body(
-            root_fast_body, body, embed_body_fields
-        ):
+        if root_fast_body is not None:
+            if not _can_extract_fast_single_body(
+                root_fast_body, body, embed_body_fields
+            ):
+                return None
+        elif root_fast_form is not None:
+            if (
+                steps
+                or not want_pos_args
+                or root.pos_plan is None
+                or root.root_pos_kind != _ROOT_POS_GENERAL
+            ):
+                if not _can_extract_fast_form(root_fast_form, body):
+                    return None
+                root_form_prechecked = True
+        else:
             return None
+    if steps:
+        for pre_step in steps:
+            pre_oa = pre_step.fast_oauth2_form
+            if pre_oa is not None and not _can_solve_fast_oauth2_form(
+                pre_oa, pre_step.call, body
+            ):
+                return None
 
     cached_raw_h: Any = _MISSING
     dependency_cache: dict[DependencyCacheKey, Any] | None = (
@@ -9529,35 +10840,55 @@ def _execute_compiled_plan_sync(
     if steps:
         plan_version = plan.plan_version
         has_untracked = bool(plan.untracked_lists)
-        slots: list[Any] = [None] * len(steps)
+        n_steps = len(steps)
+        slots: list[Any] = [None] * n_steps
         for idx, step in enumerate(steps):
             fast_sec = step.fast_security
-            if fast_sec is None:
-                return None
-            if fast_sec.uses_raw_headers:
-                if cached_raw_h is _MISSING:
-                    cached_raw_h = _get_raw_headers_fast(request)
-                if cached_raw_h is None:
+            if fast_sec is not None:
+                if fast_sec.uses_raw_headers:
+                    if cached_raw_h is _MISSING:
+                        cached_raw_h = _get_raw_headers_fast(request)
+                    if cached_raw_h is None:
+                        return None
+                    handled_sec, solved_sec = fast_sec.solver(
+                        fast_sec, request, cached_raw_h
+                    )
+                else:
+                    if (
+                        fast_sec.kind == _FAST_SEC_COOKIE
+                        and not _can_get_cookies_fast(request)
+                    ) or (
+                        fast_sec.kind == _FAST_SEC_QUERY
+                        and not _can_get_query_param_value_fast(request)
+                    ):
+                        return None
+                    handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
+                    cached_raw_h = _MISSING
+                if not handled_sec:
                     return None
-                handled_sec, solved_sec = fast_sec.solver(
-                    fast_sec, request, cached_raw_h
-                )
+                slots[idx] = solved_sec
+                if dependency_cache is not None and step.write_cache:
+                    dependency_cache[step.cache_key] = solved_sec
             else:
-                if (
-                    fast_sec.kind == _FAST_SEC_COOKIE
-                    and not _can_get_cookies_fast(request)
-                ) or (
-                    fast_sec.kind == _FAST_SEC_QUERY
-                    and not _can_get_query_param_value_fast(request)
-                ):
+                fast_oa = step.fast_oauth2_form
+                if fast_oa is None:
                     return None
-                handled_sec, solved_sec = fast_sec.solver(fast_sec, request, None)
-                cached_raw_h = _MISSING
-            if not handled_sec:
-                return None
-            slots[idx] = solved_sec
-            if dependency_cache is not None and step.write_cache:
-                dependency_cache[step.cache_key] = solved_sec
+                solved_oa, errs_oa = _solve_fast_oauth2_form_committed(fast_oa, body)
+                if errs_oa is not None:
+                    if idx == n_steps - 1 and root.is_pure_dep_only:
+                        return SolvedDependency(
+                            values={},
+                            errors=errs_oa,
+                            background_tasks=background_tasks,
+                            response=response,
+                            dependency_cache=dependency_cache
+                            if dependency_cache is not None
+                            else {},
+                        )
+                    return None
+                slots[idx] = solved_oa
+                if dependency_cache is not None and step.write_cache:
+                    dependency_cache[step.cache_key] = solved_oa
             if (
                 overrides
                 or (
@@ -9823,6 +11154,12 @@ def _execute_compiled_plan_sync(
                     )
                 assert r_pos_args is not None
                 return (r_pos_args, None, background_tasks, response)
+            if (
+                root_fast_form is not None
+                and not root_form_prechecked
+                and not _can_extract_fast_form(root_fast_form, body)
+            ):
+                return None
 
     root_vals: dict[str, Any] = (
         {k: slots[s] for k, s in root_named} if root_named else {}
@@ -9898,17 +11235,37 @@ def _execute_compiled_plan_sync(
                 if he:
                     root_errs.extend(he)
         if root.cookie_params is not None:
-            cv, ce = request_params_to_args(
-                root.cookie_params, _get_cookies_fast(request)
-            )
-            if cv:
-                root_vals.update(cv)
-            if ce:
-                root_errs.extend(ce)
+            if root.fast_cookies is not None:
+                handled_c, fce = _extract_fast_cookies(
+                    root.fast_cookies, request, root_vals
+                )
+                if handled_c:
+                    if fce:
+                        root_errs.extend(fce)
+                else:
+                    cv, ce = request_params_to_args(
+                        root.cookie_params, _get_cookies_fast(request)
+                    )
+                    if cv:
+                        root_vals.update(cv)
+                    if ce:
+                        root_errs.extend(ce)
+            else:
+                cv, ce = request_params_to_args(
+                    root.cookie_params, _get_cookies_fast(request)
+                )
+                if cv:
+                    root_vals.update(cv)
+                if ce:
+                    root_errs.extend(ce)
         if root_fast_body is not None:
             fbe = _validate_fast_single_body_committed(root_fast_body, body, root_vals)
             if fbe:
                 root_errs.extend(fbe)
+        elif root_fast_form is not None:
+            ffe = _validate_fast_form_committed(root_fast_form, body, root_vals)
+            if ffe:
+                root_errs.extend(ffe)
     if root.has_special_params:
         if root.http_connection_param_name is not None:
             root_vals[root.http_connection_param_name] = request
@@ -10980,6 +12337,9 @@ def request_params_to_args(
         else:
             values[field.name] = v_
     return values, errors
+
+
+_DEFAULT_REQUEST_PARAMS_TO_ARGS = request_params_to_args
 
 
 def _get_form_union_models(annotation: Any) -> list[type[BaseModel]]:

@@ -174,12 +174,13 @@ from fastapi.utils import (
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import SchemaSerializer as _PydanticSchemaSerializer
 from pydantic_core import core_schema as _pydantic_core_schema
+from starlette import formparsers as _starlette_formparsers
 from starlette import routing
 from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import get_route_path, is_async_callable
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.convertors import StringConvertor
-from starlette.datastructures import URL, Headers, MutableHeaders, URLPath
+from starlette.datastructures import URL, FormData, Headers, MutableHeaders, URLPath
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
@@ -298,6 +299,223 @@ _CAN_FAST_READ_REQUEST_BODY: bool = (
     and not hasattr(_DEFAULT_STARLETTE_REQUEST_STREAM, "__wrapped__")
     and _STARLETTE_REQUESTS_NS.get("ClientDisconnect") is _DEFAULT_CLIENT_DISCONNECT
 )
+_DEFAULT_STARLETTE_REQUEST_FORM: Any = Request.form
+_DEFAULT_STARLETTE_REQUEST_GET_FORM: Any = Request._get_form
+_DEFAULT_FORM_DATA = FormData
+_DEFAULT_FORM_DATA_INIT: Any = FormData.__init__
+_DEFAULT_FORM_DATA_CLOSE: Any = FormData.close
+_DEFAULT_FORM_PARSER: Any = _starlette_formparsers.FormParser
+_DEFAULT_FORM_PARSER_INIT: Any = _DEFAULT_FORM_PARSER.__init__
+_DEFAULT_FORM_PARSER_PARSE: Any = _DEFAULT_FORM_PARSER.parse
+_DEFAULT_MULTIPART_EXCEPTION = _starlette_formparsers.MultiPartException
+_STARLETTE_FORMPARSERS_NS: dict[str, Any] = _starlette_formparsers.__dict__
+_DEFAULT_PARSE_OPTIONS_HEADER: Any = _STARLETTE_REQUESTS_NS.get("parse_options_header")
+_DEFAULT_MULTIPART_MOD: Any = _STARLETTE_FORMPARSERS_NS.get("multipart")
+_DEFAULT_QUERYSTRING_PARSER: Any = getattr(
+    _DEFAULT_MULTIPART_MOD, "QuerystringParser", None
+)
+_DEFAULT_UNQUOTE_PLUS: Any = _STARLETTE_FORMPARSERS_NS.get("unquote_plus")
+_DEFAULT_STARLETTE_HTTP_EXCEPTION = HTTPException
+
+
+def _probe_fast_urlencoded_form() -> bool:
+    if (
+        not _CAN_FAST_READ_REQUEST_BODY
+        or _DEFAULT_PARSE_OPTIONS_HEADER is None
+        or _DEFAULT_MULTIPART_MOD is None
+        or _DEFAULT_QUERYSTRING_PARSER is None
+        or not callable(_DEFAULT_UNQUOTE_PLUS)
+        or _DEFAULT_FORM_DATA.__new__ is not object.__new__
+        or not isinstance(_DEFAULT_STARLETTE_REQUEST_FORM, types.FunctionType)
+        or _DEFAULT_STARLETTE_REQUEST_FORM.__globals__ is not _STARLETTE_REQUESTS_NS
+        or _DEFAULT_STARLETTE_REQUEST_FORM.__qualname__ != "Request.form"
+        or hasattr(_DEFAULT_STARLETTE_REQUEST_FORM, "__wrapped__")
+        or not isinstance(_DEFAULT_STARLETTE_REQUEST_GET_FORM, types.FunctionType)
+        or _DEFAULT_STARLETTE_REQUEST_GET_FORM.__globals__ is not _STARLETTE_REQUESTS_NS
+        or _DEFAULT_STARLETTE_REQUEST_GET_FORM.__qualname__ != "Request._get_form"
+        or hasattr(_DEFAULT_STARLETTE_REQUEST_GET_FORM, "__wrapped__")
+        or not isinstance(_DEFAULT_FORM_PARSER_INIT, types.FunctionType)
+        or _DEFAULT_FORM_PARSER_INIT.__module__ != "starlette.formparsers"
+        or hasattr(_DEFAULT_FORM_PARSER_INIT, "__wrapped__")
+        or not isinstance(_DEFAULT_FORM_PARSER_PARSE, types.FunctionType)
+        or _DEFAULT_FORM_PARSER_PARSE.__module__ != "starlette.formparsers"
+        or hasattr(_DEFAULT_FORM_PARSER_PARSE, "__wrapped__")
+        or not isinstance(_DEFAULT_FORM_DATA_INIT, types.FunctionType)
+        or _DEFAULT_FORM_DATA_INIT.__module__ != "starlette.datastructures"
+        or hasattr(_DEFAULT_FORM_DATA_INIT, "__wrapped__")
+        or not isinstance(_DEFAULT_FORM_DATA_CLOSE, types.FunctionType)
+        or _DEFAULT_FORM_DATA_CLOSE.__module__ != "starlette.datastructures"
+        or hasattr(_DEFAULT_FORM_DATA_CLOSE, "__wrapped__")
+    ):
+        return False
+    sample = _DEFAULT_FORM_DATA([("a", "1")])
+    return (
+        set(sample.__dict__.keys()) == {"_dict", "_list"}
+        and sample._dict == {"a": "1"}
+        and sample._list == [("a", "1")]
+    )
+
+
+_CAN_FAST_URLENCODED_FORM: bool = _probe_fast_urlencoded_form()
+
+
+def _can_fast_urlencoded_form_globals() -> bool:
+    if not (
+        _CAN_FAST_URLENCODED_FORM
+        and Request.form is _DEFAULT_STARLETTE_REQUEST_FORM
+        and Request._get_form is _DEFAULT_STARLETTE_REQUEST_GET_FORM
+        and Request.stream is _DEFAULT_STARLETTE_REQUEST_STREAM
+        and _DEFAULT_FORM_PARSER.__init__ is _DEFAULT_FORM_PARSER_INIT
+        and _DEFAULT_FORM_PARSER.parse is _DEFAULT_FORM_PARSER_PARSE
+        and _DEFAULT_FORM_DATA.__new__ is object.__new__
+        and _DEFAULT_FORM_DATA.__init__ is _DEFAULT_FORM_DATA_INIT
+        and _DEFAULT_FORM_DATA.close is _DEFAULT_FORM_DATA_CLOSE
+    ):
+        return False
+    try:
+        return (
+            _STARLETTE_REQUESTS_NS["FormParser"] is _DEFAULT_FORM_PARSER
+            and _STARLETTE_REQUESTS_NS["FormData"] is _DEFAULT_FORM_DATA
+            and _STARLETTE_REQUESTS_NS["parse_options_header"]
+            is _DEFAULT_PARSE_OPTIONS_HEADER
+            and _STARLETTE_REQUESTS_NS["MultiPartException"]
+            is _DEFAULT_MULTIPART_EXCEPTION
+            and _STARLETTE_REQUESTS_NS["HTTPException"]
+            is _DEFAULT_STARLETTE_HTTP_EXCEPTION
+            and _STARLETTE_REQUESTS_NS["ClientDisconnect"] is _DEFAULT_CLIENT_DISCONNECT
+            and _STARLETTE_FORMPARSERS_NS["multipart"] is _DEFAULT_MULTIPART_MOD
+            and getattr(_DEFAULT_MULTIPART_MOD, "QuerystringParser", None)
+            is _DEFAULT_QUERYSTRING_PARSER
+            and _STARLETTE_FORMPARSERS_NS["FormData"] is _DEFAULT_FORM_DATA
+            and _STARLETTE_FORMPARSERS_NS["MultiPartException"]
+            is _DEFAULT_MULTIPART_EXCEPTION
+            and _STARLETTE_FORMPARSERS_NS["unquote_plus"] is _DEFAULT_UNQUOTE_PLUS
+        )
+    except KeyError:
+        return False
+
+
+async def _replay_request_stream(
+    request: Request,
+    first_msg: Message,
+) -> AsyncIterator[bytes]:
+    msg = first_msg
+    while not request._stream_consumed:
+        msg_type = msg["type"]
+        if msg_type == "http.request":
+            chunk = msg.get("body", b"")
+            if not msg.get("more_body", False):
+                request._stream_consumed = True
+            if chunk:
+                yield chunk
+        elif msg_type == "http.disconnect":
+            request._is_disconnected = True
+            raise _STARLETTE_REQUESTS_NS["ClientDisconnect"]()
+        if request._stream_consumed:
+            break
+        msg = await request._receive()
+    yield b""
+
+
+def _parse_urlencoded_bytes_to_form_data(
+    body_bytes: bytes,
+    max_fields: int | float,
+    max_part_size: int,
+    scope: Scope,
+) -> FormData:
+    pairs: list[tuple[str, str]] = []
+    d: dict[str, str] = {}
+    if body_bytes:
+        raw_str = body_bytes.decode("latin-1")
+        has_pct = b"%" in body_bytes
+        has_plus = b"+" in body_bytes
+        field_count = 0
+        append = pairs.append
+        if not has_pct:
+            for part in raw_str.split("&"):
+                if not part:
+                    continue
+                raw_k, _, raw_v = part.partition("=")
+                if len(raw_k) + len(raw_v) > max_part_size:
+                    msg = (
+                        f"Field exceeded maximum size of {int(max_part_size / 1024)}KB."
+                    )
+                    if "app" in scope:
+                        raise _DEFAULT_STARLETTE_HTTP_EXCEPTION(
+                            status_code=400, detail=msg
+                        )
+                    raise _DEFAULT_MULTIPART_EXCEPTION(msg)
+                field_count += 1
+                if field_count > max_fields:
+                    msg = f"Too many fields. Maximum number of fields is {max_fields}."
+                    if "app" in scope:
+                        raise _DEFAULT_STARLETTE_HTTP_EXCEPTION(
+                            status_code=400, detail=msg
+                        )
+                    raise _DEFAULT_MULTIPART_EXCEPTION(msg)
+                if has_plus:
+                    if "+" in raw_k:
+                        raw_k = raw_k.replace("+", " ")
+                    if "+" in raw_v:
+                        raw_v = raw_v.replace("+", " ")
+                append((raw_k, raw_v))
+                d[raw_k] = raw_v
+        else:
+            unquote_plus_fn = _DEFAULT_UNQUOTE_PLUS
+            for part in raw_str.split("&"):
+                if not part:
+                    continue
+                raw_k, _, raw_v = part.partition("=")
+                if len(raw_k) + len(raw_v) > max_part_size:
+                    msg = (
+                        f"Field exceeded maximum size of {int(max_part_size / 1024)}KB."
+                    )
+                    if "app" in scope:
+                        raise _DEFAULT_STARLETTE_HTTP_EXCEPTION(
+                            status_code=400, detail=msg
+                        )
+                    raise _DEFAULT_MULTIPART_EXCEPTION(msg)
+                field_count += 1
+                if field_count > max_fields:
+                    msg = f"Too many fields. Maximum number of fields is {max_fields}."
+                    if "app" in scope:
+                        raise _DEFAULT_STARLETTE_HTTP_EXCEPTION(
+                            status_code=400, detail=msg
+                        )
+                    raise _DEFAULT_MULTIPART_EXCEPTION(msg)
+                if "%" in raw_k or (has_plus and "+" in raw_k):
+                    raw_k = unquote_plus_fn(raw_k)
+                if "%" in raw_v or (has_plus and "+" in raw_v):
+                    raw_v = unquote_plus_fn(raw_v)
+                append((raw_k, raw_v))
+                d[raw_k] = raw_v
+    fd: FormData = _DEFAULT_FORM_DATA.__new__(_DEFAULT_FORM_DATA)
+    fd_any: Any = fd
+    fd_any._dict = d
+    fd_any._list = pairs
+    return fd
+
+
+def _classify_form_content_type(ct_bytes: bytes | None) -> int:
+    """Return 0 (non-form/missing -> empty FormData), 1 (urlencoded), or 2 (fallback)."""
+    if ct_bytes is None:
+        return 0
+    if ct_bytes == b"application/x-www-form-urlencoded":
+        return 1
+    ct_str = ct_bytes.decode("latin-1")
+    if '"' in ct_str or "\\" in ct_str:
+        return 2
+    if ";" in ct_str:
+        ct_prefix = ct_str.partition(";")[0].strip()
+    else:
+        ct_prefix = ct_str.strip().lower()
+    if ct_prefix == "application/x-www-form-urlencoded":
+        return 1
+    if ct_prefix == "multipart/form-data":
+        return 2
+    return 0
+
+
 _RESPONSE_LOC: tuple[str, ...] = ("response",)
 _DEFAULT_FORMAT_SSE_EVENT = format_sse_event
 _DEFAULT_BASE_MODEL_DUMP: Any = BaseModel.model_dump
@@ -5543,7 +5761,171 @@ def get_request_handler(
                     limits = _resolve_form_limits(
                         request.scope.get(_FASTAPI_SCOPE_KEY, {}), form_limits
                     )
-                    body = await request.form(**limits)
+                    fast_fd: FormData | None = None
+                    req_d = request.__dict__
+                    if (
+                        _can_fast_urlencoded_form_globals()
+                        and type(request) is Request
+                        and req_d.get("_form") is None
+                        and "form" not in req_d
+                        and "_get_form" not in req_d
+                        and "stream" not in req_d
+                    ):
+                        ct_bytes_h: bytes | None = None
+                        ct_ok_h = False
+                        if "_headers" in req_d:
+                            hdr_obj_h = req_d["_headers"]
+                            if (
+                                Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                                and type(hdr_obj_h) is _DEFAULT_HEADERS
+                                and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
+                                and "get" not in hdr_obj_h.__dict__
+                                and "getlist" not in hdr_obj_h.__dict__
+                                and "__getitem__" not in hdr_obj_h.__dict__
+                            ):
+                                ct_ok_h = True
+                                for hk, hv in hdr_obj_h._list:
+                                    if hk == _CONTENT_TYPE_HEADER_BYTES:
+                                        ct_bytes_h = hv
+                                        break
+                        elif (
+                            _CAN_FAST_HEADERS
+                            and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                            and Headers is _DEFAULT_HEADERS
+                            and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                            and _DEFAULT_HEADERS.__getitem__ is _DEFAULT_HEADERS_GETITEM
+                            and _DEFAULT_HEADERS.getlist is _DEFAULT_HEADERS_GETLIST
+                            and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
+                            and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                            and type(request.scope) is dict
+                        ):
+                            raw_h_fb: Any = request.scope.get("headers", _SCOPE_MISSING)
+                            if type(raw_h_fb) is list or type(raw_h_fb) is tuple:
+                                ct_ok_h = True
+                                for h_pair in raw_h_fb:
+                                    if (
+                                        type(h_pair) is tuple
+                                        and len(h_pair) == 2
+                                        and type(hk := h_pair[0]) is bytes
+                                        and type(hv := h_pair[1]) is bytes
+                                    ):
+                                        if hk == _CONTENT_TYPE_HEADER_BYTES:
+                                            ct_bytes_h = hv
+                                            break
+                                    else:
+                                        ct_ok_h = False
+                                        break
+                        if ct_ok_h:
+                            ct_kind = _classify_form_content_type(ct_bytes_h)
+                            if ct_kind == 0:
+                                if "_headers" not in req_d:
+                                    _ = request.headers
+                                fast_fd_res: FormData = _DEFAULT_FORM_DATA.__new__(
+                                    _DEFAULT_FORM_DATA
+                                )
+                                fast_fd_obj: Any = fast_fd_res
+                                fast_fd_obj._dict = {}
+                                fast_fd_obj._list = []
+                                req_d["_form"] = fast_fd_res
+                                fast_fd = fast_fd_res
+                            elif ct_kind == 1:
+                                mf_lim = limits.get("max_fields", 1000)
+                                mps_lim = limits.get("max_part_size", 1048576)
+                                if isinstance(mf_lim, (int, float)) and isinstance(
+                                    mps_lim, int
+                                ):
+                                    if "_headers" not in req_d:
+                                        _ = request.headers
+                                    if "_body" in req_d:
+                                        fast_fd = _parse_urlencoded_bytes_to_form_data(
+                                            req_d["_body"],
+                                            mf_lim,
+                                            mps_lim,
+                                            request.scope,
+                                        )
+                                        req_d["_form"] = fast_fd
+                                    elif request._stream_consumed:
+                                        raise RuntimeError("Stream consumed")
+                                    else:
+                                        f_msg = await request._receive()
+                                        f_type = f_msg["type"]
+                                        if f_type == "http.request" and not f_msg.get(
+                                            "more_body", False
+                                        ):
+                                            if _can_fast_urlencoded_form_globals():
+                                                request._stream_consumed = True
+                                                f_raw = f_msg.get("body", b"")
+                                                if not f_raw:
+                                                    f_bytes = b""
+                                                elif type(f_raw) is bytes:
+                                                    f_bytes = f_raw
+                                                else:
+                                                    f_bytes = b"".join((f_raw,))
+                                                fast_fd = _parse_urlencoded_bytes_to_form_data(
+                                                    f_bytes,
+                                                    mf_lim,
+                                                    mps_lim,
+                                                    request.scope,
+                                                )
+                                                req_d["_form"] = fast_fd
+                                            else:
+                                                fp_fb = _STARLETTE_REQUESTS_NS[
+                                                    "FormParser"
+                                                ](
+                                                    request.headers,
+                                                    _replay_request_stream(
+                                                        request, f_msg
+                                                    ),
+                                                    max_fields=mf_lim,
+                                                    max_part_size=mps_lim,
+                                                )
+                                                mp_exc_cls_fb = _STARLETTE_REQUESTS_NS[
+                                                    "MultiPartException"
+                                                ]
+                                                try:
+                                                    fast_fd = await fp_fb.parse()
+                                                except mp_exc_cls_fb as exc:
+                                                    if "app" in request.scope:
+                                                        raise _STARLETTE_REQUESTS_NS[
+                                                            "HTTPException"
+                                                        ](
+                                                            status_code=400,
+                                                            detail=exc.message,
+                                                        ) from exc
+                                                    raise
+                                                req_d["_form"] = fast_fd
+                                        elif f_type == "http.disconnect":
+                                            request._is_disconnected = True
+                                            raise _STARLETTE_REQUESTS_NS[
+                                                "ClientDisconnect"
+                                            ]()
+                                        else:
+                                            fp_mc = _STARLETTE_REQUESTS_NS[
+                                                "FormParser"
+                                            ](
+                                                request.headers,
+                                                _replay_request_stream(request, f_msg),
+                                                max_fields=mf_lim,
+                                                max_part_size=mps_lim,
+                                            )
+                                            mp_exc_cls_mc = _STARLETTE_REQUESTS_NS[
+                                                "MultiPartException"
+                                            ]
+                                            try:
+                                                fast_fd = await fp_mc.parse()
+                                            except mp_exc_cls_mc as exc:
+                                                if "app" in request.scope:
+                                                    raise _STARLETTE_REQUESTS_NS[
+                                                        "HTTPException"
+                                                    ](
+                                                        status_code=400,
+                                                        detail=exc.message,
+                                                    ) from exc
+                                                raise
+                                            req_d["_form"] = fast_fd
+                    body = (
+                        fast_fd if fast_fd is not None else await request.form(**limits)
+                    )
                     file_stack.push_async_callback(body.close)
                 else:
                     if (
@@ -9929,6 +10311,352 @@ class _FusedAPIRouteApp:
             )
             raise http_error from e
 
+    async def _read_form_body(
+        self,
+        request: Request,
+        need_all_stacks: bool,
+        lazy_stacks_box: list[AsyncExitStack | None] | None,
+        lazy_mw_context_name: str | None,
+        active_started_box: list[bool],
+        file_stack: AsyncExitStack | None,
+    ) -> tuple[Any, bool, bool]:
+        scope = request.scope
+        req_dict = request.__dict__
+        body_read_without_headers = False
+        try:
+            if (
+                (not need_all_stacks or _can_fast_urlencoded_form_globals())
+                and type(request) is Request
+                and req_dict.get("_form") is None
+                and "form" not in req_dict
+                and "_get_form" not in req_dict
+                and "stream" not in req_dict
+            ):
+                ct_bytes: bytes | None = None
+                ct_ok = False
+                if "_headers" in req_dict:
+                    hdr_obj = req_dict["_headers"]
+                    if (
+                        Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                        and type(hdr_obj) is _DEFAULT_HEADERS
+                        and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
+                        and "get" not in hdr_obj.__dict__
+                        and "getlist" not in hdr_obj.__dict__
+                        and "__getitem__" not in hdr_obj.__dict__
+                    ):
+                        ct_ok = True
+                        for hk, hv in hdr_obj._list:
+                            if hk == _CONTENT_TYPE_HEADER_BYTES:
+                                ct_bytes = hv
+                                break
+                elif (
+                    _CAN_FAST_HEADERS
+                    and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                    and Headers is _DEFAULT_HEADERS
+                    and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                    and _DEFAULT_HEADERS.__getitem__ is _DEFAULT_HEADERS_GETITEM
+                    and _DEFAULT_HEADERS.getlist is _DEFAULT_HEADERS_GETLIST
+                    and _DEFAULT_HEADERS.get is _DEFAULT_HEADERS_GET
+                    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                    and type(scope) is dict
+                ):
+                    raw_h: Any = scope.get("headers", _SCOPE_MISSING)
+                    if type(raw_h) is list or type(raw_h) is tuple:
+                        ct_ok = True
+                        for h_pair in raw_h:
+                            if (
+                                type(h_pair) is tuple
+                                and len(h_pair) == 2
+                                and type(hk := h_pair[0]) is bytes
+                                and type(hv := h_pair[1]) is bytes
+                            ):
+                                if hk == _CONTENT_TYPE_HEADER_BYTES:
+                                    ct_bytes = hv
+                                    break
+                            else:
+                                ct_ok = False
+                                break
+                        if ct_ok:
+                            if need_all_stacks:
+                                _ = request.headers
+                            else:
+                                body_read_without_headers = True
+
+                if ct_ok:
+                    ct_kind = _classify_form_content_type(ct_bytes)
+                    if ct_kind == 0:
+                        fd_empty: Any = _DEFAULT_FORM_DATA.__new__(_DEFAULT_FORM_DATA)
+                        fd_empty._dict = {}
+                        fd_empty._list = []
+                        req_dict["_form"] = fd_empty
+                        if (
+                            need_all_stacks
+                            or _DEFAULT_FORM_DATA.close is not _DEFAULT_FORM_DATA_CLOSE
+                            or _DEFAULT_ASYNC_EXIT_STACK.push_async_callback
+                            is not _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+                            or (
+                                file_stack is not None
+                                and (
+                                    type(file_stack) is not _DEFAULT_ASYNC_EXIT_STACK
+                                    or "push_async_callback" in file_stack.__dict__
+                                )
+                            )
+                        ):
+                            if file_stack is None:
+                                if not need_all_stacks:
+                                    assert lazy_stacks_box is not None
+                                    _materialize_lazy_stacks(
+                                        request,
+                                        lazy_stacks_box,
+                                        lazy_mw_context_name,
+                                        active_started_box,
+                                        body_read_without_headers,
+                                    )
+                                    file_stack = lazy_stacks_box[0]
+                                    need_all_stacks = True
+                                    body_read_without_headers = False
+                            assert file_stack is not None
+                            file_stack.push_async_callback(fd_empty.close)
+                        return fd_empty, body_read_without_headers, need_all_stacks
+
+                    if ct_kind == 1:
+                        fl_overrides = self.form_limits
+                        fastapi_scope: Any = (
+                            scope.get(_FASTAPI_SCOPE_KEY)
+                            if type(scope) is dict
+                            else None
+                        )
+                        if fl_overrides is None and not fastapi_scope:
+                            max_fields: Any = 1000
+                            max_part_size: Any = 1048576
+                        else:
+                            fl_resolved = _resolve_form_limits(
+                                fastapi_scope if fastapi_scope else {}, fl_overrides
+                            )
+                            max_fields = fl_resolved.get("max_fields", 1000)
+                            max_part_size = fl_resolved.get("max_part_size", 1048576)
+
+                        if isinstance(max_fields, (int, float)) and isinstance(
+                            max_part_size, int
+                        ):
+                            if "_body" in req_dict:
+                                fd = _parse_urlencoded_bytes_to_form_data(
+                                    req_dict["_body"], max_fields, max_part_size, scope
+                                )
+                                req_dict["_form"] = fd
+                            elif request._stream_consumed:
+                                raise RuntimeError("Stream consumed")
+                            else:
+                                first_msg = await request._receive()
+                                first_msg_type = first_msg["type"]
+                                if (
+                                    first_msg_type == "http.request"
+                                    and not first_msg.get("more_body", False)
+                                ):
+                                    if _can_fast_urlencoded_form_globals():
+                                        request._stream_consumed = True
+                                        raw_b = first_msg.get("body", b"")
+                                        if not raw_b:
+                                            b_bytes = b""
+                                        elif type(raw_b) is bytes:
+                                            b_bytes = raw_b
+                                        else:
+                                            b_bytes = b"".join((raw_b,))
+                                        fd = _parse_urlencoded_bytes_to_form_data(
+                                            b_bytes, max_fields, max_part_size, scope
+                                        )
+                                        req_dict["_form"] = fd
+                                    else:
+                                        if not need_all_stacks:
+                                            assert lazy_stacks_box is not None
+                                            _materialize_lazy_stacks(
+                                                request,
+                                                lazy_stacks_box,
+                                                lazy_mw_context_name,
+                                                active_started_box,
+                                                body_read_without_headers,
+                                            )
+                                            if file_stack is None:
+                                                file_stack = lazy_stacks_box[0]
+                                            need_all_stacks = True
+                                            body_read_without_headers = False
+                                        elif (
+                                            body_read_without_headers
+                                            and "_headers" not in req_dict
+                                        ):
+                                            _ = request.headers
+                                            body_read_without_headers = False
+                                        fp_toctou = _STARLETTE_REQUESTS_NS[
+                                            "FormParser"
+                                        ](
+                                            request.headers,
+                                            _replay_request_stream(request, first_msg),
+                                            max_fields=max_fields,
+                                            max_part_size=max_part_size,
+                                        )
+                                        mp_exc_cls_t = _STARLETTE_REQUESTS_NS[
+                                            "MultiPartException"
+                                        ]
+                                        try:
+                                            fd = await fp_toctou.parse()
+                                        except mp_exc_cls_t as exc:
+                                            if "app" in scope:
+                                                raise _STARLETTE_REQUESTS_NS[
+                                                    "HTTPException"
+                                                ](
+                                                    status_code=400, detail=exc.message
+                                                ) from exc
+                                            raise
+                                        req_dict["_form"] = fd
+                                elif first_msg_type == "http.disconnect":
+                                    request._is_disconnected = True
+                                    raise _STARLETTE_REQUESTS_NS["ClientDisconnect"]()
+                                else:
+                                    if not need_all_stacks:
+                                        assert lazy_stacks_box is not None
+                                        _materialize_lazy_stacks(
+                                            request,
+                                            lazy_stacks_box,
+                                            lazy_mw_context_name,
+                                            active_started_box,
+                                            body_read_without_headers,
+                                        )
+                                        if file_stack is None:
+                                            file_stack = lazy_stacks_box[0]
+                                        need_all_stacks = True
+                                        body_read_without_headers = False
+                                    elif (
+                                        body_read_without_headers
+                                        and "_headers" not in req_dict
+                                    ):
+                                        _ = request.headers
+                                        body_read_without_headers = False
+                                    fp_mc = _STARLETTE_REQUESTS_NS["FormParser"](
+                                        request.headers,
+                                        _replay_request_stream(request, first_msg),
+                                        max_fields=max_fields,
+                                        max_part_size=max_part_size,
+                                    )
+                                    mp_exc_cls_m = _STARLETTE_REQUESTS_NS[
+                                        "MultiPartException"
+                                    ]
+                                    try:
+                                        fd = await fp_mc.parse()
+                                    except mp_exc_cls_m as exc:
+                                        if "app" in scope:
+                                            raise _STARLETTE_REQUESTS_NS[
+                                                "HTTPException"
+                                            ](
+                                                status_code=400, detail=exc.message
+                                            ) from exc
+                                        raise
+                                    req_dict["_form"] = fd
+
+                            if (
+                                need_all_stacks
+                                or _DEFAULT_FORM_DATA.close
+                                is not _DEFAULT_FORM_DATA_CLOSE
+                                or _DEFAULT_ASYNC_EXIT_STACK.push_async_callback
+                                is not _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+                                or (
+                                    file_stack is not None
+                                    and (
+                                        type(file_stack)
+                                        is not _DEFAULT_ASYNC_EXIT_STACK
+                                        or "push_async_callback" in file_stack.__dict__
+                                    )
+                                )
+                            ):
+                                if file_stack is None:
+                                    if not need_all_stacks:
+                                        assert lazy_stacks_box is not None
+                                        _materialize_lazy_stacks(
+                                            request,
+                                            lazy_stacks_box,
+                                            lazy_mw_context_name,
+                                            active_started_box,
+                                            body_read_without_headers,
+                                        )
+                                        file_stack = lazy_stacks_box[0]
+                                        need_all_stacks = True
+                                        body_read_without_headers = False
+                                assert file_stack is not None
+                                file_stack.push_async_callback(fd.close)
+                            return fd, body_read_without_headers, need_all_stacks
+
+            # Fallback: multipart/form-data, pre-populated request._form, or monkeypatched symbols
+            if not need_all_stacks:
+                assert lazy_stacks_box is not None
+                _materialize_lazy_stacks(
+                    request,
+                    lazy_stacks_box,
+                    lazy_mw_context_name,
+                    active_started_box,
+                    body_read_without_headers,
+                )
+                if file_stack is None:
+                    file_stack = lazy_stacks_box[0]
+                need_all_stacks = True
+                body_read_without_headers = False
+            elif body_read_without_headers and "_headers" not in req_dict:
+                _ = request.headers
+                body_read_without_headers = False
+            limits = _resolve_form_limits(
+                scope.get(_FASTAPI_SCOPE_KEY, {}), self.form_limits
+            )
+            body = await request.form(**limits)
+            assert file_stack is not None
+            file_stack.push_async_callback(body.close)
+            return body, False, need_all_stacks
+        except HTTPException:
+            if body_read_without_headers and "_headers" not in req_dict:
+                if not need_all_stacks and not (
+                    _CAN_FAST_HEADERS
+                    and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                    and Headers is _DEFAULT_HEADERS
+                    and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                ):
+                    assert lazy_stacks_box is not None
+                    _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        active_started_box,
+                        False,
+                    )
+                    need_all_stacks = True
+                _ = request.headers
+            raise
+        except Exception as e:
+            if body_read_without_headers and "_headers" not in req_dict:
+                if not need_all_stacks and not (
+                    _CAN_FAST_HEADERS
+                    and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                    and Headers is _DEFAULT_HEADERS
+                    and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                ):
+                    assert lazy_stacks_box is not None
+                    _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        active_started_box,
+                        False,
+                    )
+                    need_all_stacks = True
+                _ = request.headers
+            if MAX_BODY_SIZE_SCOPE_KEY in request.scope and (
+                error := get_body_limit_error(e)
+            ):
+                raise error from e
+            http_error = HTTPException(
+                status_code=400,
+                detail="There was an error parsing the body",
+            )
+            raise http_error from e
+
     async def _serialize_and_build_slow(
         self,
         raw_response: Any,
@@ -10441,9 +11169,7 @@ class _FusedAPIRouteApp:
             if dep_overrides_provider and cached_plan is not None and cached_plan.steps
             else None
         )
-        use_fallback_handler = bool(
-            _telemetry_api._active_telemetry_count or self.is_body_form
-        )
+        use_fallback_handler = bool(_telemetry_api._active_telemetry_count)
         can_use_fused_plan = (
             not use_fallback_handler
             and solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
@@ -10480,15 +11206,23 @@ class _FusedAPIRouteApp:
             or _STARLETTE_REQ_QP_NS.get("QueryParams") is not _DEFAULT_QUERY_PARAMS
             or (
                 body_field is not None
-                and not (
-                    _CAN_FAST_READ_REQUEST_BODY
-                    and _CAN_FAST_PARSE_REQUEST_JSON
-                    and Request.body is _DEFAULT_STARLETTE_REQUEST_BODY
-                    and Request.stream is _DEFAULT_STARLETTE_REQUEST_STREAM
-                    and Request.json is _DEFAULT_STARLETTE_REQUEST_JSON
-                    and _STARLETTE_REQUESTS_NS.get("ClientDisconnect")
-                    is _DEFAULT_CLIENT_DISCONNECT
-                    and _STARLETTE_REQUESTS_NS.get("json") is json
+                and (
+                    not (
+                        _can_fast_urlencoded_form_globals()
+                        and _DEFAULT_ASYNC_EXIT_STACK.push_async_callback
+                        is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+                    )
+                    if self.is_body_form
+                    else not (
+                        _CAN_FAST_READ_REQUEST_BODY
+                        and _CAN_FAST_PARSE_REQUEST_JSON
+                        and Request.body is _DEFAULT_STARLETTE_REQUEST_BODY
+                        and Request.stream is _DEFAULT_STARLETTE_REQUEST_STREAM
+                        and Request.json is _DEFAULT_STARLETTE_REQUEST_JSON
+                        and _STARLETTE_REQUESTS_NS.get("ClientDisconnect")
+                        is _DEFAULT_CLIENT_DISCONNECT
+                        and _STARLETTE_REQUESTS_NS.get("json") is json
+                    )
                 )
             )
         )
@@ -10565,7 +11299,39 @@ class _FusedAPIRouteApp:
                                     if body_field is not None:
                                         assert request is not None
                                         req_dict = request.__dict__
-                                        if not need_all_stacks or (
+                                        if self.is_body_form:
+                                            if (
+                                                not need_all_stacks
+                                                and lazy_stacks_box is None
+                                            ):
+                                                lazy_stacks_box = [
+                                                    mw_stack,
+                                                    request_stack,
+                                                    function_stack,
+                                                ]
+                                            (
+                                                body,
+                                                body_read_without_headers,
+                                                need_all_stacks,
+                                            ) = await self._read_form_body(
+                                                request,
+                                                need_all_stacks,
+                                                lazy_stacks_box,
+                                                mw_context_name
+                                                if manage_mw_astack
+                                                else None,
+                                                active_started_box,
+                                                mw_stack
+                                                if manage_mw_astack
+                                                else scope.get(
+                                                    "fastapi_middleware_astack"
+                                                ),
+                                            )
+                                            if lazy_stacks_box is not None:
+                                                mw_stack = lazy_stacks_box[0]
+                                                request_stack = lazy_stacks_box[1]
+                                                function_stack = lazy_stacks_box[2]
+                                        elif not need_all_stacks or (
                                             _CAN_FAST_READ_REQUEST_BODY
                                             and _CAN_FAST_PARSE_REQUEST_JSON
                                             and type(request) is Request
