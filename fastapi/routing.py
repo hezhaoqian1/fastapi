@@ -67,7 +67,11 @@ from fastapi._compat import (
 )
 from fastapi._compat.v2 import _regenerate_error_with_loc
 from fastapi._form_limits import _FormLimits, _validate_form_limits
-from fastapi.concurrency import _asyncio_checkpoint_is_noop
+from fastapi.concurrency import (
+    _GET_CURRENT_EXCEPTION,
+    _asyncio_checkpoint_is_noop,
+    _DirectAsyncGenBatch,
+)
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.dependencies import models as _dep_models
 from fastapi.dependencies.models import (
@@ -845,15 +849,68 @@ def request_response(
                                         raise
                                 else:
                                     try:
-                                        fn_has_callbacks = bool(
-                                            function_stack.__dict__["_exit_callbacks"]
-                                        )
+                                        fn_callbacks = function_stack.__dict__[
+                                            "_exit_callbacks"
+                                        ]
                                     except KeyError:
-                                        fn_has_callbacks = True
-                                    if fn_has_callbacks:
                                         await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
                                             function_stack, None, None, None
                                         )
+                                    else:
+                                        if fn_callbacks:
+                                            if (
+                                                type(fn_callbacks) is deque
+                                                and len(fn_callbacks) == 1
+                                                and not fn_callbacks[0][0]
+                                                and type(fn_cb := fn_callbacks[0][1])
+                                                is types.MethodType
+                                                and fn_cb.__func__
+                                                is _DirectAsyncGenBatch.__aexit__
+                                                and type(fn_batch := fn_cb.__self__)
+                                                is _DirectAsyncGenBatch
+                                                and _GET_CURRENT_EXCEPTION() is None
+                                            ):
+                                                fn_callbacks.pop()
+                                                fn_batch_exc: BaseException | None = (
+                                                    None
+                                                )
+                                                try:
+                                                    await fn_batch._aexit_fast_no_exc()
+                                                except BaseException as exc:
+                                                    fn_batch_exc = exc
+                                                if fn_batch_exc is not None:
+                                                    try:
+                                                        if function_stack.__dict__.get(
+                                                            "_exit_callbacks",
+                                                            _SCOPE_MISSING,
+                                                        ):
+                                                            if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                                function_stack,
+                                                                type(fn_batch_exc),
+                                                                fn_batch_exc,
+                                                                fn_batch_exc.__traceback__,
+                                                            ):
+                                                                raise fn_batch_exc
+                                                        else:
+                                                            raise fn_batch_exc
+                                                    finally:
+                                                        fn_batch_exc = None
+                                                elif function_stack.__dict__.get(
+                                                    "_exit_callbacks",
+                                                    _SCOPE_MISSING,
+                                                ):
+                                                    await (
+                                                        _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                            function_stack,
+                                                            None,
+                                                            None,
+                                                            None,
+                                                        )
+                                                    )
+                                            else:
+                                                await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                    function_stack, None, None, None
+                                                )
                             finally:
                                 if previous_function_astack is _SCOPE_MISSING:
                                     scope.pop("fastapi_function_astack", None)
@@ -918,15 +975,61 @@ def request_response(
                                 raise
                         else:
                             try:
-                                req_has_callbacks = bool(
-                                    request_stack.__dict__["_exit_callbacks"]
-                                )
+                                req_callbacks = request_stack.__dict__[
+                                    "_exit_callbacks"
+                                ]
                             except KeyError:
-                                req_has_callbacks = True
-                            if req_has_callbacks:
                                 await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
                                     request_stack, None, None, None
                                 )
+                            else:
+                                if req_callbacks:
+                                    if (
+                                        type(req_callbacks) is deque
+                                        and len(req_callbacks) == 1
+                                        and not req_callbacks[0][0]
+                                        and type(req_cb := req_callbacks[0][1])
+                                        is types.MethodType
+                                        and req_cb.__func__
+                                        is _DirectAsyncGenBatch.__aexit__
+                                        and type(req_batch := req_cb.__self__)
+                                        is _DirectAsyncGenBatch
+                                        and _GET_CURRENT_EXCEPTION() is None
+                                    ):
+                                        req_callbacks.pop()
+                                        req_batch_exc: BaseException | None = None
+                                        try:
+                                            await req_batch._aexit_fast_no_exc()
+                                        except BaseException as exc:
+                                            req_batch_exc = exc
+                                        if req_batch_exc is not None:
+                                            try:
+                                                if request_stack.__dict__.get(
+                                                    "_exit_callbacks",
+                                                    _SCOPE_MISSING,
+                                                ):
+                                                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                        request_stack,
+                                                        type(req_batch_exc),
+                                                        req_batch_exc,
+                                                        req_batch_exc.__traceback__,
+                                                    ):
+                                                        raise req_batch_exc
+                                                else:
+                                                    raise req_batch_exc
+                                            finally:
+                                                req_batch_exc = None
+                                        elif request_stack.__dict__.get(
+                                            "_exit_callbacks",
+                                            _SCOPE_MISSING,
+                                        ):
+                                            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                                request_stack, None, None, None
+                                            )
+                                    else:
+                                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                            request_stack, None, None, None
+                                        )
                     else:
                         async with AsyncExitStack() as request_stack:
                             scope["fastapi_inner_astack"] = request_stack

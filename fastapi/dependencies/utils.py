@@ -7,6 +7,7 @@ import threading
 import types
 import weakref
 from base64 import b64decode as _DEFAULT_B64DECODE
+from collections import deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -36,6 +37,7 @@ from typing import (
 )
 
 from anyio import CancelScope
+from fastapi import concurrency as _concurrency_mod
 from fastapi import params
 from fastapi._compat import (
     ModelField,
@@ -66,12 +68,23 @@ from fastapi._compat.v2 import (
 )
 from fastapi.background import BackgroundTasks
 from fastapi.concurrency import (
+    _ANYIO_ASYNCIO_CANCEL_SCOPE,
+    _DEFAULT_ASYNC_EXIT_STACK,
+    _DEFAULT_ASYNC_EXIT_STACK_AEXIT,
+    _DEFAULT_ASYNC_EXIT_STACK_ENTER_ASYNC_CONTEXT,
+    _DEFAULT_ASYNCIO_CS_SHIELD,
     _AsyncCleanupScopeEntry,
     _asynccontextmanager_with_shielded_exit,
+    _commit_direct_async_gen_batch,
     _contextmanager_with_concurrency_limit,
     _deferred_contextmanager_in_threadpool,
     _DependencyConcurrency,
+    _DirectAsyncGenBatch,
     _DirectAsyncGenCM,
+    _enter_direct_async_gen_batched,
+    _enter_direct_async_gen_fallback,
+    _prepare_direct_async_gen_batch,
+    _push_direct_async_gen_fallback,
     asynccontextmanager,
     contextmanager_in_threadpool,
 )
@@ -3514,10 +3527,18 @@ async def _solve_generator(
         )
         if use_direct:
             agen = dependant.call(**sub_values)
+            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
+            if dependant.concurrency is None:
+                return await _enter_direct_async_gen_batched(
+                    agen,
+                    request.scope,
+                    request_stack,
+                    stack,
+                    AsyncExitStack,
+                )
             cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
                 request.scope.setdefault("fastapi_async_cleanup_scopes", {})
             )
-            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
             cleanup_scope = cleanup_scopes.get(request_stack)
             if cleanup_scope is None:
                 # The request stack outlives both dependency scopes. Enter this
@@ -6712,12 +6733,18 @@ async def _execute_compiled_plan(
         plan_version = plan.plan_version
         has_untracked = bool(plan.untracked_lists)
         slots: list[Any] = [None] * len(steps)
-        cleanup_scope: CancelScope | None = None
+        req_batch: _DirectAsyncGenBatch | None = None
+        req_batch_entry: Any = None
+        req_batch_cbs: Any = None
+        req_batch_fast = False
     else:
         plan_version = 0
         has_untracked = False
         slots = []
-        cleanup_scope = None
+        req_batch = None
+        req_batch_entry = None
+        req_batch_cbs = None
+        req_batch_fast = False
 
     for idx, step in enumerate(steps):
         step_kind = step.fast_step_kind
@@ -6761,21 +6788,141 @@ async def _execute_compiled_plan(
                         agen = call_fn()
                     else:
                         agen = call_fn(*(slots[s] for s in pos))
-                    if cleanup_scope is None:
-                        cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
-                            request.scope.setdefault("fastapi_async_cleanup_scopes", {})
-                        )
-                        cleanup_scope = cleanup_scopes.get(request_astack)
-                        if cleanup_scope is None:
-                            cleanup_scope = request_astack.enter_context(
-                                _AsyncCleanupScopeEntry(cleanup_scopes, request_astack)
+                    if (
+                        not step.use_function_stack
+                        and req_batch is not None
+                        and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                        and _concurrency_mod.AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+                        and _DEFAULT_ASYNC_EXIT_STACK.enter_async_context
+                        is _DEFAULT_ASYNC_EXIT_STACK_ENTER_ASYNC_CONTEXT
+                        and _DEFAULT_ASYNC_EXIT_STACK.__aexit__
+                        is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+                        and "enter_async_context" not in request_astack.__dict__
+                        and "__aexit__" not in request_astack.__dict__
+                        and request_astack.__dict__.get("_exit_callbacks")
+                        is req_batch_cbs
+                        and req_batch_cbs
+                        and req_batch_cbs[-1] is req_batch_entry
+                    ):
+                        r_scope = req_batch._cleanup_scope
+                        p_ws: bool = (
+                            r_scope._shield
+                            if (
+                                req_batch_fast
+                                and _ANYIO_ASYNCIO_CANCEL_SCOPE.shield
+                                is _DEFAULT_ASYNCIO_CS_SHIELD
                             )
-                    use_stack = (
-                        function_astack if step.use_function_stack else request_astack
-                    )
-                    solved = await use_stack.enter_async_context(
-                        _DirectAsyncGenCM(agen, cleanup_scope)
-                    )
+                            else r_scope.shield
+                        )
+                        try:
+                            solved = await anext(agen)
+                        except StopAsyncIteration:
+                            r_scope.shield = p_ws
+                            raise RuntimeError("generator didn't yield") from None
+                        except BaseException:
+                            r_scope.shield = p_ws
+                            raise
+                        cur_cbs = request_astack.__dict__.get("_exit_callbacks")
+                        if (
+                            cur_cbs is req_batch_cbs
+                            and cur_cbs
+                            and cur_cbs[-1] is req_batch_entry
+                        ):
+                            req_batch._entries.append((agen, p_ws))
+                        elif type(cur_cbs) is deque:
+                            req_batch, req_batch_entry = _commit_direct_async_gen_batch(
+                                cur_cbs,
+                                r_scope,
+                                agen,
+                                p_ws,
+                                None,
+                                None,
+                                None,
+                                req_batch_fast,
+                            )
+                            req_batch_cbs = cur_cbs
+                        else:
+                            _push_direct_async_gen_fallback(
+                                request_astack, agen, r_scope, p_ws
+                            )
+                            req_batch = None
+                            req_batch_entry = None
+                            req_batch_cbs = None
+                    else:
+                        use_stack = (
+                            function_astack
+                            if step.use_function_stack
+                            else request_astack
+                        )
+                        prep = _prepare_direct_async_gen_batch(
+                            request.scope,
+                            request_astack,
+                            use_stack,
+                            AsyncExitStack,
+                        )
+                        if prep is not None:
+                            (
+                                p_scope,
+                                p_cbs,
+                                p_batch,
+                                p_entry,
+                                p_task,
+                                p_tref,
+                                p_tstate,
+                                p_fast,
+                                p_was_shielded,
+                            ) = prep
+                            try:
+                                solved = await anext(agen)
+                            except StopAsyncIteration:
+                                p_scope.shield = p_was_shielded
+                                raise RuntimeError("generator didn't yield") from None
+                            except BaseException:
+                                p_scope.shield = p_was_shielded
+                                raise
+                            cur_cbs = use_stack.__dict__.get("_exit_callbacks")
+                            committed_batch: _DirectAsyncGenBatch | None
+                            committed_entry: Any
+                            if (
+                                p_batch is not None
+                                and cur_cbs is p_cbs
+                                and cur_cbs
+                                and cur_cbs[-1] is p_entry
+                            ):
+                                p_batch._entries.append((agen, p_was_shielded))
+                                committed_batch = p_batch
+                                committed_entry = p_entry
+                            elif type(cur_cbs) is deque:
+                                (
+                                    committed_batch,
+                                    committed_entry,
+                                ) = _commit_direct_async_gen_batch(
+                                    cur_cbs,
+                                    p_scope,
+                                    agen,
+                                    p_was_shielded,
+                                    p_task,
+                                    p_tref,
+                                    p_tstate,
+                                    p_fast,
+                                )
+                            else:
+                                _push_direct_async_gen_fallback(
+                                    use_stack, agen, p_scope, p_was_shielded
+                                )
+                                committed_batch = None
+                                committed_entry = None
+                            if not step.use_function_stack:
+                                req_batch = committed_batch
+                                req_batch_entry = committed_entry
+                                req_batch_cbs = (
+                                    cur_cbs if committed_batch is not None else None
+                                )
+                                req_batch_fast = p_fast
+                        else:
+                            solved = await _enter_direct_async_gen_fallback(
+                                agen, request.scope, request_astack, use_stack
+                            )
                     fast_handled = True
         elif step_kind == _STEP_FAST_SEC:
             fast_sec = step.fast_security
@@ -6881,24 +7028,17 @@ async def _execute_compiled_plan(
                     if call_kind == _CALL_CORO:
                         solved = await raw_res
                     else:
-                        if cleanup_scope is None:
-                            cleanup_scopes = request.scope.setdefault(
-                                "fastapi_async_cleanup_scopes", {}
-                            )
-                            cleanup_scope = cleanup_scopes.get(request_astack)
-                            if cleanup_scope is None:
-                                cleanup_scope = request_astack.enter_context(
-                                    _AsyncCleanupScopeEntry(
-                                        cleanup_scopes, request_astack
-                                    )
-                                )
                         use_stack = (
                             function_astack
                             if step.use_function_stack
                             else request_astack
                         )
-                        solved = await use_stack.enter_async_context(
-                            _DirectAsyncGenCM(raw_res, cleanup_scope)
+                        solved = await _enter_direct_async_gen_batched(
+                            raw_res,
+                            request.scope,
+                            request_astack,
+                            use_stack,
+                            AsyncExitStack,
                         )
                     fast_handled = True
 
@@ -7123,20 +7263,15 @@ async def _execute_compiled_plan(
                     and _dep_models.asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
                 ):
                     agen = call(**vals) if vals else call()
-                    if cleanup_scope is None:
-                        cleanup_scopes = request.scope.setdefault(
-                            "fastapi_async_cleanup_scopes", {}
-                        )
-                        cleanup_scope = cleanup_scopes.get(request_astack)
-                        if cleanup_scope is None:
-                            cleanup_scope = request_astack.enter_context(
-                                _AsyncCleanupScopeEntry(cleanup_scopes, request_astack)
-                            )
                     use_stack = (
                         function_astack if step.use_function_stack else request_astack
                     )
-                    solved = await use_stack.enter_async_context(
-                        _DirectAsyncGenCM(agen, cleanup_scope)
+                    solved = await _enter_direct_async_gen_batched(
+                        agen,
+                        request.scope,
+                        request_astack,
+                        use_stack,
+                        AsyncExitStack,
                     )
                 else:
                     use_stack = (
