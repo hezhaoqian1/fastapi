@@ -9,7 +9,7 @@
 - **只本地提交，暂停 `git push`**：GitHub 登录尚未恢复，**不要运行 `git push`**，等用户明确通知后再推。
 - **子代理模型规则**：派子代理一律使用 `Model: "inherit"`（Neon xhigh），**不要显式指定旧模型 key**（曾触发 `unknown model key MODEL_PLACEHOLDER_M535`）。
 - **开发流程与门禁**：严格「Step 0 语义锁测试在未改生产代码前跑绿并提交 → 实现 → 静态检查 + Gate-1 全量 `pytest` + Gate-2 `Model: "inherit"` 只读对抗 diff 审查 → 双通过后本地提交」；零作弊门禁（新增/修改代码及测试中零 `pytest.skip` / `.skip(` / `xfail` / `# type: ignore` / `# ty: ignore` / `# noqa` / `time.sleep`）；不改原生 `tests/` 断言；Windows PowerShell 5.1 命令串联用 `;` 不用 `&&`。
-- **子代理 / 后台任务**：当前常驻只读 `diff-reviewer`（Neon xhigh `inherit`）：`3eec275d-a45c-4ce8-a00c-f10517aa050b`（PR #57 Pass-2/3 `APPROVE`，替代已结束的旧 `51eac379`）；常驻深度调研 `deep-investigator`：`c325a5fd-53d8-4ea0-a840-da48008af0af`；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-495`。
+- **子代理 / 后台任务**：当前常驻只读 `diff-reviewer`（Neon xhigh `inherit`）：`3eec275d-a45c-4ce8-a00c-f10517aa050b`（PR #57 Pass-3 `APPROVE`、PR #58 Pass-2 `APPROVE`）；常驻深度调研 `deep-investigator`：`c325a5fd-53d8-4ea0-a840-da48008af0af`；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-1245`（`*/15 * * * *`）。
 
 ### 2. 近期已完成并提交（均在 `ai-lab/fastapi-hardening` 本地，双门禁全过）
 - **`5eb27ee`（PR #52）**：受约束标量 Header 快速提取 + `_PlanNode` 位置参数分发 + 惰性 `dependency_cache`（`6,108 passed`；6 层纯 async DI `-20.5%`，5 层含 yield `-9.6%`）。
@@ -24,9 +24,13 @@
   - vs PR #56 `bfca5b5`：`mixed`（5 对）**`1,891.8 → 2,182.6 req/s`（`1.15×` / `+15.4%`，4/5 胜，峰值 `2,590.1`，p50/p95/p99 `6/20/28 → 5/17/22 ms`）**，`json_all`（3 对）**`3,251.1 → 3,341.7 req/s`（`+2.8%`，峰值 **`3,477.6 req/s`**）**；
   - vs 上游 `05e6df7`：`mixed`（3 对）中位 **`836.9 → 1,740.7 req/s`（`2.08×`，3/3 全胜，安静首对 `3.34×` `2,507.1 req/s`）**，Server RSS **`105.38 → 79.22 MiB`（`-24.8%`）**；
   - `bench_uvicorn_realistic.py --profile` 总调用再创新低 **`142,163`（较 `49dee75` 少 `10.01×`）**，`tracemalloc` 峰值 **`0.287 MiB`**，Server RSS Peak **`86.61 MiB`**。
+- **`7d2a452`（Step 0）+ `fc01734`（PR #58）**：统一融合流式运行时（独立零闭包 `_FusedAPIRouteApp._call_streaming_from_fastapi` 保持 JSON `_call_from_fastapi` `nlocals=90`，ASGI 2.0–2.3 内联 `_AsyncGeneratorStreamRunner` + PEP-492/380 `_await_track_suspend` + 11 槽 `_FastJsonlItemSerializer`/`_FastSSEItemSerializer` + `_SyncStreamAsyncBridge._steady` + 守卫 `inline_cb_entry` 恢复 `_DirectAsyncGenBatch._aexit_fast_no_exc()`，`6,165 passed`，`diff-reviewer` `3eec275d` Pass-2 `APPROVE`）。
+  - 隔离 ASGI 5 对 A/B：`raw_chunks_us` **`1.64×`**、`jsonl_async_us` **`1.64×`**、`jsonl_sync_us` **`1.22×`**、`sse_events_us` **`1.21×`**；
+  - 确定性 `bench_uvicorn_realistic.py --profile`：总调用 **`142,163 → 132,498`（`-6.8%`，较 `49dee75` 少 `10.74×`）**，`tracemalloc` 峰值新低 **`0.259 MiB`（`-9.8%`）**；
+  - 200 路由真实 `uvicorn + Locust`（PR #57 `0ff79cb` vs PR #58 `fc01734`，0 失败 0/0 泄漏）：`mixed` 5 对 **4/5 胜**、成对加速比中位数 **`1.144×`（`+14.4%`）**、安静 CPU 对 4/5 首破 3k RPS（**`3,084.8` / `3,229.5 req/s`**，`+17.9%` / `+23.5%`）、`raw-chunks` p99 **`26→17ms`（`-34.6%`）**、`jsonl-async` p99 **`28→21ms`（`-25.0%`）**；`json_all` 3 对在宿主机高负载下 0 失败 0/0 泄漏且 RSS 更低（`78.09–78.45 MiB`）。
 
 ### 3. 下一步计划
-- 分析 PR #57 19,811 请求实时 Locust `cProfile`（剩余最大热点：`routing.py:_run_stream` `2.373s` / `_AsyncGeneratorStreamRunner` 双任务双 Future 乒乓 + 流式端点仍回退 `routing.py:4429(app)` + `_wake_consumer_from_worker` + `_prepare_json_response_value` `0.347s`），由 `deep-investigator`（`c325a5fd`）定稿 **PR #58** 蓝图并按 Step 0 → 实现 → 双门禁推进。
+- 根据 PR #58 21,104 请求实时 Locust `cProfile`（Top FastAPI `tottime`：`routing.py:9491(_call_from_fastapi)` `0.235s`、`routing.py:831(_prepare_json_response_value)` `0.210s` + `routing.py:1590(_try_serialize_unannotated_json_bytes)` `0.122s` [合计 `0.485s` cumtime 仅 3,672 次！]、`utils.py:7973(_execute_compiled_plan)` `0.164s` / `0.781s` cumtime、`applications.py:1510(__call__)` `0.110s`、`routing.py:2068(_run_stream)` `1.544s` cumtime [SSE/sync]），由 `deep-investigator` 定稿 **PR #59** 蓝图并按 Step 0 语义锁 → 实现 → 双门禁推进。
 
 ### 6. 常用测试与基准命令（PowerShell 5.1，严格单重任务不并发）
 ```powershell
