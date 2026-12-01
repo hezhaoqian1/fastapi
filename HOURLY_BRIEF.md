@@ -1,4 +1,4 @@
-# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 18:15 Milestone (PR #54 `b5776c5` + PR #55 `ccea864` 落地，`6,141 passed`，Neon xhigh Gate-2 双 `APPROVE`，200 路由 Locust A/B `mixed 2.81×` / `crud_di 2.39×` / 增量 `+6.5%`、SSE `-20.8%` p50，按要求仅本地提交跳过 push)
+# Hourly Lab Brief (`HOURLY_BRIEF.md`) — 19:10 Handoff Milestone (PR #54 `b5776c5` + PR #55 `ccea864` 落地；PR #56 Step 0 语义锁 `e55b3b0` 已本地提交，实现留在工作区待双门禁，交接写入 `MEMORY.md`)
 
 ## PR #9 – PR #32 & Round-4/5/6/4-Pillar Quality Audits 合并结论（能不能并）
 - **PR #9（`e4f19d6`，DI/参数模型/编码器热路径）**：**✅ 可以并（已合入）** — `5,640 passed`，`diff-reviewer` `APPROVE`，`SolvedDependency.__init__`/`isinstance` 降 78–79% 且 FastAPI `cast` 归零。
@@ -164,6 +164,9 @@
     - **确定性 `bench_uvicorn_realistic.py --profile`**：吞吐 **`469.8 → 707.9 req/s`（`1.51×`）**，`tracemalloc` 峰值新低 **`0.299 MiB`**，服务端 `cProfile` 总调用 **`164,885 → 156,886`（相对 `49dee75` 少 `9.07×`）**，Top-25 中 `create_collapsing_task_group` / `anyio.TaskGroup` / `_asyncio_sse_producer_cm` **全部归零**；
     - **下一阶段头号可优化热点（来自 6,625 请求实时 Locust `cProfile`）**：**PR #56（Hotspot Y）** — 可复用 C `c_make_encoder` 消除 `encoder.py:207(iterencode)`（`0.117s`）+ 无注解 `dict`/`list`/`dataclass` 单遍直出消除 `encoders.py:278(_encode_dict)`（`0.113s` self / `0.236s` cumtime）。
   - **双门禁验收**：Gate-1 全量 **`6,141 passed, 41 skipped, 1 xfailed, 0 failed`（140.08s）**，`ruff`/`format`/`ty`/`mypy` 全 0 错（57 源文件），Neon xhigh Gate-2 Pass-3 **`VERDICT: APPROVE`**！
+- **PR #56（Step 0 `e55b3b0` 已本地提交；实现进行中保留在工作区，待会话交接后收尾双门禁）**：
+  - **Step 0（`e55b3b0`）**：[test_pr56_c_json_encoder_and_single_pass_serialization_semantic_lock.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr56_c_json_encoder_and_single_pass_serialization_semantic_lock.py) 锁定 8 组逐字节（`bytes`）一致性语义（键序/紧凑分隔符/UTF-8、`NaN`/`Infinity` HTTP 抛 `ValueError` 与流式归一化 `null`、`datetime`/`Decimal` 精确格式、`UUID`/`Enum`/对抗性 `StrEnum`/`IntEnum`/`bytes`/`Path`/`IPv*`/`set`/`deque`、标准与 `slots=True` `dataclass`/描述符单次求值/`_sa*` 剥离、自定义 `ENCODERS_BY_TYPE` 与全量 monkeypatch、线程安全、零 GC 泄漏及 422/JSONL/SSE），在未改 `82d03d0` 上 8/8 跑绿并本地提交。
+  - **工作区未提交改动**：`fastapi/routing.py`、`fastapi/exception_handlers.py` 与 `tests/lab/test_pr56_...py`（第 9 组 `cProfile` 零 `iterencode`/零 `jsonable_encoder`/零 `_encode_dict`/零 `render` 断言）。静态检查（`ruff`/`format`/`ty`/`mypy`）全 0 错，PR #56 + PR #36 + `test_jsonable_encoder.py` 39/39 全绿；微基准初测 `SMALL_DICT 3.14×`、`STREAM_DICTS(12) 1.45×`、`LARGE_REPORT_DICT 1.12×`、`SAMPLE_CATALOG_DC 1.00×`。待新会话完成 `gc.disable()` 零增长复核、干净 A/B 复测及 Gate-1/Gate-2 后本地提交（详见 [MEMORY.md](file:///D:/oss-labs/fastapi/MEMORY.md) 顶部交接）。
 
 ## 深层嵌套 Provider 永久可复现基准（`benchmarks/lab/bench_deep_nested_di.py`，`85b5392` vs `cf5cbc2` vs `76e8509`）
 - 基准脚本：[benchmarks/lab/bench_deep_nested_di.py](file:///D:/oss-labs/fastapi/benchmarks/lab/bench_deep_nested_di.py) | 结果快照：[benchmarks/lab/deep_nested_di_post_pr13.json](file:///D:/oss-labs/fastapi/benchmarks/lab/deep_nested_di_post_pr13.json)（隔离 worktree 校验 `fastapi.__file__` 后背靠背实测，`mypy`/`ty`/`ruff` 全 0 错）：

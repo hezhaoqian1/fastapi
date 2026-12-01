@@ -2,6 +2,73 @@
 
 > Maintained by Coordinator (Main Thread). Updated continuously as subagents complete rounds, PRs land, and discoveries accumulate.
 
+## 会话交接（2026-12-01）
+
+### 1. 仓库状态与核心铁律
+- **工作目录 / 分支**：`D:\oss-labs\fastapi`，分支 `ai-lab/fastapi-hardening`（基线 `origin/master = 05e6df7`，FastAPI `0.165.0`）。
+- **只本地提交，暂停 `git push`**：GitHub 登录尚未恢复，**不要运行 `git push`**，等用户明确通知后再推。
+- **子代理模型规则**：派子代理一律使用 `Model: "inherit"`（Neon xhigh），**不要显式指定旧模型 key**（曾触发 `unknown model key MODEL_PLACEHOLDER_M535`）。
+- **开发流程与门禁**：严格「Step 0 语义锁测试在未改生产代码前跑绿并提交 → 实现 → 静态检查 + Gate-1 全量 `pytest` + Gate-2 `Model: "inherit"` 只读对抗 diff 审查 → 双通过后本地提交」；零作弊门禁（新增/修改代码及测试中零 `pytest.skip` / `.skip(` / `xfail` / `# type: ignore` / `# ty: ignore` / `# noqa` / `time.sleep`）；不改原生 `tests/` 断言；Windows PowerShell 5.1 命令串联用 `;` 不用 `&&`。
+- **子代理 / 后台任务**：当前**无正在运行的子代理**（全部 `idle`）；旧会话 15 分钟心跳定时任务（`task-9871`）已停掉，新会话如需巡检请按需重建。
+
+### 2. 近期已完成并提交（均在 `ai-lab/fastapi-hardening` 本地，双门禁全过）
+- **`5eb27ee`（PR #52）**：受约束标量 Header 快速提取 + `_PlanNode` 位置参数分发 + 惰性 `dependency_cache`（`6,108 passed`；6 层纯 async DI `-20.5%`，5 层含 yield `-9.6%`）。
+- **`b8e7169`（PR #53）**：连续 `async yield` 批量清理 `_DirectAsyncGenBatch` + 内联 AnyIO `CancelScope` 生命周期 + 单入口直接退出（`6,122 passed`；隔离 yield 2-dep `1.88×` / 10-dep `1.59×`）。
+- **`7cb1c97`（Step 0）+ `b5776c5`（PR #54）**：通用位置参数步骤/根分发 + `_FastQueryModelSpec` + O(1) `direct_single_param_http` 单参数动态路由（`6,131 passed`，Gate-2 Pass-2 `APPROVE`）。
+- **`6c8f1ce`（Step 0）+ `ccea864`（PR #55）**：Design B 原生 asyncio `StreamingResponse` 快路径 + 单任务 slotted `_AsyncSSEProducer`（`6,141 passed`，Gate-2 Pass-3 `APPROVE`）。200 路由真实 `uvicorn + Locust` 3 对交替 A/B（`u=16`，0 失败 0 泄漏）：
+  - vs 上游 `05e6df7`：`mixed` **`374.2 → 1,050.9 req/s`（`2.81×`）**，`crud_di` **`641.4 → 1,535.3 req/s`（`2.39×`）**，Server RSS **`-23%`**；
+  - vs PR #53 `b8e7169`：`mixed` **`997.2 → 1,061.6 req/s`（`+6.5%`）**，`sse-events` p50 **`24.0 → 19.0 ms`（`-20.8%`）**。
+- **`82d03d0`**：更新 `HOURLY_BRIEF.md`。
+- **`e55b3b0`（PR #56 Step 0）**：新增 [test_pr56_c_json_encoder_and_single_pass_serialization_semantic_lock.py](file:///D:/oss-labs/fastapi/tests/lab/test_pr56_c_json_encoder_and_single_pass_serialization_semantic_lock.py)（8 组逐字节一致性语义锁，在未改 `82d03d0` 上 8/8 跑绿并本地提交）。
+
+### 3. 手上未完成的工作（保留在工作区，尚未过双门禁、未提交）
+正在实施 **PR #56（Hotspot Y：C `c_make_encoder` 替换 `iterencode` + 无注解 JSON / 流式单遍直出）**，目标消除 200 路由 Locust profile 中仅剩的两大 FastAPI CPU 热点：`encoder.py:207(iterencode)` 与 `encoders.py:278(_encode_dict)`。
+
+- **工作区未提交的 3 个文件**：
+  1. `fastapi/routing.py`：引入可复用无状态 `c_make_encoder`（仅在深度 `<32` 预检 `_classify_json_response_value` 通过后用 `markers=None`；回退编码用新 `markers={}` 保证 `Circular reference detected`），扩展 `_try_serialize_unannotated_json_bytes` 支持纯 JSON 与 `datetime`/`date`/`time`/`timedelta`/`Decimal`/`UUID`/`bytes`/`Path`/`IPv*`/`set`/`frozenset`/`deque`/安全 `Enum`/安全 `dataclass` 单遍直出（含 `_fast_dc_json_cache` 与每调用 `dc_seen` 缓存 + `ENCODERS_BY_TYPE` 快照校验），并将 `_dumps_json_str` 与 `_serialize_stream_data_item` 接入 `ensure_ascii=True, separators=(", ", ": ")` C 编码器。
+  2. `fastapi/exception_handlers.py`：将 422 校验错误 `_VALIDATION_JSON_ENCODE` 升级为 `c_make_encoder`，补齐 `JSONEncoder.{encode,iterencode,default}` / `c_make_encoder` / `encode_basestring` 守卫。
+  3. `tests/lab/test_pr56_c_json_encoder_and_single_pass_serialization_semantic_lock.py`：在 `e55b3b0` 基础上追加第 9 组 `cProfile` 断言（已证实 `rich-dict` / `dc-list` / `stream-dicts` / 422 均满足 `iterencode == 0`、`jsonable_encoder == 0`、`_encode_dict == 0`、`JSONResponse.render == 0`）与 `JSONEncoder.encode` / 缓存后 dataclass 动态挂 `property` 失效测试。
+- **目前进展**：`ruff check` / `ruff format --check` / `ty check` / `mypy fastapi` 全 0 错；PR #56（9/9）+ PR #36 + `test_jsonable_encoder.py` 共 39/39 通过；5 轮交替微基准初测：`SMALL_DICT` **`3.14×`**、`STREAM_DICTS(12)` **`1.45×`**、`LARGE_REPORT_DICT` **`1.12×`**、`SAMPLE_CATALOG_DC` **`1.00×`**（200 路由 `cProfile` 已把 `iterencode` 和 `_encode_dict` 清零）。
+- **尚未收口项**：
+  1. 复核 `gc.disable()` 下 `routing.py:811`（`obj.isoformat()`）300 次调用出现的 `+1,900B / 38 objs` tracemalloc diff 是 CPython 3.13 常量/free-list 现象还是线性增长（用 500 vs 2,000 次对比即可一锤定音）。
+  2. 检查 `SAMPLE_CATALOG_DC` 为何仅 `1.00×`（是否值得进一步优化或保留简洁），并在干净隔离环境下复跑 `e55b3b0` vs 工作区交替 A/B 与 200 路由 `bench_uvicorn_realistic.py --profile`。
+  3. 跑完 **Gate-1 全量 `pytest`** 与 **Gate-2 `Model: "inherit"` 对抗审查**，红→绿修清全部意见后本地提交 PR #56 并更新 `HOURLY_BRIEF.md`。
+
+### 4. 踩过的坑（避免重踩）
+- **typeshed 与私有属性**：`json.encoder.c_make_encoder` 在 typeshed 未声明，必须用 `getattr(json.encoder, "c_make_encoder", None)` 才能零 `# type: ignore` 通过 `ty` 与 `mypy`。
+- **`Enum.value` 访问陷阱**：直接在类上取 `Enum.value` 会触发 `enum.property.__get__` 抛 `AttributeError`，必须通过 `Enum.__dict__["value"]` 和遍历 `cls.__mro__` 的 `__dict__` 比对。
+- **内置子类绕过 `_json.c` `default`**：`TrickyStrEnum(str, Enum)` / `TrickyIntEnum(int, Enum)`（`str(e) != e.value`）以及继承 `dict`/`str` 的 `@dataclass` 会被 `_json.c` 直接按内置类型编码而不走 `default`，必须严格校验 `str.__eq__`/`int.__eq__` 并排除内置子类 dataclass。
+- **`UnicodeDecodeError` 是 `ValueError` 子类**：流式路径捕获 `ValueError` 触发 `NaN` 归一化前，必须先 `except UnicodeDecodeError: raise`。
+- **生成器路由返回注解差异**：写 `-> AsyncIterator[Any]` 会建 `stream_item_field` 走 Pydantic `TypeAdapter(Any).to_json`，测无注解 `_dumps_json_str` 流必须显式加 `response_model=None`。
+- **`TestClient.post(..., json=...)` 客户端噪音**：`httpx` 会自己调 `json.dumps` 序列化请求体，测服务端 422 的 `cProfile` / `spy` 要发 `content=b'...', headers={"content-type": "application/json"}`。
+- **主机代理环境变量**：本机 `HTTP_PROXY` 会劫持 `127.0.0.1`，所有 `httpx` 基准必须传 `trust_env=False`。
+
+### 5. 下一步计划
+1. 立即收尾 PR #56：完成上述内存零增长复核 + 干净 A/B 基准 + Gate-1 全量 `pytest` + Gate-2（`Model: "inherit"`）对抗审查 → 本地提交 PR #56 并更新 `HOURLY_BRIEF.md`（不 push）。
+2. PR #56 落地后，跑一次 200 路由真实 `uvicorn + Locust` A/B（对比 `ccea864` 与 `05e6df7`）并按新 `cProfile` 决定 PR #57 方向。
+
+### 6. 常用测试与基准命令（PowerShell 5.1，严格单重任务不并发）
+```powershell
+# 1. 静态检查（4 项全须 0 错）
+.\venv\Scripts\ruff.exe check fastapi tests benchmarks/lab
+.\venv\Scripts\ruff.exe format --check fastapi tests benchmarks/lab
+.\venv\Scripts\ty.exe check --python .\venv\Scripts\python.exe fastapi tests\lab
+.\venv\Scripts\mypy.exe fastapi
+
+# 2. PR #56 定向语义与编码回归
+.\venv\Scripts\pytest.exe tests\lab\test_pr56_c_json_encoder_and_single_pass_serialization_semantic_lock.py tests\lab\test_pr36_unannotated_json_and_basemodel_fast_path.py tests\test_jsonable_encoder.py -v
+
+# 3. Gate-1 全量测试（严格 -n 2，勿超）
+$env:PYTHONPATH = "./docs_src"; .\venv\Scripts\pytest.exe -n 2 --dist loadgroup tests scripts/tests/ -q
+
+# 4. 200 路由真实单 worker uvicorn 基准 & cProfile
+.\venv\Scripts\python.exe benchmarks\lab\bench_uvicorn_realistic.py --profile
+# 参考基线快照：C:\Users\hezha\.gemini\antigravity-cli\brain\62a8b3b2-4531-48fa-8f51-2bda91035b7c\scratch\uvicorn_post_pr55_committed.json
+# Locust A/B 历史数据：同 scratch 目录下 locust_200r_*_post_pr55_ab.json
+```
+
+---
+
 ## 1. Active Persistent Subagent Roles (`2026-11-29 16:43+08:00`)
 
 > **PERSISTENT-PER-ROLE RULE**: Keep **one persistent session per role** and reuse it via `send_message` continuously (NEVER replace just to "refresh state" — re-reading the codebase is pure waste). Replace a role's session ONLY when: (1) its context window is nearly full, (2) it produces zero useful output for 2 consecutive rounds, or (3) the role's track is completely finished and switching tracks. Write a handoff entry to `MEMORY.md` ONLY when actually replacing a session — not on every round.
