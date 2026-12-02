@@ -1,19 +1,42 @@
+import cProfile
+import gc
 import hashlib
 import json
+import pstats
+import weakref
 from collections.abc import AsyncIterator
+from enum import StrEnum
 from typing import Annotated, Any
 
 import pytest
 from fastapi import APIRouter, Cookie, Depends, FastAPI, Header, Query, Security
+from fastapi._compat import v2 as compat_v2
+from fastapi._compat.v2 import ModelField, get_definitions
+from fastapi._compat.v2 import (
+    get_cached_model_fields as _orig_get_cached_model_fields,
+)
+from fastapi._compat.v2 import (
+    get_flat_models_from_field as _orig_get_flat_models_from_field,
+)
+from fastapi.dependencies import models as dep_models
 from fastapi.dependencies.models import _get_cache_key as _orig_get_cache_key
+from fastapi.dependencies.models import (
+    _get_computed_scope as _orig_get_computed_scope,
+)
+from fastapi.dependencies.models import (
+    _get_oauth_scopes as _orig_get_oauth_scopes,
+)
 from fastapi.dependencies.models import (
     _is_security_scheme as _orig_is_security_scheme,
 )
+from fastapi.dependencies.models import _uses_scopes as _orig_uses_scopes
 from fastapi.dependencies.utils import _get_param_model as _orig_get_param_model
 from fastapi.openapi import utils as openapi_utils
+from fastapi.openapi.utils import _get_first_param_alias as _orig_get_first_param_alias
+from fastapi.params import Query as QueryParam
 from fastapi.responses import PlainTextResponse
-from fastapi.security import OAuth2PasswordBearer
-from pydantic import BaseModel, Field, computed_field
+from fastapi.security import OAuth2PasswordBearer, SecurityScopes
+from pydantic import BaseModel, Field, Json, computed_field
 
 
 class _Addr(BaseModel):
@@ -277,3 +300,287 @@ def test_pr74_openapi_monkeypatch_observability(
         app.openapi_schema = None
         _ = app.openapi()
     assert ss_hits > 0
+
+    # 4. Monkeypatching _get_computed_scope, _uses_scopes, _get_oauth_scopes,
+    #    get_cached_model_fields, _get_first_param_alias, and get_flat_models_from_field
+    cs_hits = 0
+
+    def spy_cs(*, dependant: Any) -> str | None:
+        nonlocal cs_hits
+        cs_hits += 1
+        return _orig_get_computed_scope(dependant=dependant)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dep_models, "_get_computed_scope", spy_cs)
+        app.openapi_schema = None
+        _ = app.openapi()
+    assert cs_hits > 0
+
+    us_hits = 0
+
+    def spy_us(*, dependant: Any, cache: Any = None) -> bool:
+        nonlocal us_hits
+        us_hits += 1
+        return _orig_uses_scopes(dependant=dependant, cache=cache)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dep_models, "_uses_scopes", spy_us)
+        app.openapi_schema = None
+        _ = app.openapi()
+    assert us_hits > 0
+
+    os_hits = 0
+
+    def spy_os(*, dependant: Any) -> list[str]:
+        nonlocal os_hits
+        os_hits += 1
+        return _orig_get_oauth_scopes(dependant=dependant)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(openapi_utils, "_get_oauth_scopes", spy_os)
+        app.openapi_schema = None
+        _ = app.openapi()
+    assert os_hits > 0
+
+    cmf_hits = 0
+
+    def spy_cmf(model: type[BaseModel]) -> list[ModelField]:
+        nonlocal cmf_hits
+        cmf_hits += 1
+        return _orig_get_cached_model_fields(model)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(openapi_utils, "get_cached_model_fields", spy_cmf)
+        app.openapi_schema = None
+        _ = app.openapi()
+    assert cmf_hits > 0
+
+    fpa_hits = 0
+
+    def spy_fpa(
+        field: ModelField, *, convert_underscores: bool = False
+    ) -> tuple[str, str]:
+        nonlocal fpa_hits
+        fpa_hits += 1
+        return _orig_get_first_param_alias(
+            field, convert_underscores=convert_underscores
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(openapi_utils, "_get_first_param_alias", spy_fpa)
+        app.openapi_schema = None
+        _ = app.openapi()
+    assert fpa_hits > 0
+
+    gfm_hits = 0
+
+    def spy_gfm(field: ModelField, known_models: Any) -> Any:
+        nonlocal gfm_hits
+        gfm_hits += 1
+        return _orig_get_flat_models_from_field(field, known_models=known_models)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(compat_v2, "get_flat_models_from_field", spy_gfm)
+        app.openapi_schema = None
+        _ = app.openapi()
+    assert gfm_hits > 0
+
+    # 5. Legacy 1-arg monkeypatch of _get_openapi_dependency_data(dependant) remains compatible
+    orig_dep_data = openapi_utils._get_openapi_dependency_data
+    dd_hits = 0
+
+    def spy_dep_data_one_arg(dependant: Any) -> Any:
+        nonlocal dd_hits
+        dd_hits += 1
+        return orig_dep_data(dependant)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(openapi_utils, "_get_openapi_dependency_data", spy_dep_data_one_arg)
+        app.openapi_schema = None
+        _ = app.openapi()
+    assert dd_hits > 0
+
+
+class _ColorEnum(StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+def test_pr74_json_model_does_not_poison_query_model_and_enum_models() -> None:
+    """Json[BaseModel] in Query must NOT poison non-model annotation cache for a later Query(BaseModel)."""
+    app = FastAPI(title="PR74 Json Coexistence")
+
+    @app.get("/json-first")
+    async def json_first(
+        raw_flt: Annotated[Json[_FilterQuery], Query()],
+        color: _ColorEnum | None = None,
+    ) -> dict[str, Any]:
+        return {"raw": raw_flt, "color": color}
+
+    @app.get("/model-second")
+    async def model_second(
+        flt: Annotated[_FilterQuery, Query()],
+        color: _ColorEnum = _ColorEnum.RED,
+    ) -> dict[str, Any]:
+        return {"q": flt.q, "page": flt.page, "color": color}
+
+    schema = app.openapi()
+    # Route 1 has raw_flt as a single JSON-encoded query param (not expanded)
+    p1 = {p["name"]: p for p in schema["paths"]["/json-first"]["get"]["parameters"]}
+    assert "raw_flt" in p1
+    assert "q" not in p1
+    assert "color" in p1
+
+    # Route 2 MUST expand _FilterQuery into separate query params `q` and `page`
+    p2 = {p["name"]: p for p in schema["paths"]["/model-second"]["get"]["parameters"]}
+    assert "q" in p2
+    assert "page" in p2
+    assert "flt" not in p2
+    assert "_ColorEnum" in schema["components"]["schemas"]
+
+
+def test_pr74_get_definitions_copy_isolation_across_flat_anyof_and_deep_schemas() -> (
+    None
+):
+    """Aliased ModelFields in get_definitions must get independent mutable copies across all 3 copy tiers."""
+    flat_1 = ModelField(field_info=QueryParam(annotation=int), name="a1")
+    flat_2 = ModelField(field_info=QueryParam(annotation=int), name="a2")
+    opt_1 = ModelField(
+        field_info=QueryParam(annotation=str | None, default=None), name="o1"
+    )
+    opt_2 = ModelField(
+        field_info=QueryParam(annotation=str | None, default=None), name="o2"
+    )
+    deep_1 = ModelField(
+        field_info=QueryParam(annotation=dict[str, list[dict[str, int]]]), name="d1"
+    )
+    deep_2 = ModelField(
+        field_info=QueryParam(annotation=dict[str, list[dict[str, int]]]), name="d2"
+    )
+
+    fields = [flat_1, flat_2, opt_1, opt_2, deep_1, deep_2, opt_1, flat_2]
+    field_mapping, _ = get_definitions(
+        fields=fields,
+        model_name_map={},
+        separate_input_output_schemas=True,
+    )
+
+    # Tier 0 (flat dict)
+    sf1 = field_mapping[(flat_1, "validation")]
+    sf2 = field_mapping[(flat_2, "validation")]
+    assert sf1 is not sf2
+    assert sf1 == sf2
+    sf1["title"] = "MUTATED_FLAT"
+    assert sf2.get("title") != "MUTATED_FLAT"
+
+    # Tier 1 (anyOf list of flat dicts)
+    so1 = field_mapping[(opt_1, "validation")]
+    so2 = field_mapping[(opt_2, "validation")]
+    assert so1 is not so2
+    assert so1["anyOf"] is not so2["anyOf"]
+    assert so1["anyOf"][0] is not so2["anyOf"][0]
+    so1["anyOf"][0]["type"] = "MUTATED_ANYOF"
+    assert so2["anyOf"][0]["type"] != "MUTATED_ANYOF"
+
+    # Tier 2 (deep nested dict/list)
+    sd1 = field_mapping[(deep_1, "validation")]
+    sd2 = field_mapping[(deep_2, "validation")]
+    assert sd1 is not sd2
+    sd1["additionalProperties"]["items"]["additionalProperties"]["type"] = (
+        "MUTATED_DEEP"
+    )
+    assert (
+        sd2["additionalProperties"]["items"]["additionalProperties"]["type"]
+        != "MUTATED_DEEP"
+    )
+
+
+def test_pr74_cprofile_hot_loop_call_locks_and_dynamic_app_gc() -> None:
+    """Lock structural O(1)/zero-recursion call reductions and prove 0/20 surviving dynamic apps."""
+    oauth2 = OAuth2PasswordBearer(
+        tokenUrl="/token", scopes={"read": "Read", "write": "Write"}
+    )
+
+    def get_db() -> Any:
+        yield "db"
+
+    async def get_user(
+        security_scopes: SecurityScopes,
+        token: Annotated[str, Depends(oauth2)],
+        x_tenant: Annotated[str | None, Header()] = None,
+        db: Any = Depends(get_db),
+    ) -> str:
+        return f"{token}:{x_tenant}:{db}"
+
+    def require_read(
+        user: Annotated[str, Security(get_user, scopes=["read"])],
+    ) -> str:
+        return user
+
+    def _build_60_route_app() -> FastAPI:
+        app = FastAPI(title="PR74 Lock 60")
+        router = APIRouter(
+            prefix="/api",
+            dependencies=[Depends(require_read)],
+            responses={404: {"model": _ErrOut}},
+        )
+        for i in range(60):
+
+            def _make(idx: int) -> Any:
+                async def ep(
+                    item_id: int,
+                    q: Annotated[str | None, Query(max_length=50)] = None,
+                    x_trace: Annotated[str | None, Header()] = None,
+                    user: str = Depends(require_read),
+                ) -> _User:
+                    raise NotImplementedError
+
+                ep.__name__ = f"item_ep_{idx}"
+                return ep
+
+            router.get(f"/r{i}/{{item_id}}")(_make(i))
+        app.include_router(router)
+        return app
+
+    app = _build_60_route_app()
+    pr = cProfile.Profile()
+    pr.enable()
+    schema = app.openapi()
+    pr.disable()
+    assert len(schema["paths"]) == 60
+
+    counts: dict[str, int] = {}
+    st: Any = pstats.Stats(pr)
+    for (_filename, _lineno, funcname), (
+        _cc,
+        nc,
+        _tt,
+        _ct,
+        _callers,
+    ) in st.stats.items():
+        counts[funcname] = counts.get(funcname, 0) + nc
+
+    # Hot-loop structural invariants on 60 routes with shared deps & optional scalar params:
+    assert counts.get("_copy_json_schema", 0) == 0
+    assert counts.get("_copy_json_schema_value", 0) == 0
+    assert counts.get("_get_param_model", 0) == 0
+    assert counts.get("_get_first_param_alias", 0) == 0
+    assert counts.get("_uses_scopes", 0) == 0
+    assert counts.get("_get_cache_key", 0) == 0
+    assert counts.get("deep_dict_update", 0) == 0
+    assert counts.get("get_flat_models_from_field", 0) == 0
+    # Cached O(unique deps) instead of O(routes * deps)
+    assert counts.get("_is_security_scheme", 0) <= 10
+    assert counts.get("_get_computed_scope", 0) <= 10
+
+    # Dynamic App GC lock: 20 fresh apps generating OpenAPI -> 0 surviving
+    refs: list[weakref.ref[FastAPI]] = []
+    for _ in range(20):
+        a = _build_60_route_app()
+        _ = a.openapi()
+        refs.append(weakref.ref(a))
+        del a
+    gc.collect()
+    gc.collect()
+    surviving = sum(1 for r in refs if r() is not None)
+    assert surviving == 0

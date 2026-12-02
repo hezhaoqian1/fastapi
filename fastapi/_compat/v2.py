@@ -2040,12 +2040,32 @@ def get_schema_from_model_field(
     return json_schema
 
 
+_IMMUTABLE_JSON_SCHEMA_TYPES = frozenset({str, int, float, bool, type(None)})
+
+
 def _copy_json_schema_value(value: Any) -> Any:
+    val_type = type(value)
+    if val_type in _IMMUTABLE_JSON_SCHEMA_TYPES:
+        return value
+    if val_type is dict:
+        return {
+            k: v
+            if type(v) in _IMMUTABLE_JSON_SCHEMA_TYPES
+            else _copy_json_schema_value(v)
+            for k, v in value.items()
+        }
+    if val_type is list:
+        return [
+            item
+            if type(item) in _IMMUTABLE_JSON_SCHEMA_TYPES
+            else _copy_json_schema_value(item)
+            for item in value
+        ]
     if isinstance(value, dict):
         return {k: _copy_json_schema_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_copy_json_schema_value(item) for item in value]
-    if type(value) is tuple:
+    if val_type is tuple:
         return tuple(_copy_json_schema_value(item) for item in value)
     if isinstance(value, set):
         return {_copy_json_schema_value(item) for item in value}
@@ -2053,7 +2073,34 @@ def _copy_json_schema_value(value: Any) -> Any:
 
 
 def _copy_json_schema(schema: JsonSchemaValue) -> JsonSchemaValue:
-    return {k: _copy_json_schema_value(v) for k, v in schema.items()}
+    return {
+        k: v if type(v) in _IMMUTABLE_JSON_SCHEMA_TYPES else _copy_json_schema_value(v)
+        for k, v in schema.items()
+    }
+
+
+def _classify_json_schema_for_copy(
+    schema: JsonSchemaValue,
+) -> tuple[int, tuple[str, ...]]:
+    if type(schema) is not dict:
+        return 2, ()
+    list_keys: list[str] = []
+    for k, v in schema.items():
+        vt = type(v)
+        if vt in _IMMUTABLE_JSON_SCHEMA_TYPES:
+            continue
+        if vt is list:
+            for item in v:
+                if type(item) is not dict or not all(
+                    type(iv) in _IMMUTABLE_JSON_SCHEMA_TYPES for iv in item.values()
+                ):
+                    return 2, ()
+            list_keys.append(k)
+            continue
+        return 2, ()
+    if not list_keys:
+        return 0, ()
+    return 1, tuple(list_keys)
 
 
 def get_definitions(
@@ -2072,6 +2119,7 @@ def get_definitions(
     seen_inputs: dict[
         tuple[Literal["validation", "serialization"], int], ModelField
     ] = {}
+    seen_field_modes: set[tuple[int, Literal["validation", "serialization"]]] = set()
     aliased_fields: list[
         tuple[ModelField, Literal["validation", "serialization"], ModelField]
     ] = []
@@ -2118,6 +2166,10 @@ def get_definitions(
                 )
                 else "validation"
             )
+        field_mode_id = (id(field), effective_mode)
+        if field_mode_id in seen_field_modes:
+            continue
+        seen_field_modes.add(field_mode_id)
         core_schema = field._type_adapter.core_schema
         if (
             effective_mode == "serialization"
@@ -2133,17 +2185,34 @@ def get_definitions(
             dedup_inputs.append((field, effective_mode, core_schema))
             if not separate_input_output_schemas:
                 preceding_schemas.append((effective_mode, core_schema))
-        elif field is not rep:
+        else:
             aliased_fields.append((field, effective_mode, rep))
     field_mapping, definitions = schema_generator.generate_definitions(
         inputs=dedup_inputs
     )
-    for field, effective_mode, rep in aliased_fields:
-        field_key = (field, effective_mode)
-        if field_key not in field_mapping:
-            field_mapping[field_key] = _copy_json_schema(
-                field_mapping[(rep, effective_mode)]
-            )
+    if aliased_fields:
+        rep_schema_cache: dict[
+            tuple[int, Literal["validation", "serialization"]],
+            tuple[JsonSchemaValue, int, tuple[str, ...]],
+        ] = {}
+        for field, effective_mode, rep in aliased_fields:
+            rep_cache_key = (id(rep), effective_mode)
+            cached_rep = rep_schema_cache.get(rep_cache_key)
+            if cached_rep is None:
+                rep_schema = field_mapping[(rep, effective_mode)]
+                copy_kind, list_keys = _classify_json_schema_for_copy(rep_schema)
+                rep_schema_cache[rep_cache_key] = (rep_schema, copy_kind, list_keys)
+            else:
+                rep_schema, copy_kind, list_keys = cached_rep
+            if copy_kind == 0:
+                copied_schema: JsonSchemaValue = rep_schema.copy()
+            elif copy_kind == 1:
+                copied_schema = rep_schema.copy()
+                for lk in list_keys:
+                    copied_schema[lk] = [item.copy() for item in rep_schema[lk]]
+            else:
+                copied_schema = _copy_json_schema(rep_schema)
+            field_mapping[(field, effective_mode)] = copied_schema
     for item_def in cast(dict[str, dict[str, Any]], definitions).values():
         if "description" in item_def:
             item_description = cast(str, item_def["description"]).split("\f")[0]
@@ -2255,12 +2324,33 @@ _DEFAULT_GET_MODEL_FIELDS: Any = get_model_fields
 _FLAT_MODEL_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset(
     {int, str, float, bool, bytes, type(None)}
 )
+_MODEL_METACLASS = type(BaseModel)
+_ENUM_METACLASS = type(Enum)
 
 
 def _walk_flat_models_from_type(
     field_type: Any, known_models: TypeModelSet
 ) -> TypeModelSet:
-    if type(field_type) is type and field_type in _FLAT_MODEL_PRIMITIVE_TYPES:
+    ft_type = type(field_type)
+    if ft_type is type and field_type in _FLAT_MODEL_PRIMITIVE_TYPES:
+        return known_models
+    if (
+        ft_type is _MODEL_METACLASS or ft_type is _ENUM_METACLASS
+    ) and field_type in known_models:
+        return known_models
+    if (
+        ft_type is types.UnionType
+        and get_flat_models_from_annotation is _DEFAULT_GET_FLAT_MODELS_FROM_ANNOTATION
+    ):
+        for arg in field_type.__args__:
+            arg_type = type(arg)
+            if arg_type is type and arg in _FLAT_MODEL_PRIMITIVE_TYPES:
+                continue
+            if (
+                arg_type is _MODEL_METACLASS or arg_type is _ENUM_METACLASS
+            ) and arg in known_models:
+                continue
+            _walk_flat_models_from_type(arg, known_models)
         return known_models
     if lenient_issubclass(field_type, BaseModel):
         if field_type in known_models:
@@ -2317,17 +2407,56 @@ def get_flat_models_from_annotation(
     return known_models
 
 
+_DEFAULT_GET_FLAT_MODELS_FROM_ANNOTATION: Any = get_flat_models_from_annotation
+
+
 def get_flat_models_from_field(
     field: ModelField, known_models: TypeModelSet
 ) -> TypeModelSet:
     return _walk_flat_models_from_type(field.field_info.annotation, known_models)
 
 
+_DEFAULT_GET_FLAT_MODELS_FROM_FIELD: Any = get_flat_models_from_field
+_DEFAULT_WALK_FLAT_MODELS_FROM_TYPE: Any = _walk_flat_models_from_type
+
+
 def get_flat_models_from_fields(
     fields: Sequence[ModelField], known_models: TypeModelSet
 ) -> TypeModelSet:
+    if (
+        get_flat_models_from_field is not _DEFAULT_GET_FLAT_MODELS_FROM_FIELD
+        or _walk_flat_models_from_type is not _DEFAULT_WALK_FLAT_MODELS_FROM_TYPE
+        or get_flat_models_from_annotation
+        is not _DEFAULT_GET_FLAT_MODELS_FROM_ANNOTATION
+    ):
+        for field in fields:
+            get_flat_models_from_field(field, known_models=known_models)
+        return known_models
+    primitives = _FLAT_MODEL_PRIMITIVE_TYPES
+    union_type = types.UnionType
+    model_meta = _MODEL_METACLASS
+    enum_meta = _ENUM_METACLASS
     for field in fields:
-        get_flat_models_from_field(field, known_models=known_models)
+        field_type: Any = field.field_info.annotation
+        ft_type = type(field_type)
+        if ft_type is type:
+            if field_type in primitives:
+                continue
+        elif ft_type is model_meta or ft_type is enum_meta:
+            if field_type in known_models:
+                continue
+        elif ft_type is union_type:
+            for arg in field_type.__args__:
+                arg_type = type(arg)
+                if arg_type is type and arg in primitives:
+                    continue
+                if (
+                    arg_type is model_meta or arg_type is enum_meta
+                ) and arg in known_models:
+                    continue
+                _walk_flat_models_from_type(arg, known_models)
+            continue
+        _walk_flat_models_from_type(field_type, known_models)
     return known_models
 
 
