@@ -5683,7 +5683,7 @@ def _can_extract_fast_single_body(
     if (
         embed_body_fields
         or body is Undefined
-        or isinstance(body, FormData)
+        or (type(body) is not dict and isinstance(body, FormData))
         or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
         or request_body_to_args is not _DEFAULT_REQUEST_BODY_TO_ARGS
     ):
@@ -5735,6 +5735,318 @@ def _extract_fast_single_body(
     if not _can_extract_fast_single_body(spec, body, embed_body_fields):
         return False, None
     return True, _validate_fast_single_body_committed(spec, body, out_vals)
+
+
+@dataclass(frozen=True, slots=True)
+class _FastEmbedBodyItem:
+    field: ModelField
+    field_info: Any
+    field_name: str
+    aliases: tuple[str, ...]
+    first_alias: str
+    first_loc: tuple[str, str]
+    type_adapter: Any
+    validator: Any
+    validate_python: Callable[..., Any] | None
+    expected_annotation: Any
+    expected_embed: Any
+    expected_alias: Any
+    expected_validation_alias: Any
+    expected_validation_alias_choices: tuple[str, ...] | None
+    expected_default: Any
+    expected_default_factory: Any
+    expected_validate_default: bool
+    is_required: bool
+    immutable_default: Any
+    is_plain_str: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _FastMultiBodySpec:
+    items: tuple[_FastEmbedBodyItem, ...]
+    has_non_immutable_optional: bool
+
+
+def _compile_fast_multi_body(
+    body_params: list[ModelField] | None,
+) -> _FastMultiBodySpec | None:
+    if not body_params:
+        return None
+    if len(body_params) == 1 and not _should_embed_body_fields(body_params):
+        return None
+    items: list[_FastEmbedBodyItem] = []
+    seen_names: set[str] = set()
+    has_non_immutable_optional = False
+    for field in body_params:
+        if type(field) is not ModelField or field.config is not None:
+            return None
+        if field.name in seen_names:
+            return None
+        seen_names.add(field.name)
+        fi = field.field_info
+        if isinstance(fi, params.Form) or _get_form_models(field):
+            return None
+        val_alias = fi.validation_alias
+        val_alias_choices: tuple[str, ...] | None = None
+        if isinstance(val_alias, AliasPath):
+            return None
+        if isinstance(val_alias, AliasChoices):
+            if not val_alias.choices or any(
+                type(choice) is not str for choice in val_alias.choices
+            ):
+                return None
+            val_alias_choices = tuple(cast(list[str], val_alias.choices))
+        meta = _get_param_field_meta(field)
+        aliases = meta.body_aliases
+        if not aliases:
+            return None
+        ta = field._type_adapter
+        if type(ta) is TypeAdapter:
+            validator: Any = ta.validator
+            validate_python: Callable[..., Any] | None = validator.validate_python
+        else:
+            validator = None
+            validate_python = None
+        is_required = fi.is_required()
+        immutable_default = meta.immutable_default
+        if not is_required and immutable_default is _MISSING:
+            has_non_immutable_optional = True
+        first_alias = aliases[0]
+        items.append(
+            _FastEmbedBodyItem(
+                field=field,
+                field_info=fi,
+                field_name=field.name,
+                aliases=aliases,
+                first_alias=first_alias,
+                first_loc=("body", first_alias),
+                type_adapter=ta,
+                validator=validator,
+                validate_python=validate_python,
+                expected_annotation=fi.annotation,
+                expected_embed=getattr(fi, "embed", None),
+                expected_alias=fi.alias,
+                expected_validation_alias=val_alias,
+                expected_validation_alias_choices=val_alias_choices,
+                expected_default=fi.default,
+                expected_default_factory=fi.default_factory,
+                expected_validate_default=bool(fi.validate_default),
+                is_required=is_required,
+                immutable_default=immutable_default,
+                is_plain_str=meta.is_plain_str,
+            )
+        )
+    return _FastMultiBodySpec(
+        items=tuple(items),
+        has_non_immutable_optional=has_non_immutable_optional,
+    )
+
+
+def _can_extract_fast_multi_body(
+    spec: _FastMultiBodySpec,
+    body: Any,
+    embed_body_fields: bool,
+) -> bool:
+    del embed_body_fields
+    if (
+        type(body) is not dict
+        or ModelField.validate is not _DEFAULT_MODEL_FIELD_VALIDATE
+        or request_body_to_args is not _DEFAULT_REQUEST_BODY_TO_ARGS
+    ):
+        return False
+    body_get = body.get if spec.has_non_immutable_optional else None
+    for item in spec.items:
+        f = item.field
+        fi = item.field_info
+        if (
+            f.field_info is not fi
+            or f.config is not None
+            or f.name != item.field_name
+            or f._type_adapter is not item.type_adapter
+            or fi.annotation is not item.expected_annotation
+            or getattr(fi, "embed", None) is not item.expected_embed
+            or fi.alias != item.expected_alias
+            or fi.validation_alias != item.expected_validation_alias
+            or (
+                item.expected_validation_alias_choices is not None
+                and (
+                    not isinstance(fi.validation_alias, AliasChoices)
+                    or tuple(fi.validation_alias.choices)
+                    != item.expected_validation_alias_choices
+                )
+            )
+            or fi.default is not item.expected_default
+            or fi.default_factory is not item.expected_default_factory
+            or bool(fi.validate_default) != item.expected_validate_default
+            or "validate" in f.__dict__
+        ):
+            return False
+        if (
+            body_get is not None
+            and not item.is_required
+            and item.immutable_default is _MISSING
+        ):
+            found_key = False
+            for al in item.aliases:
+                if body_get(al, Undefined) is not Undefined:
+                    found_key = True
+                    break
+            if not found_key:
+                return False
+    return True
+
+
+def _validate_fast_multi_body_committed(
+    spec: _FastMultiBodySpec,
+    body: dict[str, Any],
+    out_vals: dict[str, Any],
+) -> list[Any] | None:
+    body_get = body.get
+    can_direct_ta = (
+        _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+    )
+    errs: list[Any] | None = None
+    for item in spec.items:
+        aliases = item.aliases
+        if len(aliases) == 1:
+            raw_v = body_get(item.first_alias, Undefined)
+            loc = item.first_loc
+        else:
+            raw_v = Undefined
+            loc = item.first_loc
+            for al in aliases:
+                cand = body_get(al, Undefined)
+                if cand is not Undefined:
+                    raw_v = cand
+                    loc = ("body", al)
+                    break
+        if raw_v is Undefined:
+            if item.is_required:
+                m_err = get_missing_field_error(loc=item.first_loc)
+                if errs is None:
+                    errs = [m_err]
+                else:
+                    errs.append(m_err)
+            else:
+                out_vals[item.field_name] = item.immutable_default
+        else:
+            ta = item.type_adapter
+            direct_ta = (
+                item.validate_python is not None
+                and can_direct_ta
+                and "validate_python" not in ta.__dict__
+                and ta.validator is item.validator
+            )
+            if (
+                direct_ta
+                and item.is_plain_str
+                and not item.field_info.metadata
+                and type(raw_v) is str
+            ):
+                out_vals[item.field_name] = raw_v
+            else:
+                try:
+                    if direct_ta:
+                        assert item.validate_python is not None
+                        out_vals[item.field_name] = item.validate_python(
+                            raw_v, from_attributes=True
+                        )
+                    else:
+                        out_vals[item.field_name] = ta.validate_python(
+                            raw_v, from_attributes=True
+                        )
+                except ValidationError as exc:
+                    b_err = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=loc,
+                    )
+                    if errs is None:
+                        errs = b_err
+                    else:
+                        errs.extend(b_err)
+    return errs
+
+
+def _validate_fast_multi_body_pos_committed(
+    binds: tuple[tuple[int, _FastEmbedBodyItem], ...],
+    body: dict[str, Any],
+    args: list[Any],
+) -> list[Any] | None:
+    body_get = body.get
+    can_direct_ta = (
+        _CAN_FAST_TYPE_ADAPTER_VALIDATE
+        and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+    )
+    errs: list[Any] | None = None
+    for arg_pos, item in binds:
+        aliases = item.aliases
+        if len(aliases) == 1:
+            raw_v = body_get(item.first_alias, Undefined)
+            loc = item.first_loc
+        else:
+            raw_v = Undefined
+            loc = item.first_loc
+            for al in aliases:
+                cand = body_get(al, Undefined)
+                if cand is not Undefined:
+                    raw_v = cand
+                    loc = ("body", al)
+                    break
+        if raw_v is Undefined:
+            if item.is_required:
+                m_err = get_missing_field_error(loc=item.first_loc)
+                if errs is None:
+                    errs = [m_err]
+                else:
+                    errs.append(m_err)
+            else:
+                args[arg_pos] = item.immutable_default
+        else:
+            ta = item.type_adapter
+            direct_ta = (
+                item.validate_python is not None
+                and can_direct_ta
+                and "validate_python" not in ta.__dict__
+                and ta.validator is item.validator
+            )
+            if (
+                direct_ta
+                and item.is_plain_str
+                and not item.field_info.metadata
+                and type(raw_v) is str
+            ):
+                args[arg_pos] = raw_v
+            else:
+                try:
+                    if direct_ta:
+                        assert item.validate_python is not None
+                        args[arg_pos] = item.validate_python(
+                            raw_v, from_attributes=True
+                        )
+                    else:
+                        args[arg_pos] = ta.validate_python(raw_v, from_attributes=True)
+                except ValidationError as exc:
+                    b_err = _regenerate_error_with_loc(
+                        errors=exc.errors(include_url=False),
+                        loc_prefix=loc,
+                    )
+                    if errs is None:
+                        errs = b_err
+                    else:
+                        errs.extend(b_err)
+    return errs
+
+
+def _extract_fast_multi_body(
+    spec: _FastMultiBodySpec,
+    body: Any,
+    embed_body_fields: bool,
+    out_vals: dict[str, Any],
+) -> tuple[bool, list[Any] | None]:
+    if not _can_extract_fast_multi_body(spec, body, embed_body_fields):
+        return False, None
+    return True, _validate_fast_multi_body_committed(spec, body, out_vals)
 
 
 _DEFAULT_FORM_DATA_GET: Any = FormData.get
@@ -7192,6 +7504,7 @@ _ROOT_POS_GENERAL = 0
 _ROOT_POS_SINGLE_PATH = 1
 _ROOT_POS_SINGLE_BODY = 2
 _ROOT_POS_SPECIAL_ONLY = 3
+_ROOT_POS_MULTI_BODY = 4
 
 _PosSolvedTuple = tuple[
     Sequence[Any],
@@ -7217,6 +7530,9 @@ class _PosCallPlan:
     cookie_model_bind: tuple[int, _FastCookieModelSpec] | None
     cookie_scalar_binds: tuple[tuple[int, _FastCookieFieldTuple], ...]
     body_bind: tuple[int, _FastSingleBodySpec] | None
+    multi_body_bind: (
+        tuple[_FastMultiBodySpec, tuple[tuple[int, _FastEmbedBodyItem], ...]] | None
+    )
     form_model_bind: tuple[int, _FastFormModelSpec] | None
     form_scalar_binds: tuple[tuple[int, _FastFormFieldTuple], ...]
     http_conn_pos: int
@@ -7244,6 +7560,7 @@ def _compile_pos_call_plan(
     fast_headers: _FastHeadersSpec | None,
     fast_cookies: _FastCookieSpec | None,
     fast_single_body: _FastSingleBodySpec | None,
+    fast_multi_body: _FastMultiBodySpec | None,
     fast_form: _FastFormSpec | None,
     http_connection_param_name: str | None,
     request_param_name: str | None,
@@ -7267,7 +7584,12 @@ def _compile_pos_call_plan(
         return None
     if cookie_params is not None and fast_cookies is None:
         return None
-    if body_params is not None and fast_single_body is None and fast_form is None:
+    if (
+        body_params is not None
+        and fast_single_body is None
+        and fast_multi_body is None
+        and fast_form is None
+    ):
         return None
     code = call.__code__
     if (
@@ -7363,6 +7685,9 @@ def _compile_pos_call_plan(
                 cookie_scalar_list.append((p, c_tup))
 
     body_bind: tuple[int, _FastSingleBodySpec] | None = None
+    multi_body_bind: (
+        tuple[_FastMultiBodySpec, tuple[tuple[int, _FastEmbedBodyItem], ...]] | None
+    ) = None
     form_model_bind: tuple[int, _FastFormModelSpec] | None = None
     form_scalar_list: list[tuple[int, _FastFormFieldTuple]] = []
     if fast_single_body is not None:
@@ -7370,6 +7695,14 @@ def _compile_pos_call_plan(
         if p is None:
             return None
         body_bind = (p, fast_single_body)
+    elif fast_multi_body is not None:
+        multi_body_binds_list: list[tuple[int, _FastEmbedBodyItem]] = []
+        for mb_item in fast_multi_body.items:
+            p = _claim(mb_item.field_name)
+            if p is None:
+                return None
+            multi_body_binds_list.append((p, mb_item))
+        multi_body_bind = (fast_multi_body, tuple(multi_body_binds_list))
     elif fast_form is not None:
         if type(fast_form) is _FastFormModelSpec:
             p = _claim(fast_form.field_name)
@@ -7436,6 +7769,7 @@ def _compile_pos_call_plan(
         or cookie_model_bind is not None
         or cookie_scalar_list
         or body_bind is not None
+        or multi_body_bind is not None
         or form_model_bind is not None
         or form_scalar_list
     )
@@ -7460,6 +7794,7 @@ def _compile_pos_call_plan(
         cookie_model_bind=cookie_model_bind,
         cookie_scalar_binds=tuple(cookie_scalar_list),
         body_bind=body_bind,
+        multi_body_bind=multi_body_bind,
         form_model_bind=form_model_bind,
         form_scalar_binds=tuple(form_scalar_list),
         http_conn_pos=http_conn_pos,
@@ -7691,10 +8026,14 @@ def _extract_pos_call_args(
 
         # 4. Body / Form pre-guards (side-effect-free; run BEFORE query param access)
         body_bind = pos_plan.body_bind
+        mb_bind = pos_plan.multi_body_bind
         fm_bind = pos_plan.form_model_bind
         fs_binds = pos_plan.form_scalar_binds
         if body_bind is not None:
             if not _can_extract_fast_single_body(body_bind[1], body, embed_body_fields):
+                return False, None, None, background_tasks, response, cached_raw_h
+        elif mb_bind is not None:
+            if not _can_extract_fast_multi_body(mb_bind[0], body, embed_body_fields):
                 return False, None, None, background_tasks, response, cached_raw_h
         elif fm_bind is not None:
             if not _can_extract_fast_form_model(fm_bind[1], body):
@@ -8117,6 +8456,7 @@ def _extract_pos_call_args(
 
         # 5. Body / Form
         body_bind = pos_plan.body_bind
+        mb_bind = pos_plan.multi_body_bind
         fm_bind = pos_plan.form_model_bind
         fs_binds = pos_plan.form_scalar_binds
         if body_bind is not None:
@@ -8141,6 +8481,13 @@ def _extract_pos_call_args(
                     errs = b_err
                 else:
                     errs.extend(b_err)
+        elif mb_bind is not None:
+            mb_err = _validate_fast_multi_body_pos_committed(mb_bind[1], body, args)
+            if mb_err is not None:
+                if errs is None:
+                    errs = mb_err
+                else:
+                    errs.extend(mb_err)
         elif fm_bind is not None:
             f_pos, fm_spec = fm_bind
             fm_val, fm_err = _validate_fast_form_model_committed(fm_spec, body)
@@ -8286,6 +8633,7 @@ class _PlanNode:
     fast_headers: _FastHeadersSpec | None
     fast_cookies: _FastCookieSpec | None
     fast_single_body: _FastSingleBodySpec | None
+    fast_multi_body: _FastMultiBodySpec | None
     fast_form: _FastFormSpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
@@ -8318,6 +8666,7 @@ class _RootPlan:
     fast_headers: _FastHeadersSpec | None
     fast_cookies: _FastCookieSpec | None
     fast_single_body: _FastSingleBodySpec | None
+    fast_multi_body: _FastMultiBodySpec | None
     fast_form: _FastFormSpec | None
     http_connection_param_name: str | None
     request_param_name: str | None
@@ -8526,6 +8875,7 @@ def _compile_plan_visit_children(
         fast_headers = _compile_fast_headers(header_p)
         fast_cookies = _compile_fast_cookies(cookie_p)
         fast_single_body = _compile_fast_single_body(body_p)
+        fast_multi_body = _compile_fast_multi_body(body_p)
         fast_form = _compile_fast_form(body_p)
         fast_oauth2_form = _compile_fast_oauth2_form(
             call=call,
@@ -8642,6 +8992,7 @@ def _compile_plan_visit_children(
                     fast_headers=fast_headers,
                     fast_cookies=fast_cookies,
                     fast_single_body=fast_single_body,
+                    fast_multi_body=fast_multi_body,
                     fast_form=fast_form,
                     http_connection_param_name=http_nm,
                     request_param_name=req_nm,
@@ -8686,6 +9037,7 @@ def _compile_plan_visit_children(
                 fast_headers=fast_headers,
                 fast_cookies=fast_cookies,
                 fast_single_body=fast_single_body,
+                fast_multi_body=fast_multi_body,
                 fast_form=fast_form,
                 http_connection_param_name=http_nm,
                 request_param_name=req_nm,
@@ -8767,6 +9119,7 @@ def _compile_solve_plan(
     r_fast_headers = _compile_fast_headers(r_header)
     r_fast_cookies = _compile_fast_cookies(r_cookie)
     r_fast_single_body = _compile_fast_single_body(r_body)
+    r_fast_multi_body = _compile_fast_multi_body(r_body)
     r_fast_form = _compile_fast_form(r_body)
     if _dep_models._DEPENDANT_PLAN_VERSION != start_version:
         return None
@@ -8780,7 +9133,12 @@ def _compile_solve_plan(
     is_sync_only = all(
         step.fast_security is not None or step.fast_oauth2_form is not None
         for step in steps_tuple
-    ) and (r_body is None or r_fast_single_body is not None or r_fast_form is not None)
+    ) and (
+        r_body is None
+        or r_fast_single_body is not None
+        or r_fast_multi_body is not None
+        or r_fast_form is not None
+    )
     exposes_connection_to_user = bool(
         r_http
         or r_req
@@ -8823,6 +9181,7 @@ def _compile_solve_plan(
         fast_headers=r_fast_headers,
         fast_cookies=r_fast_cookies,
         fast_single_body=r_fast_single_body,
+        fast_multi_body=r_fast_multi_body,
         fast_form=r_fast_form,
         http_connection_param_name=r_http,
         request_param_name=r_req,
@@ -8848,6 +9207,7 @@ def _compile_solve_plan(
                 and root_pos_plan.cookie_model_bind is None
                 and not root_pos_plan.cookie_scalar_binds
                 and root_pos_plan.body_bind is None
+                and root_pos_plan.multi_body_bind is None
                 and root_pos_plan.form_model_bind is None
                 and not root_pos_plan.form_scalar_binds
             ):
@@ -8864,6 +9224,7 @@ def _compile_solve_plan(
                 and not root_pos_plan.header_binds
                 and root_pos_plan.cookie_model_bind is None
                 and not root_pos_plan.cookie_scalar_binds
+                and root_pos_plan.multi_body_bind is None
                 and root_pos_plan.form_model_bind is None
                 and not root_pos_plan.form_scalar_binds
             ):
@@ -8872,6 +9233,19 @@ def _compile_solve_plan(
                     ordered_slots[arg_pos] = slot_idx
                 root_pos_arg_slots = tuple(ordered_slots)
                 root_pos_kind = _ROOT_POS_SINGLE_BODY
+            elif (
+                root_pos_plan.multi_body_bind is not None
+                and not root_pos_plan.path_binds
+                and root_pos_plan.query_model_bind is None
+                and not root_pos_plan.query_scalar_binds
+                and not root_pos_plan.header_binds
+                and root_pos_plan.cookie_model_bind is None
+                and not root_pos_plan.cookie_scalar_binds
+                and root_pos_plan.body_bind is None
+                and root_pos_plan.form_model_bind is None
+                and not root_pos_plan.form_scalar_binds
+            ):
+                root_pos_kind = _ROOT_POS_MULTI_BODY
         elif (
             not root_has_http_params
             and root_pos_plan.http_conn_pos < 0
@@ -8898,6 +9272,7 @@ def _compile_solve_plan(
         fast_headers=r_fast_headers,
         fast_cookies=r_fast_cookies,
         fast_single_body=r_fast_single_body,
+        fast_multi_body=r_fast_multi_body,
         fast_form=r_fast_form,
         http_connection_param_name=r_http,
         request_param_name=r_req,
@@ -10047,6 +10422,32 @@ async def _execute_compiled_plan(
                                         errs = be
                                     else:
                                         errs.extend(be)
+                        elif step.fast_multi_body is not None:
+                            handled_mb, fmbe = _extract_fast_multi_body(
+                                step.fast_multi_body,
+                                body,
+                                embed_body_fields,
+                                step_vals,
+                            )
+                            if handled_mb:
+                                if fmbe:
+                                    if errs is None:
+                                        errs = fmbe
+                                    else:
+                                        errs.extend(fmbe)
+                            else:
+                                bv, be = await request_body_to_args(
+                                    body_fields=step.body_params,
+                                    received_body=body,
+                                    embed_body_fields=embed_body_fields,
+                                )
+                                if bv:
+                                    step_vals.update(bv)
+                                if be:
+                                    if errs is None:
+                                        errs = be
+                                    else:
+                                        errs.extend(be)
                         elif step.fast_form is not None:
                             handled_f, ffe = _extract_fast_form(
                                 step.fast_form,
@@ -10446,6 +10847,28 @@ async def _execute_compiled_plan(
                     background_tasks,
                     response,
                 )
+        elif r_pk == _ROOT_POS_MULTI_BODY:
+            r_mb_plan = root.pos_plan
+            assert r_mb_plan.multi_body_bind is not None
+            mb_spec, mb_binds = r_mb_plan.multi_body_bind
+            if _can_extract_fast_multi_body(mb_spec, body, embed_body_fields):
+                r_args_mb: list[Any] = [None] * r_mb_plan.arity
+                for arg_pos, slot_idx in r_mb_plan.slot_binds:
+                    r_args_mb[arg_pos] = slots[slot_idx]
+                mb_err_r = _validate_fast_multi_body_pos_committed(
+                    mb_binds, body, r_args_mb
+                )
+                if mb_err_r is not None:
+                    return SolvedDependency(
+                        values={},
+                        errors=mb_err_r,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_cache=dependency_cache
+                        if dependency_cache is not None
+                        else {},
+                    )
+                return (r_args_mb, None, background_tasks, response)
         elif r_pk == _ROOT_POS_SPECIAL_ONLY:
             r_pp_sp = root.pos_plan
             r_arity_sp = r_pp_sp.arity
@@ -10614,6 +11037,23 @@ async def _execute_compiled_plan(
                 if handled:
                     if fbe:
                         root_errs.extend(fbe)
+                else:
+                    bv, be = await request_body_to_args(
+                        body_fields=root.body_params,
+                        received_body=body,
+                        embed_body_fields=embed_body_fields,
+                    )
+                    if bv:
+                        root_vals.update(bv)
+                    if be:
+                        root_errs.extend(be)
+            elif root.fast_multi_body is not None:
+                handled_mb, fmbe = _extract_fast_multi_body(
+                    root.fast_multi_body, body, embed_body_fields, root_vals
+                )
+                if handled_mb:
+                    if fmbe:
+                        root_errs.extend(fmbe)
                 else:
                     bv, be = await request_body_to_args(
                         body_fields=root.body_params,
@@ -10805,14 +11245,25 @@ def _execute_compiled_plan_sync(
     if steps and type(request) not in (Request, WebSocket):
         return None
     root_fast_body = root.fast_single_body
+    root_fast_multi_body = root.fast_multi_body
     root_fast_form = root.fast_form
+    root_body_prechecked = False
     root_form_prechecked = False
     if root.body_params is not None:
         if root_fast_body is not None:
-            if not _can_extract_fast_single_body(
-                root_fast_body, body, embed_body_fields
-            ):
-                return None
+            if steps or not want_pos_args or root.pos_plan is None:
+                if not _can_extract_fast_single_body(
+                    root_fast_body, body, embed_body_fields
+                ):
+                    return None
+                root_body_prechecked = True
+        elif root_fast_multi_body is not None:
+            if steps or not want_pos_args or root.pos_plan is None:
+                if not _can_extract_fast_multi_body(
+                    root_fast_multi_body, body, embed_body_fields
+                ):
+                    return None
+                root_body_prechecked = True
         elif root_fast_form is not None:
             if (
                 steps
@@ -11091,6 +11542,30 @@ def _execute_compiled_plan_sync(
                     background_tasks,
                     response,
                 )
+            return None
+        elif r_pk == _ROOT_POS_MULTI_BODY:
+            r_mb_plan = root.pos_plan
+            assert r_mb_plan.multi_body_bind is not None
+            mb_spec, mb_binds = r_mb_plan.multi_body_bind
+            if _can_extract_fast_multi_body(mb_spec, body, embed_body_fields):
+                r_args_mb: list[Any] = [None] * r_mb_plan.arity
+                for arg_pos, slot_idx in r_mb_plan.slot_binds:
+                    r_args_mb[arg_pos] = slots[slot_idx]
+                mb_err_r = _validate_fast_multi_body_pos_committed(
+                    mb_binds, body, r_args_mb
+                )
+                if mb_err_r is not None:
+                    return SolvedDependency(
+                        values={},
+                        errors=mb_err_r,
+                        background_tasks=background_tasks,
+                        response=response,
+                        dependency_cache=dependency_cache
+                        if dependency_cache is not None
+                        else {},
+                    )
+                return (r_args_mb, None, background_tasks, response)
+            return None
         elif r_pk == _ROOT_POS_SPECIAL_ONLY:
             r_pp_sp = root.pos_plan
             r_arity_sp = r_pp_sp.arity
@@ -11154,6 +11629,22 @@ def _execute_compiled_plan_sync(
                     )
                 assert r_pos_args is not None
                 return (r_pos_args, None, background_tasks, response)
+            if (
+                root_fast_body is not None
+                and not root_body_prechecked
+                and not _can_extract_fast_single_body(
+                    root_fast_body, body, embed_body_fields
+                )
+            ):
+                return None
+            if (
+                root_fast_multi_body is not None
+                and not root_body_prechecked
+                and not _can_extract_fast_multi_body(
+                    root_fast_multi_body, body, embed_body_fields
+                )
+            ):
+                return None
             if (
                 root_fast_form is not None
                 and not root_form_prechecked
@@ -11262,6 +11753,12 @@ def _execute_compiled_plan_sync(
             fbe = _validate_fast_single_body_committed(root_fast_body, body, root_vals)
             if fbe:
                 root_errs.extend(fbe)
+        elif root_fast_multi_body is not None:
+            fmbe = _validate_fast_multi_body_committed(
+                root_fast_multi_body, body, root_vals
+            )
+            if fmbe:
+                root_errs.extend(fmbe)
         elif root_fast_form is not None:
             ffe = _validate_fast_form_committed(root_fast_form, body, root_vals)
             if ffe:

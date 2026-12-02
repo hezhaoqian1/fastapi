@@ -579,6 +579,7 @@ _DEFAULT_FORMAT_SSE_EVENT = format_sse_event
 _DEFAULT_BASE_MODEL_DUMP: Any = BaseModel.model_dump
 _DEFAULT_BASE_MODEL_DUMP_JSON: Any = BaseModel.model_dump_json
 _DEFAULT_JSONABLE_ENCODER = jsonable_encoder
+_DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE = is_body_allowed_for_status_code
 _DEFAULT_JSON_DUMPS = json.dumps
 _DEFAULT_JSON_ENCODER = json.JSONEncoder
 _DEFAULT_JSON_RESPONSE = JSONResponse
@@ -2766,8 +2767,10 @@ def _try_serialize_stream_json_bytes(data: Any) -> bytes | None:
 
 
 _DEFAULT_MODEL_FIELD_VALIDATE: Any = ModelField.validate
+_DEFAULT_MODEL_FIELD_SERIALIZE: Any = ModelField.serialize
 _DEFAULT_MODEL_FIELD_SERIALIZE_JSON: Any = ModelField.serialize_json
 _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON: Any = TypeAdapter.validate_python
+_DEFAULT_TYPE_ADAPTER_DUMP_PYTHON: Any = TypeAdapter.dump_python
 _DEFAULT_TYPE_ADAPTER_DUMP_JSON: Any = TypeAdapter.dump_json
 _CAN_FAST_FORMAT_SSE_EVENT: bool = (
     isinstance(_DEFAULT_FORMAT_SSE_EVENT, types.FunctionType)
@@ -2799,6 +2802,26 @@ _CAN_FAST_STREAM_ITEM_FIELD: bool = (
     and _DEFAULT_TYPE_ADAPTER_DUMP_JSON.__module__ == "pydantic.type_adapter"
     and _DEFAULT_TYPE_ADAPTER_DUMP_JSON.__qualname__ == "TypeAdapter.dump_json"
     and not hasattr(_DEFAULT_TYPE_ADAPTER_DUMP_JSON, "__wrapped__")
+    and isinstance(getattr(TypeAdapter(int), "__dict__", None), dict)
+)
+_CAN_FAST_PLAIN_MODEL_FIELD_SERIALIZE: bool = (
+    isinstance(_DEFAULT_MODEL_FIELD_VALIDATE, types.FunctionType)
+    and _DEFAULT_MODEL_FIELD_VALIDATE.__module__ == "fastapi._compat.v2"
+    and _DEFAULT_MODEL_FIELD_VALIDATE.__qualname__ == "ModelField.validate"
+    and not hasattr(_DEFAULT_MODEL_FIELD_VALIDATE, "__wrapped__")
+    and isinstance(_DEFAULT_MODEL_FIELD_SERIALIZE, types.FunctionType)
+    and _DEFAULT_MODEL_FIELD_SERIALIZE.__module__ == "fastapi._compat.v2"
+    and _DEFAULT_MODEL_FIELD_SERIALIZE.__qualname__ == "ModelField.serialize"
+    and not hasattr(_DEFAULT_MODEL_FIELD_SERIALIZE, "__wrapped__")
+    and isinstance(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, types.FunctionType)
+    and _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON.__module__ == "pydantic.type_adapter"
+    and _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON.__qualname__
+    == "TypeAdapter.validate_python"
+    and not hasattr(_DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON, "__wrapped__")
+    and isinstance(_DEFAULT_TYPE_ADAPTER_DUMP_PYTHON, types.FunctionType)
+    and _DEFAULT_TYPE_ADAPTER_DUMP_PYTHON.__module__ == "pydantic.type_adapter"
+    and _DEFAULT_TYPE_ADAPTER_DUMP_PYTHON.__qualname__ == "TypeAdapter.dump_python"
+    and not hasattr(_DEFAULT_TYPE_ADAPTER_DUMP_PYTHON, "__wrapped__")
     and isinstance(getattr(TypeAdapter(int), "__dict__", None), dict)
 )
 
@@ -9419,6 +9442,7 @@ class _FusedAPIRouteApp:
         "use_dump_json",
         "default_status_code",
         "skip_static_body_allowed_check",
+        "_inline_alt_mode",
         "is_streaming_endpoint",
         "_fallback_handler",
     )
@@ -9504,6 +9528,34 @@ class _FusedAPIRouteApp:
         ) and is_body_allowed_for_status_code(
             default_status_code if default_status_code is not None else 200
         )
+        inline_alt_mode = 0
+        if not self.skip_static_body_allowed_check:
+            if (
+                response_field is None
+                and isinstance(default_status_code, int)
+                and not isinstance(default_status_code, bool)
+                and (default_status_code < 200 or default_status_code in (204, 304))
+            ):
+                if actual_response_class is _DEFAULT_JSON_RESPONSE:
+                    inline_alt_mode = 1
+                elif actual_response_class is _DEFAULT_STARLETTE_RESPONSE:
+                    inline_alt_mode = 2
+            elif (
+                actual_response_class is _DEFAULT_PLAIN_TEXT_RESPONSE
+                or actual_response_class is _DEFAULT_HTML_RESPONSE
+            ) and (
+                default_status_code is None
+                or (
+                    isinstance(default_status_code, int)
+                    and not isinstance(default_status_code, bool)
+                    and default_status_code >= 200
+                    and default_status_code not in (204, 205, 304)
+                )
+            ):
+                inline_alt_mode = (
+                    3 if actual_response_class is _DEFAULT_PLAIN_TEXT_RESPONSE else 4
+                )
+        self._inline_alt_mode = inline_alt_mode
         self.is_streaming_endpoint = (
             self.is_sse_stream or is_json_stream or self.is_async_gen or self.is_gen
         )
@@ -13117,6 +13169,287 @@ class _FusedAPIRouteApp:
                                                 req_send,
                                                 can_fast_create_req,
                                                 tried_fast_unannotated,
+                                            )
+                                    elif (
+                                        dep_response is None
+                                        and is_coroutine
+                                        and self._inline_alt_mode
+                                        and not _telemetry_api._active_telemetry_count
+                                        and serialize_response
+                                        is _DEFAULT_SERIALIZE_RESPONSE
+                                        and is_body_allowed_for_status_code
+                                        is _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE
+                                    ):
+                                        if self._inline_alt_mode == 1:
+                                            if (
+                                                raw_response is None
+                                                and self.response_field is None
+                                                and _CAN_FAST_UNANNOTATED_JSON_RESPONSE
+                                                and jsonable_encoder
+                                                is _DEFAULT_JSONABLE_ENCODER
+                                                and JSONResponse
+                                                is _DEFAULT_JSON_RESPONSE
+                                                and JSONResponse.__new__
+                                                is object.__new__
+                                                and Response.__init__
+                                                is _DEFAULT_RESPONSE_INIT
+                                                and JSONResponse.__init__
+                                                is _DEFAULT_JSON_RESPONSE_INIT
+                                                and JSONResponse.render
+                                                is _DEFAULT_JSON_RESPONSE_RENDER
+                                                and JSONResponse.init_headers
+                                                is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                                and JSONResponse.__call__
+                                                is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                                and JSONResponse.media_type
+                                                == "application/json"
+                                                and JSONResponse.charset == "utf-8"
+                                                and _STARLETTE_RESPONSES_NS.get("json")
+                                                is json
+                                                and json.dumps is _DEFAULT_JSON_DUMPS
+                                                and json.JSONEncoder
+                                                is _DEFAULT_JSON_ENCODER
+                                                and json.JSONEncoder.__new__
+                                                is object.__new__
+                                                and json.JSONEncoder.__init__
+                                                is _DEFAULT_JSON_ENCODER_INIT
+                                                and json.JSONEncoder.encode
+                                                is _DEFAULT_JSON_ENCODER_ENCODE
+                                                and json.JSONEncoder.iterencode
+                                                is _DEFAULT_JSON_ENCODER_ITERENCODE
+                                                and json.JSONEncoder.default
+                                                is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+                                                and _JSON_ENCODER_NS.get(
+                                                    "c_make_encoder"
+                                                )
+                                                is _DEFAULT_C_MAKE_ENCODER
+                                                and _JSON_ENCODER_NS.get(
+                                                    "encode_basestring"
+                                                )
+                                                is _DEFAULT_ENCODE_BASESTRING
+                                            ):
+                                                assert (
+                                                    self.default_status_code is not None
+                                                )
+                                                has_fast_inline = True
+                                                fast_inline_status = (
+                                                    self.default_status_code
+                                                )
+                                                fast_inline_headers = [
+                                                    (
+                                                        b"content-type",
+                                                        b"application/json",
+                                                    )
+                                                ]
+                                                fast_inline_body = b""
+                                                fast_inline_bg = solved_bg
+                                        elif self._inline_alt_mode == 2:
+                                            if (
+                                                raw_response is None
+                                                and self.response_field is None
+                                                and _CAN_FAST_STARLETTE_RESPONSE
+                                                and jsonable_encoder
+                                                is _DEFAULT_JSONABLE_ENCODER
+                                                and Response
+                                                is _DEFAULT_STARLETTE_RESPONSE
+                                                and Response.__new__ is object.__new__
+                                                and Response.__init__
+                                                is _DEFAULT_RESPONSE_INIT
+                                                and Response.render
+                                                is _DEFAULT_STARLETTE_RESPONSE_RENDER
+                                                and Response.init_headers
+                                                is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                                and Response.__call__
+                                                is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                                and Response.media_type is None
+                                                and Response.charset == "utf-8"
+                                            ):
+                                                assert (
+                                                    self.default_status_code is not None
+                                                )
+                                                has_fast_inline = True
+                                                fast_inline_status = (
+                                                    self.default_status_code
+                                                )
+                                                fast_inline_headers = []
+                                                fast_inline_body = b""
+                                                fast_inline_bg = solved_bg
+                                        elif _CAN_FAST_STARLETTE_RESPONSE and (
+                                            (
+                                                self._inline_alt_mode == 3
+                                                and PlainTextResponse
+                                                is _DEFAULT_PLAIN_TEXT_RESPONSE
+                                                and _DEFAULT_PLAIN_TEXT_RESPONSE.__new__
+                                                is object.__new__
+                                                and _DEFAULT_PLAIN_TEXT_RESPONSE.__init__
+                                                is _DEFAULT_RESPONSE_INIT
+                                                and _DEFAULT_PLAIN_TEXT_RESPONSE.render
+                                                is _DEFAULT_STARLETTE_RESPONSE_RENDER
+                                                and _DEFAULT_PLAIN_TEXT_RESPONSE.init_headers
+                                                is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                                and _DEFAULT_PLAIN_TEXT_RESPONSE.__call__
+                                                is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                                and _DEFAULT_PLAIN_TEXT_RESPONSE.media_type
+                                                == "text/plain"
+                                                and _DEFAULT_PLAIN_TEXT_RESPONSE.charset
+                                                == "utf-8"
+                                            )
+                                            or (
+                                                self._inline_alt_mode == 4
+                                                and HTMLResponse
+                                                is _DEFAULT_HTML_RESPONSE
+                                                and _DEFAULT_HTML_RESPONSE.__new__
+                                                is object.__new__
+                                                and _DEFAULT_HTML_RESPONSE.__init__
+                                                is _DEFAULT_RESPONSE_INIT
+                                                and _DEFAULT_HTML_RESPONSE.render
+                                                is _DEFAULT_STARLETTE_RESPONSE_RENDER
+                                                and _DEFAULT_HTML_RESPONSE.init_headers
+                                                is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+                                                and _DEFAULT_HTML_RESPONSE.__call__
+                                                is _DEFAULT_STARLETTE_RESPONSE_CALL
+                                                and _DEFAULT_HTML_RESPONSE.media_type
+                                                == "text/html"
+                                                and _DEFAULT_HTML_RESPONSE.charset
+                                                == "utf-8"
+                                            )
+                                        ):
+                                            response_field = self.response_field
+                                            fast_bytes = None
+                                            if response_field is None:
+                                                if (
+                                                    jsonable_encoder
+                                                    is _DEFAULT_JSONABLE_ENCODER
+                                                    and type(raw_response) is str
+                                                ):
+                                                    fast_bytes = raw_response.encode()
+                                            elif (
+                                                self.default_stream_ser_flags
+                                                and _CAN_FAST_PLAIN_MODEL_FIELD_SERIALIZE
+                                                and type(response_field) is ModelField
+                                                and ModelField.validate
+                                                is _DEFAULT_MODEL_FIELD_VALIDATE
+                                                and ModelField.serialize
+                                                is _DEFAULT_MODEL_FIELD_SERIALIZE
+                                                and "validate"
+                                                not in response_field.__dict__
+                                                and "serialize"
+                                                not in response_field.__dict__
+                                                and type(response_field._type_adapter)
+                                                is TypeAdapter
+                                                and TypeAdapter.validate_python
+                                                is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
+                                                and TypeAdapter.dump_python
+                                                is _DEFAULT_TYPE_ADAPTER_DUMP_PYTHON
+                                                and "validate_python"
+                                                not in response_field._type_adapter.__dict__
+                                                and "dump_python"
+                                                not in response_field._type_adapter.__dict__
+                                            ):
+                                                ta = response_field._type_adapter
+                                                resp_errors = None
+                                                try:
+                                                    validated_resp = (
+                                                        ta.validator.validate_python(
+                                                            raw_response,
+                                                            from_attributes=True,
+                                                        )
+                                                    )
+                                                except ValidationError as exc:
+                                                    resp_errors = (
+                                                        _regenerate_error_with_loc(
+                                                            errors=exc.errors(
+                                                                include_url=False
+                                                            ),
+                                                            loc_prefix=_RESPONSE_LOC,
+                                                        )
+                                                    )
+                                                if resp_errors is not None:
+                                                    if request is None:
+                                                        request = _create_request_obj(
+                                                            scope,
+                                                            receive,
+                                                            req_send,
+                                                            can_fast_create_req,
+                                                        )
+                                                    raise ResponseValidationError(
+                                                        errors=resp_errors,
+                                                        body=raw_response,
+                                                        endpoint_ctx=_get_request_endpoint_context(
+                                                            dependant, request
+                                                        ),
+                                                    )
+                                                validated_resp = (
+                                                    ta.serializer.to_python(
+                                                        validated_resp,
+                                                        mode="json",
+                                                        by_alias=True,
+                                                    )
+                                                )
+                                                if type(validated_resp) is str:
+                                                    fast_bytes = validated_resp.encode()
+                                                elif (
+                                                    self.default_status_code is not None
+                                                ):
+                                                    response = self.actual_response_class(
+                                                        validated_resp,
+                                                        status_code=self.default_status_code,
+                                                        background=solved_bg,
+                                                    )
+                                                else:
+                                                    response = (
+                                                        self.actual_response_class(
+                                                            validated_resp,
+                                                            background=solved_bg,
+                                                        )
+                                                    )
+                                            if fast_bytes is not None:
+                                                has_fast_inline = True
+                                                fast_inline_status = (
+                                                    self.default_status_code
+                                                    if self.default_status_code
+                                                    is not None
+                                                    else 200
+                                                )
+                                                n_fb = len(fast_bytes)
+                                                fast_inline_headers = [
+                                                    (
+                                                        b"content-length",
+                                                        _CONTENT_LENGTH_BYTES[n_fb]
+                                                        if n_fb < 4096
+                                                        else str(n_fb).encode(
+                                                            "latin-1"
+                                                        ),
+                                                    ),
+                                                    (
+                                                        b"content-type",
+                                                        b"text/plain; charset=utf-8"
+                                                        if self._inline_alt_mode == 3
+                                                        else b"text/html; charset=utf-8",
+                                                    ),
+                                                ]
+                                                fast_inline_body = fast_bytes
+                                                fast_inline_bg = solved_bg
+                                        if (
+                                            not has_fast_inline
+                                            and response is _SCOPE_MISSING
+                                        ):
+                                            (
+                                                response,
+                                                has_fast_inline,
+                                                fast_inline_status,
+                                                fast_inline_headers,
+                                                fast_inline_body,
+                                                fast_inline_bg,
+                                            ) = await self._serialize_and_build_slow(
+                                                raw_response,
+                                                request,
+                                                dep_response,
+                                                solved_bg,
+                                                scope,
+                                                receive,
+                                                req_send,
+                                                can_fast_create_req,
                                             )
                                     else:
                                         (

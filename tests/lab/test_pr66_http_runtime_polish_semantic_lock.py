@@ -1,4 +1,8 @@
 import asyncio
+import cProfile
+import gc
+import pstats
+import weakref
 from collections.abc import MutableMapping
 from http import HTTPStatus
 from typing import Annotated, Any
@@ -914,3 +918,238 @@ def test_pr66_a3_mid_request_monkeypatch_and_field_mutations(
     assert r.status_code == 200
     assert validate_hits == [("body", "item"), ("body", "count"), ("response",)]
     monkeypatch.undo()
+
+
+def test_pr66_structural_fast_paths_zero_cellvars_and_gc() -> None:
+    import fastapi.routing as fr
+
+    # 1. Zero cellvars / freevars on all hot runtime functions
+    for fn in (
+        fr._FusedAPIRouteApp._call_from_fastapi,
+        dep_utils._execute_compiled_plan_sync,
+        dep_utils._execute_compiled_plan,
+        dep_utils._extract_pos_call_args,
+        dep_utils._can_extract_fast_single_body,
+        dep_utils._can_extract_fast_multi_body,
+        dep_utils._validate_fast_multi_body_committed,
+        dep_utils._validate_fast_multi_body_pos_committed,
+    ):
+        assert fn.__code__.co_cellvars == ()
+        assert fn.__code__.co_freevars == ()
+
+    # 2. Structural cProfile locks across A1, A2, A3, and single-body dedup
+    app = FastAPI()
+    api_key = APIKeyHeader(name="x-key")
+
+    class Item(BaseModel):
+        name: str
+        price: float
+
+    class Meta(BaseModel):
+        tag: str
+
+    @app.delete("/nc-json", status_code=204)
+    async def nc_json() -> None:
+        return None
+
+    @app.delete("/nc-resp", status_code=204, response_class=Response)
+    async def nc_resp() -> None:
+        return None
+
+    @app.get("/pt-unann", response_class=PlainTextResponse)
+    async def pt_unann():
+        return "hello"
+
+    @app.get("/pt-ann", response_class=PlainTextResponse)
+    async def pt_ann() -> str:
+        return "hello"
+
+    @app.get("/html", response_class=HTMLResponse)
+    async def html_ep() -> str:
+        return "<h1>hi</h1>"
+
+    @app.post("/single")
+    async def single(item: Item) -> dict[str, Any]:
+        return {"name": item.name}
+
+    @app.post("/embed-model")
+    async def embed_model(item: Item = Body(embed=True)) -> dict[str, Any]:
+        return {"name": item.name}
+
+    @app.post("/multi-2")
+    async def multi_2(item: Item, meta: Meta) -> dict[str, Any]:
+        return {"name": item.name, "tag": meta.tag}
+
+    @app.post("/multi-mixed/{org}")
+    async def multi_mixed(
+        org: str,
+        item: Item,
+        meta: Meta,
+        count: int = Body(...),
+        q: int = Query(default=1),
+        key: str = Depends(api_key),
+    ) -> dict[str, Any]:
+        return {
+            "org": org,
+            "name": item.name,
+            "tag": meta.tag,
+            "count": count,
+            "q": q,
+            "key": key,
+        }
+
+    def _profile_calls(
+        method: str,
+        path: str,
+        *,
+        body: bytes = b"",
+        headers: list[tuple[bytes, bytes]] | None = None,
+        query_string: bytes = b"",
+        iters: int = 30,
+    ) -> dict[str, int]:
+        async def _drive() -> dict[str, int]:
+            for _ in range(5):
+                sc, _, _ = await _raw_asgi_http(
+                    app,
+                    method,
+                    path,
+                    body=body,
+                    headers=headers,
+                    query_string=query_string,
+                )
+                assert sc in (200, 204)
+            pr = cProfile.Profile()
+            pr.enable()
+            for _ in range(iters):
+                sc, _, _ = await _raw_asgi_http(
+                    app,
+                    method,
+                    path,
+                    body=body,
+                    headers=headers,
+                    query_string=query_string,
+                )
+                assert sc in (200, 204)
+            pr.disable()
+            st: Any = pstats.Stats(pr)
+            raw_stats: dict[Any, Any] = st.stats
+            counts: dict[str, int] = {}
+            for (_filename, _lineno, func_name), (
+                _cc,
+                nc,
+                _tt,
+                _ct,
+                _callers,
+            ) in raw_stats.items():
+                counts[func_name] = counts.get(func_name, 0) + int(nc)
+            return counts
+
+        return asyncio.run(_drive())
+
+    # A1: 204 JSONResponse & Response bypass _serialize_and_build_slow and Response.__init__
+    for path in ("/nc-json", "/nc-resp"):
+        c = _profile_calls("DELETE", path)
+        assert c.get("_serialize_and_build_slow", 0) == 0
+        assert c.get("jsonable_encoder", 0) == 0
+        assert c.get("init_headers", 0) == 0
+        assert c.get("render", 0) == 0
+
+    # A2: PlainTextResponse & HTMLResponse bypass _serialize_and_build_slow and Response.__init__
+    for path in ("/pt-unann", "/pt-ann", "/html"):
+        c = _profile_calls("GET", path)
+        assert c.get("_serialize_and_build_slow", 0) == 0
+        assert c.get("_validate_and_serialize_response", 0) == 0
+        assert c.get("jsonable_encoder", 0) == 0
+        assert c.get("init_headers", 0) == 0
+        assert c.get("render", 0) == 0
+
+    jhdr = [(b"content-type", b"application/json")]
+    jhdr_key = [(b"content-type", b"application/json"), (b"x-key", b"sec")]
+
+    # Single-body dedup: _can_extract_fast_single_body called ONCE per request (not 2x!)
+    c_single = _profile_calls(
+        "POST",
+        "/single",
+        body=b'{"name":"a","price":1.0}',
+        headers=jhdr,
+        iters=30,
+    )
+    assert c_single.get("_can_extract_fast_single_body", 0) == 30
+    assert c_single.get("_execute_compiled_plan", 0) == 0
+    assert c_single.get("request_body_to_args", 0) == 0
+
+    # A3: Body(embed=True) & multi-body stay on sync compiled plan, 0 calls to request_body_to_args
+    c_emb = _profile_calls(
+        "POST",
+        "/embed-model",
+        body=b'{"item":{"name":"a","price":1.0}}',
+        headers=jhdr,
+        iters=30,
+    )
+    assert c_emb.get("_can_extract_fast_multi_body", 0) == 30
+    assert c_emb.get("_validate_fast_multi_body_pos_committed", 0) == 30
+    assert c_emb.get("_execute_compiled_plan", 0) == 0
+    assert c_emb.get("request_body_to_args", 0) == 0
+    assert c_emb.get("_validate_value_with_model_field", 0) == 0
+
+    c_m2 = _profile_calls(
+        "POST",
+        "/multi-2",
+        body=b'{"item":{"name":"a","price":1.0},"meta":{"tag":"t"}}',
+        headers=jhdr,
+        iters=30,
+    )
+    assert c_m2.get("_can_extract_fast_multi_body", 0) == 30
+    assert c_m2.get("_validate_fast_multi_body_pos_committed", 0) == 30
+    assert c_m2.get("_execute_compiled_plan", 0) == 0
+    assert c_m2.get("request_body_to_args", 0) == 0
+    assert c_m2.get("_validate_value_with_model_field", 0) == 0
+
+    c_mix = _profile_calls(
+        "POST",
+        "/multi-mixed/acme",
+        body=b'{"item":{"name":"a","price":1.0},"meta":{"tag":"t"},"count":5}',
+        headers=jhdr_key,
+        query_string=b"q=2",
+        iters=30,
+    )
+    assert c_mix.get("_execute_compiled_plan", 0) == 0
+    assert c_mix.get("request_body_to_args", 0) == 0
+    assert c_mix.get("_validate_value_with_model_field", 0) == 0
+
+    # 3. Dynamic App GC: 20 ephemeral apps exercised on A1/A2/A3 routes -> 0 surviving weakrefs
+    app_refs: list[weakref.ref[FastAPI]] = []
+    for _ in range(20):
+        dyn = FastAPI()
+
+        @dyn.delete("/nc", status_code=204)
+        async def _dyn_nc() -> None:
+            return None
+
+        @dyn.get("/pt", response_class=PlainTextResponse)
+        async def _dyn_pt() -> str:
+            return "ok"
+
+        @dyn.post("/mb")
+        async def _dyn_mb(item: Item, meta: Meta) -> dict[str, str]:
+            return {"n": item.name, "t": meta.tag}
+
+        assert _run_raw_asgi(dyn, "DELETE", "/nc")[0] == 204
+        assert _run_raw_asgi(dyn, "GET", "/pt")[0] == 200
+        assert (
+            _run_raw_asgi(
+                dyn,
+                "POST",
+                "/mb",
+                body=b'{"item":{"name":"x","price":1.0},"meta":{"tag":"y"}}',
+                headers=jhdr,
+            )[0]
+            == 200
+        )
+        app_refs.append(weakref.ref(dyn))
+        del dyn
+
+    gc.collect()
+    gc.collect()
+    alive = sum(1 for r in app_refs if r() is not None)
+    assert alive == 0
