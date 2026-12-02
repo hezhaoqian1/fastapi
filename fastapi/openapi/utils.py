@@ -1,6 +1,7 @@
 import copy
 import http.client
 import inspect
+import json
 import types
 import warnings
 from collections.abc import Iterable, Sequence
@@ -18,6 +19,7 @@ from fastapi._compat import (
     get_schema_from_model_field,
     lenient_issubclass,
 )
+from fastapi._compat.v2 import _get_definitions_impl, _is_plain_json_value
 from fastapi.datastructures import DefaultPlaceholder, _Unset
 from fastapi.dependencies import models as _dep_models
 from fastapi.dependencies.models import (
@@ -51,6 +53,7 @@ from fastapi.utils import (
     is_body_allowed_for_status_code,
 )
 from pydantic import AliasChoices, AliasPath, BaseModel
+from pydantic_core import SchemaSerializer
 from starlette.responses import JSONResponse
 from starlette.routing import BaseRoute
 
@@ -118,6 +121,20 @@ _DEFAULT_GET_OAUTH_SCOPES = _get_oauth_scopes
 _DEFAULT_IS_SECURITY_SCHEME = _is_security_scheme
 _DEFAULT_GET_COMPUTED_SCOPE = _get_computed_scope
 _DEFAULT_USES_SCOPES = _uses_scopes
+_DEFAULT_JSONABLE_ENCODER: Any = jsonable_encoder
+_DEFAULT_OPENAPI_MODEL: Any = OpenAPI
+_DEFAULT_OPENAPI_MODEL_DUMP: Any = OpenAPI.model_dump
+_DEFAULT_BASE_MODEL_DUMP: Any = BaseModel.model_dump
+_DEFAULT_OPENAPI_SERIALIZER_TYPE: Any = SchemaSerializer
+_DEFAULT_JSON_LOADS: Any = json.loads
+_DEFAULT_GET_DEFINITIONS: Any = get_definitions
+_DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD: Any = get_schema_from_model_field
+_DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE: Any = is_body_allowed_for_status_code
+_DEFAULT_ITER_ROUTE_CONTEXTS: Any = routing.iter_route_contexts
+_PARAM_IN_PATH: str = ParamTypes.path.value
+_PARAM_IN_QUERY: str = ParamTypes.query.value
+_PARAM_IN_HEADER: str = ParamTypes.header.value
+_PARAM_IN_COOKIE: str = ParamTypes.cookie.value
 
 
 @dataclass(slots=True)
@@ -138,6 +155,8 @@ class _OpenAPIGenerationCache:
     security_definitions: dict[int, tuple[Any, dict[str, Any]]] = field(
         default_factory=dict
     )
+    title_cache: dict[str, str] = field(default_factory=dict)
+    plain_json_ok: bool = False
 
 
 def _get_param_model_and_flat_fields(
@@ -475,6 +494,10 @@ def _get_openapi_security_definitions(
                     by_alias=True,
                     exclude_none=True,
                 )
+                if _cache.plain_json_ok and not _is_plain_json_value(
+                    security_definition
+                ):
+                    _cache.plain_json_ok = False
                 _cache.security_definitions[model_id] = (model, security_definition)
         else:
             security_definition = jsonable_encoder(
@@ -483,6 +506,13 @@ def _get_openapi_security_definitions(
                 exclude_none=True,
             )
         security_name = security_scheme.scheme_name
+        if _cache is not None and _cache.plain_json_ok:
+            if (
+                type(security_name) is not str
+                or security_name.startswith("_sa")
+                or any(type(scope) is not str for scope in oauth_scopes)
+            ):
+                _cache.plain_json_ok = False
         security_definitions[security_name] = security_definition
         # Merge scopes for the same security scheme
         if security_name not in operation_security_dict:
@@ -505,23 +535,28 @@ def _get_openapi_operation_parameters(
     ],
     separate_input_output_schemas: bool = True,
     _cache: _OpenAPIGenerationCache | None = None,
+    _strip_param_default_none: bool = False,
 ) -> list[dict[str, Any]]:
     parameters = []
     parameter_groups = (
-        (ParamTypes.path, dependency_data.path_params),
-        (ParamTypes.query, dependency_data.query_params),
-        (ParamTypes.header, dependency_data.header_params),
-        (ParamTypes.cookie, dependency_data.cookie_params),
+        (_PARAM_IN_PATH, dependency_data.path_params),
+        (_PARAM_IN_QUERY, dependency_data.query_params),
+        (_PARAM_IN_HEADER, dependency_data.header_params),
+        (_PARAM_IN_COOKIE, dependency_data.cookie_params),
     )
     param_models_cache = _cache.param_models if _cache is not None else None
+    title_cache = _cache.title_cache if _cache is not None else None
     use_fast_alias = _get_first_param_alias is _DEFAULT_GET_FIRST_PARAM_ALIAS
+    use_fast_schema = (
+        get_schema_from_model_field is _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
+        and separate_input_output_schemas
+    )
     exact_param_types = _EXACT_PARAM_TYPES
     header_type = params.Header
-    for param_type, param_group in parameter_groups:
+    for param_in, param_group in parameter_groups:
         if not param_group:
             continue
-        is_header = param_type == ParamTypes.header
-        param_in = param_type.value
+        is_header = param_in is _PARAM_IN_HEADER
         for parent in param_group:
             parent_field_info = parent.field_info
             parent_fi_type = type(parent_field_info)
@@ -592,13 +627,53 @@ def _get_openapi_operation_parameters(
                     alias, name = _get_first_param_alias(
                         param, convert_underscores=convert_underscores
                     )
-                param_schema = get_schema_from_model_field(
-                    field=param,
-                    model_name_map=model_name_map,
-                    field_mapping=field_mapping,
-                    separate_input_output_schemas=separate_input_output_schemas,
-                    field_alias=alias,
-                )
+                if use_fast_schema:
+                    param_schema = field_mapping[(param, param.mode)].copy()
+                    if "$ref" not in param_schema:
+                        fi_title = field_info.title
+                        if fi_title:
+                            param_schema["title"] = fi_title
+                            if (
+                                _cache is not None
+                                and _cache.plain_json_ok
+                                and type(fi_title) is not str
+                            ):
+                                _cache.plain_json_ok = False
+                        elif title_cache is not None and type(alias) is str:
+                            cached_title = title_cache.get(alias)
+                            if cached_title is None:
+                                cached_title = alias.title().replace("_", " ")
+                                title_cache[alias] = cached_title
+                            param_schema["title"] = cached_title
+                        else:
+                            param_schema["title"] = alias.title().replace("_", " ")
+                            if (
+                                _cache is not None
+                                and _cache.plain_json_ok
+                                and type(param_schema["title"]) is not str
+                            ):
+                                _cache.plain_json_ok = False
+                else:
+                    param_schema = get_schema_from_model_field(
+                        field=param,
+                        model_name_map=model_name_map,
+                        field_mapping=field_mapping,
+                        separate_input_output_schemas=separate_input_output_schemas,
+                        field_alias=alias,
+                    )
+                    if (
+                        _cache is not None
+                        and _cache.plain_json_ok
+                        and "title" in param_schema
+                        and type(param_schema["title"]) is not str
+                    ):
+                        _cache.plain_json_ok = False
+                if (
+                    _strip_param_default_none
+                    and "default" in param_schema
+                    and param_schema["default"] is None
+                ):
+                    del param_schema["default"]
                 if is_exact_param:
                     exact_fi = cast(params.Param, field_info)
                     required = (
@@ -614,12 +689,30 @@ def _get_openapi_operation_parameters(
                     }
                     if exact_fi.description:
                         parameter["description"] = exact_fi.description
+                        if (
+                            _cache is not None
+                            and _cache.plain_json_ok
+                            and type(exact_fi.description) is not str
+                        ):
+                            _cache.plain_json_ok = False
                     if exact_fi.openapi_examples:
-                        parameter["examples"] = jsonable_encoder(
-                            exact_fi.openapi_examples
-                        )
+                        enc_examples = jsonable_encoder(exact_fi.openapi_examples)
+                        parameter["examples"] = enc_examples
+                        if (
+                            _cache is not None
+                            and _cache.plain_json_ok
+                            and not _is_plain_json_value(enc_examples)
+                        ):
+                            _cache.plain_json_ok = False
                     elif exact_fi.example is not _Unset:
-                        parameter["example"] = jsonable_encoder(exact_fi.example)
+                        enc_example = jsonable_encoder(exact_fi.example)
+                        parameter["example"] = enc_example
+                        if (
+                            _cache is not None
+                            and _cache.plain_json_ok
+                            and not _is_plain_json_value(enc_example)
+                        ):
+                            _cache.plain_json_ok = False
                     if exact_fi.deprecated:
                         parameter["deprecated"] = True
                 else:
@@ -631,15 +724,41 @@ def _get_openapi_operation_parameters(
                     }
                     if field_info.description:
                         parameter["description"] = field_info.description
+                        if (
+                            _cache is not None
+                            and _cache.plain_json_ok
+                            and type(field_info.description) is not str
+                        ):
+                            _cache.plain_json_ok = False
                     openapi_examples = getattr(field_info, "openapi_examples", None)
                     if openapi_examples:
-                        parameter["examples"] = jsonable_encoder(openapi_examples)
+                        enc_examples = jsonable_encoder(openapi_examples)
+                        parameter["examples"] = enc_examples
+                        if (
+                            _cache is not None
+                            and _cache.plain_json_ok
+                            and not _is_plain_json_value(enc_examples)
+                        ):
+                            _cache.plain_json_ok = False
                     else:
                         example = getattr(field_info, "example", _Unset)
                         if example is not _Unset:
-                            parameter["example"] = jsonable_encoder(example)
+                            enc_example = jsonable_encoder(example)
+                            parameter["example"] = enc_example
+                            if (
+                                _cache is not None
+                                and _cache.plain_json_ok
+                                and not _is_plain_json_value(enc_example)
+                            ):
+                                _cache.plain_json_ok = False
                     if getattr(field_info, "deprecated", None):
                         parameter["deprecated"] = True
+                if (
+                    _cache is not None
+                    and _cache.plain_json_ok
+                    and type(name) is not str
+                ):
+                    _cache.plain_json_ok = False
                 parameters.append(parameter)
     return parameters
 
@@ -724,6 +843,12 @@ def get_openapi_operation_metadata(
     return operation
 
 
+_DEFAULT_GET_OPENAPI_OPERATION_REQUEST_BODY: Any = get_openapi_operation_request_body
+_DEFAULT_GENERATE_OPERATION_SUMMARY: Any = generate_operation_summary
+_DEFAULT_GET_OPENAPI_OPERATION_METADATA: Any = get_openapi_operation_metadata
+_DEFAULT_GET_OPENAPI_SECURITY_DEFINITIONS: Any = _get_openapi_security_definitions
+
+
 def _get_openapi_path(
     *,
     route: routing._APIRouteLike,
@@ -734,6 +859,7 @@ def _get_openapi_path(
     ],
     separate_input_output_schemas: bool = True,
     _cache: _OpenAPIGenerationCache | None = None,
+    _strip_param_default_none: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     path = {}
     security_schemes: dict[str, Any] = {}
@@ -786,10 +912,103 @@ def _get_openapi_path(
         is_json_response_class = current_response_class is JSONResponse or (
             lenient_issubclass(current_response_class, JSONResponse)
         )
-        for method in route.methods:
-            operation = get_openapi_operation_metadata(
-                route=route, method=method, operation_ids=operation_ids
+        use_fast_meta = (
+            get_openapi_operation_metadata is _DEFAULT_GET_OPENAPI_OPERATION_METADATA
+            and generate_operation_summary is _DEFAULT_GENERATE_OPERATION_SUMMARY
+        )
+        use_fast_schema = (
+            get_schema_from_model_field is _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
+            and separate_input_output_schemas
+        )
+        title_cache = _cache.title_cache if _cache is not None else None
+        default_body_allowed_fn = (
+            is_body_allowed_for_status_code is _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE
+        )
+        body_allowed = (
+            (
+                True
+                if route.status_code is None
+                else is_body_allowed_for_status_code(route.status_code)
             )
+            if default_body_allowed_fn and route.methods
+            else False
+        )
+        if _cache is not None and _cache.plain_json_ok and route.methods:
+            if (
+                not use_fast_meta
+                or get_schema_from_model_field
+                is not _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
+                or get_openapi_operation_request_body
+                is not _DEFAULT_GET_OPENAPI_OPERATION_REQUEST_BODY
+                or _get_openapi_security_definitions
+                is not _DEFAULT_GET_OPENAPI_SECURITY_DEFINITIONS
+                or type(route.path_format) is not str
+                or route.path_format.startswith("_sa")
+                or (route.summary is not None and type(route.summary) is not str)
+                or (
+                    route.description is not None and type(route.description) is not str
+                )
+                or (
+                    route.operation_id is not None
+                    and type(route.operation_id) is not str
+                )
+                or (not route.operation_id and type(route.unique_id) is not str)
+                or (not route.summary and type(route.name) is not str)
+                or (route.deprecated is not None and type(route.deprecated) is not bool)
+                or type(route.response_description) is not str
+                or type(default_status_code) is not str
+                or (
+                    route_response_media_type is not None
+                    and type(route_response_media_type) is not str
+                )
+                or (
+                    route.tags is not None
+                    and not (
+                        type(route.tags) is list
+                        and all(type(t) is str for t in route.tags)
+                    )
+                )
+                or any(
+                    type(m) is not str or m.lower().startswith("_sa")
+                    for m in route.methods
+                )
+            ):
+                _cache.plain_json_ok = False
+        for method in route.methods:
+            if use_fast_meta:
+                operation: dict[str, Any] = {}
+                if route.tags:
+                    operation["tags"] = route.tags
+                operation["summary"] = (
+                    route.summary
+                    if route.summary
+                    else route.name.replace("_", " ").title()
+                )
+                if route.description:
+                    operation["description"] = route.description
+                operation_id = route.operation_id or route.unique_id
+                if operation_id in operation_ids:
+                    endpoint_name = getattr(
+                        route.endpoint, "__name__", "<unnamed_endpoint>"
+                    )
+                    message = (
+                        f"Duplicate Operation ID {operation_id} "
+                        f"for function {endpoint_name}"
+                    )
+                    file_name = getattr(route.endpoint, "__globals__", {}).get(
+                        "__file__"
+                    )
+                    if file_name:
+                        message += f" at {file_name}"
+                    warnings.warn(message, stacklevel=1)
+                operation_ids.add(operation_id)
+                operation["operationId"] = operation_id
+                if route.deprecated:
+                    operation["deprecated"] = route.deprecated
+            else:
+                operation = get_openapi_operation_metadata(
+                    route=route, method=method, operation_ids=operation_ids
+                )
             if dependency_data.security_dependencies:
                 security_definitions, operation_security = (
                     _get_openapi_security_definitions(
@@ -808,6 +1027,7 @@ def _get_openapi_path(
                     field_mapping=field_mapping,
                     separate_input_output_schemas=separate_input_output_schemas,
                     _cache=_cache,
+                    _strip_param_default_none=_strip_param_default_none,
                 )
                 if operation_parameters:
                     if len(operation_parameters) == 1:
@@ -833,6 +1053,17 @@ def _get_openapi_path(
                 )
                 if request_body_oai:
                     operation["requestBody"] = request_body_oai
+                    if (
+                        _cache is not None
+                        and _cache.plain_json_ok
+                        and route.body_field is not None
+                    ):
+                        bf_fi = cast(Body, route.body_field.field_info)
+                        if type(bf_fi.media_type) is not str or (
+                            (bf_fi.openapi_examples or bf_fi.example is not _Unset)
+                            and not _is_plain_json_value(request_body_oai)
+                        ):
+                            _cache.plain_json_ok = False
             if route.callbacks:
                 callbacks: dict[str, dict[str, Any]] = {}
                 for callback_context in routing.iter_route_contexts(route.callbacks):
@@ -851,6 +1082,14 @@ def _get_openapi_path(
                             _cache=_cache,
                         )
                         if cb_path:
+                            if _cache is not None and _cache.plain_json_ok:
+                                if (
+                                    type(cb_route.name) is not str
+                                    or cb_route.name.startswith("_sa")
+                                    or type(cb_route.path) is not str
+                                    or cb_route.path.startswith("_sa")
+                                ):
+                                    _cache.plain_json_ok = False
                             callbacks.setdefault(cb_route.name, {}).setdefault(
                                 cb_route.path, {}
                             ).update(cb_path)
@@ -866,7 +1105,11 @@ def _get_openapi_path(
             }
             operation_responses: dict[str, Any] = {status_code: status_response}
             operation["responses"] = operation_responses
-            if is_body_allowed_for_status_code(route.status_code):
+            if (
+                body_allowed
+                if default_body_allowed_fn
+                else is_body_allowed_for_status_code(route.status_code)
+            ):
                 # Check for JSONL streaming (generator endpoints)
                 if route.is_json_stream:
                     jsonl_content: dict[str, Any] = {}
@@ -901,13 +1144,63 @@ def _get_openapi_path(
                     status_response["content"] = {"text/event-stream": sse_content}
                 elif route_response_media_type:
                     if is_json_response_class:
-                        if route.response_field:
-                            response_schema = get_schema_from_model_field(
-                                field=route.response_field,
-                                model_name_map=model_name_map,
-                                field_mapping=field_mapping,
-                                separate_input_output_schemas=separate_input_output_schemas,
-                            )
+                        resp_field = route.response_field
+                        if resp_field:
+                            if use_fast_schema:
+                                response_schema = field_mapping[
+                                    (resp_field, resp_field.mode)
+                                ].copy()
+                                if "$ref" not in response_schema:
+                                    r_fi_title = resp_field.field_info.title
+                                    if r_fi_title:
+                                        response_schema["title"] = r_fi_title
+                                        if (
+                                            _cache is not None
+                                            and _cache.plain_json_ok
+                                            and type(r_fi_title) is not str
+                                        ):
+                                            _cache.plain_json_ok = False
+                                    else:
+                                        r_alias = (
+                                            (
+                                                resp_field.validation_alias
+                                                or resp_field.alias
+                                            )
+                                            if resp_field.mode == "validation"
+                                            else (
+                                                resp_field.serialization_alias
+                                                or resp_field.alias
+                                            )
+                                        )
+                                        if (
+                                            title_cache is not None
+                                            and type(r_alias) is str
+                                        ):
+                                            cached_r_title = title_cache.get(r_alias)
+                                            if cached_r_title is None:
+                                                cached_r_title = (
+                                                    r_alias.title().replace("_", " ")
+                                                )
+                                                title_cache[r_alias] = cached_r_title
+                                            response_schema["title"] = cached_r_title
+                                        else:
+                                            response_schema["title"] = (
+                                                r_alias.title().replace("_", " ")
+                                            )
+                                            if (
+                                                _cache is not None
+                                                and _cache.plain_json_ok
+                                                and type(response_schema["title"])
+                                                is not str
+                                            ):
+                                                _cache.plain_json_ok = False
+                            else:
+                                response_schema = get_schema_from_model_field(
+                                    field=resp_field,
+                                    model_name_map=model_name_map,
+                                    field_mapping=field_mapping,
+                                    separate_input_output_schemas=separate_input_output_schemas,
+                                )
                         else:
                             response_schema = {}
                     else:
@@ -916,6 +1209,23 @@ def _get_openapi_path(
                         route_response_media_type: {"schema": response_schema}
                     }
             if route.responses:
+                if _cache is not None and _cache.plain_json_ok:
+                    for resp_val in route.responses.values():
+                        if type(resp_val) is not dict:
+                            _cache.plain_json_ok = False
+                            break
+                        for rk, rv in resp_val.items():
+                            if rk == "model":
+                                continue
+                            if (
+                                type(rk) is not str
+                                or rk.startswith("_sa")
+                                or not _is_plain_json_value(rv)
+                            ):
+                                _cache.plain_json_ok = False
+                                break
+                        if not _cache.plain_json_ok:
+                            break
                 for (
                     additional_status_code,
                     additional_response,
@@ -1021,7 +1331,20 @@ def _get_openapi_path(
                         definitions["HTTPValidationError"] = (
                             validation_error_response_definition
                         )
+                        if _cache is not None and _cache.plain_json_ok:
+                            if not _is_plain_json_value(
+                                validation_error_definition
+                            ) or not _is_plain_json_value(
+                                validation_error_response_definition
+                            ):
+                                _cache.plain_json_ok = False
             if route.openapi_extra:
+                if (
+                    _cache is not None
+                    and _cache.plain_json_ok
+                    and not _is_plain_json_value(route.openapi_extra)
+                ):
+                    _cache.plain_json_ok = False
                 deep_dict_update(operation, route.openapi_extra)
             path[method.lower()] = operation
     return path, security_schemes, definitions
@@ -1056,8 +1379,59 @@ def _get_api_route_for_openapi(
     return None
 
 
-def _get_fields_from_route_contexts(
-    route_contexts: Iterable[routing.RouteContext],
+def _collect_api_routes_for_openapi(
+    routes: Sequence[BaseRoute | routing.RouteContext],
+) -> tuple[list[routing._APIRouteLike], bool]:
+    out: list[routing._APIRouteLike] = []
+    has_extra_or_responses = False
+    if routing.iter_route_contexts is not _DEFAULT_ITER_ROUTE_CONTEXTS:
+        for rc in routing.iter_route_contexts(routes):
+            ar = _get_api_route_for_openapi(rc)
+            if ar is not None:
+                out.append(ar)
+                if ar.openapi_extra or ar.responses or ar.callbacks:
+                    has_extra_or_responses = True
+        return out, has_extra_or_responses
+    api_route_cls = routing.APIRoute
+    inc_router_cls = routing._IncludedRouter
+    route_ctx_cls = routing.RouteContext
+    for route in routes:
+        r_type = type(route)
+        if r_type is api_route_cls:
+            ar_direct = cast(routing._APIRouteLike, route)
+            out.append(ar_direct)
+            if ar_direct.openapi_extra or ar_direct.responses or ar_direct.callbacks:
+                has_extra_or_responses = True
+        elif r_type is inc_router_cls:
+            for ctx in cast(routing._IncludedRouter, route).effective_route_contexts():
+                if isinstance(ctx.original_route, api_route_cls):
+                    ar_ctx = cast(routing._APIRouteLike, ctx)
+                    out.append(ar_ctx)
+                    if ar_ctx.openapi_extra or ar_ctx.responses or ar_ctx.callbacks:
+                        has_extra_or_responses = True
+        elif isinstance(route, route_ctx_cls):
+            ar = _get_api_route_for_openapi(route)
+            if ar is not None:
+                out.append(ar)
+                if ar.openapi_extra or ar.responses or ar.callbacks:
+                    has_extra_or_responses = True
+        elif isinstance(route, inc_router_cls):
+            for ctx in route.effective_route_contexts():
+                if isinstance(ctx.original_route, api_route_cls):
+                    ar_ctx = cast(routing._APIRouteLike, ctx)
+                    out.append(ar_ctx)
+                    if ar_ctx.openapi_extra or ar_ctx.responses or ar_ctx.callbacks:
+                        has_extra_or_responses = True
+        elif isinstance(route, api_route_cls):
+            ar_sub = cast(routing._APIRouteLike, route)
+            out.append(ar_sub)
+            if ar_sub.openapi_extra or ar_sub.responses or ar_sub.callbacks:
+                has_extra_or_responses = True
+    return out, has_extra_or_responses
+
+
+def _get_fields_from_api_routes(
+    api_routes: Iterable[routing._APIRouteLike],
     *,
     _cache: _OpenAPIGenerationCache | None = None,
 ) -> list[ModelField]:
@@ -1065,10 +1439,8 @@ def _get_fields_from_route_contexts(
     responses_from_routes: list[ModelField] = []
     request_fields_from_routes: list[ModelField] = []
     callback_flat_models: list[ModelField] = []
-    for route_context in route_contexts:
-        api_route = _get_api_route_for_openapi(route_context)
-        if api_route is None:
-            continue
+    param_models_cache = _cache.param_models if _cache is not None else None
+    for api_route in api_routes:
         if api_route.include_in_schema:
             if api_route.body_field:
                 assert isinstance(api_route.body_field, ModelField), (
@@ -1108,6 +1480,11 @@ def _get_fields_from_route_contexts(
                     if not group:
                         continue
                     for parent in group:
+                        if param_models_cache is not None:
+                            cached_pm = param_models_cache.get(id(parent))
+                            if cached_pm is not None and cached_pm[0] is parent:
+                                request_fields_from_routes.extend(cached_pm[2])
+                                continue
                         _, flat_fields = _get_param_model_and_flat_fields(
                             parent, _cache=_cache
                         )
@@ -1123,6 +1500,21 @@ def _get_fields_from_route_contexts(
         body_fields_from_routes + responses_from_routes + request_fields_from_routes
     )
     return flat_models
+
+
+def _get_fields_from_route_contexts(
+    route_contexts: Iterable[routing.RouteContext],
+    *,
+    _cache: _OpenAPIGenerationCache | None = None,
+) -> list[ModelField]:
+    return _get_fields_from_api_routes(
+        (
+            ar
+            for rc in route_contexts
+            if (ar := _get_api_route_for_openapi(rc)) is not None
+        ),
+        _cache=_cache,
+    )
 
 
 def _get_fields_from_routes(
@@ -1177,61 +1569,105 @@ def get_openapi(
     webhook_paths: dict[str, dict[str, Any]] = {}
     operation_ids: set[str] = set()
     cache = _OpenAPIGenerationCache()
-    route_contexts = list(routing.iter_route_contexts(routes))
-    webhook_contexts = list(routing.iter_route_contexts(webhooks)) if webhooks else []
-    all_fields = _get_fields_from_route_contexts(
-        (*route_contexts, *webhook_contexts) if webhook_contexts else route_contexts,
+    api_routes, routes_has_extra_or_resp = _collect_api_routes_for_openapi(routes)
+    if webhooks:
+        webhook_routes, wh_has_extra_or_resp = _collect_api_routes_for_openapi(webhooks)
+    else:
+        webhook_routes, wh_has_extra_or_resp = [], False
+    has_extra_or_resp = routes_has_extra_or_resp or wh_has_extra_or_resp
+    all_fields = _get_fields_from_api_routes(
+        (*api_routes, *webhook_routes) if webhook_routes else api_routes,
         _cache=cache,
     )
     flat_models = get_flat_models_from_fields(all_fields, known_models=set())
     model_name_map = get_model_name_map(flat_models)
-    field_mapping, definitions = get_definitions(
-        fields=all_fields,
-        model_name_map=model_name_map,
-        separate_input_output_schemas=separate_input_output_schemas,
+    default_oai_serialization = (
+        jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
+        and OpenAPI is _DEFAULT_OPENAPI_MODEL
+        and OpenAPI.model_dump is _DEFAULT_OPENAPI_MODEL_DUMP
+        and BaseModel.model_dump is _DEFAULT_BASE_MODEL_DUMP
+        and json.loads is _DEFAULT_JSON_LOADS
     )
-    for route_context in route_contexts:
-        api_route = _get_api_route_for_openapi(route_context)
-        if api_route is not None:
-            result = _get_openapi_path(
-                route=api_route,
-                operation_ids=operation_ids,
-                model_name_map=model_name_map,
-                field_mapping=field_mapping,
-                separate_input_output_schemas=separate_input_output_schemas,
-                _cache=cache,
-            )
-            if result:
-                path, security_schemes, path_definitions = result
-                if path:
-                    paths.setdefault(api_route.path_format, {}).update(path)
-                if security_schemes:
-                    components.setdefault("securitySchemes", {}).update(
-                        security_schemes
-                    )
-                if path_definitions:
-                    definitions.update(path_definitions)
-    for webhook_context in webhook_contexts:
-        api_webhook = _get_api_route_for_openapi(webhook_context)
-        if api_webhook is not None:
-            result = _get_openapi_path(
-                route=api_webhook,
-                operation_ids=operation_ids,
-                model_name_map=model_name_map,
-                field_mapping=field_mapping,
-                separate_input_output_schemas=separate_input_output_schemas,
-                _cache=cache,
-            )
-            if result:
-                path, security_schemes, path_definitions = result
-                if path:
-                    webhook_paths.setdefault(api_webhook.path_format, {}).update(path)
-                if security_schemes:
-                    components.setdefault("securitySchemes", {}).update(
-                        security_schemes
-                    )
-                if path_definitions:
-                    definitions.update(path_definitions)
+    can_fast_oai_json = (
+        default_oai_serialization
+        and get_definitions is _DEFAULT_GET_DEFINITIONS
+        and get_schema_from_model_field is _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
+        and get_openapi_operation_metadata is _DEFAULT_GET_OPENAPI_OPERATION_METADATA
+        and generate_operation_summary is _DEFAULT_GENERATE_OPERATION_SUMMARY
+        and get_openapi_operation_request_body
+        is _DEFAULT_GET_OPENAPI_OPERATION_REQUEST_BODY
+        and _get_openapi_security_definitions
+        is _DEFAULT_GET_OPENAPI_SECURITY_DEFINITIONS
+        and type(openapi_version) is str
+        and type(title) is str
+        and type(version) is str
+        and (summary is None or type(summary) is str)
+        and (description is None or type(description) is str)
+        and (terms_of_service is None or type(terms_of_service) is str)
+        and (servers is None or _is_plain_json_value(servers))
+        and (contact is None or _is_plain_json_value(contact))
+        and (license_info is None or _is_plain_json_value(license_info))
+        and (tags is None or _is_plain_json_value(tags))
+        and (external_docs is None or _is_plain_json_value(external_docs))
+    )
+    plain_json_state: list[bool] = [can_fast_oai_json]
+    if (
+        get_definitions is _DEFAULT_GET_DEFINITIONS
+        and get_schema_from_model_field is _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
+    ):
+        field_mapping, definitions = _get_definitions_impl(
+            fields=all_fields,
+            model_name_map=model_name_map,
+            separate_input_output_schemas=separate_input_output_schemas,
+            clone_aliased=has_extra_or_resp or not default_oai_serialization,
+            plain_json_state=plain_json_state,
+        )
+    else:
+        field_mapping, definitions = get_definitions(
+            fields=all_fields,
+            model_name_map=model_name_map,
+            separate_input_output_schemas=separate_input_output_schemas,
+        )
+    cache.plain_json_ok = plain_json_state[0]
+    strip_param_default_none = (
+        default_oai_serialization
+        and get_schema_from_model_field is _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
+    )
+    for api_route in api_routes:
+        result = _get_openapi_path(
+            route=api_route,
+            operation_ids=operation_ids,
+            model_name_map=model_name_map,
+            field_mapping=field_mapping,
+            separate_input_output_schemas=separate_input_output_schemas,
+            _cache=cache,
+            _strip_param_default_none=strip_param_default_none,
+        )
+        if result:
+            path, security_schemes, path_definitions = result
+            if path:
+                paths.setdefault(api_route.path_format, {}).update(path)
+            if security_schemes:
+                components.setdefault("securitySchemes", {}).update(security_schemes)
+            if path_definitions:
+                definitions.update(path_definitions)
+    for api_webhook in webhook_routes:
+        result = _get_openapi_path(
+            route=api_webhook,
+            operation_ids=operation_ids,
+            model_name_map=model_name_map,
+            field_mapping=field_mapping,
+            separate_input_output_schemas=separate_input_output_schemas,
+            _cache=cache,
+        )
+        if result:
+            path, security_schemes, path_definitions = result
+            if path:
+                webhook_paths.setdefault(api_webhook.path_format, {}).update(path)
+            if security_schemes:
+                components.setdefault("securitySchemes", {}).update(security_schemes)
+            if path_definitions:
+                definitions.update(path_definitions)
     if definitions:
         components["schemas"] = {k: definitions[k] for k in sorted(definitions)}
     if components:
@@ -1243,4 +1679,37 @@ def get_openapi(
         output["tags"] = tags
     if external_docs:
         output["externalDocs"] = external_docs
-    return jsonable_encoder(OpenAPI(**output), by_alias=True, exclude_none=True)  # type: ignore[no-any-return]
+    oai_model = OpenAPI(**output)
+    if (
+        cache.plain_json_ok
+        and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
+        and OpenAPI is _DEFAULT_OPENAPI_MODEL
+        and OpenAPI.model_dump is _DEFAULT_OPENAPI_MODEL_DUMP
+        and BaseModel.model_dump is _DEFAULT_BASE_MODEL_DUMP
+        and "model_dump" not in oai_model.__dict__
+        and json.loads is _DEFAULT_JSON_LOADS
+        and OpenAPI.model_config.get("ser_json_inf_nan", "null") == "null"
+        and type(ser := oai_model.__pydantic_serializer__)
+        is _DEFAULT_OPENAPI_SERIALIZER_TYPE
+    ):
+        try:
+            raw_json: bytes | None = ser.to_json(
+                oai_model, by_alias=True, exclude_none=True
+            )
+        except Exception:
+            raw_json = None
+        if (
+            raw_json is not None
+            and raw_json.startswith(b"{")
+            and b":null" not in raw_json
+            and b"[null" not in raw_json
+            and b",null" not in raw_json
+            and b'"_sa' not in raw_json
+        ):
+            try:
+                return cast(dict[str, Any], json.loads(raw_json))
+            except (ValueError, RecursionError):
+                pass
+    return cast(
+        dict[str, Any], jsonable_encoder(oai_model, by_alias=True, exclude_none=True)
+    )

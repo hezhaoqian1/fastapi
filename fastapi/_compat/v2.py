@@ -2581,11 +2581,45 @@ def _classify_json_schema_for_copy(
     return 1, tuple(list_keys)
 
 
-def get_definitions(
+_PLAIN_JSON_SCALAR_TYPES = frozenset({str, int, bool, type(None)})
+
+
+def _is_plain_json_value(value: Any, depth: int = 0) -> bool:
+    if depth >= 32:
+        return False
+    vt = type(value)
+    if vt in _PLAIN_JSON_SCALAR_TYPES:
+        return True
+    if vt is float:
+        return math.isfinite(value)
+    if vt is dict:
+        next_depth = depth + 1
+        for k, v in value.items():
+            if type(k) is not str or k.startswith("_sa"):
+                return False
+            if type(v) in _PLAIN_JSON_SCALAR_TYPES:
+                continue
+            if not _is_plain_json_value(v, next_depth):
+                return False
+        return True
+    if vt is list:
+        next_depth = depth + 1
+        for item in value:
+            if type(item) in _PLAIN_JSON_SCALAR_TYPES:
+                continue
+            if not _is_plain_json_value(item, next_depth):
+                return False
+        return True
+    return False
+
+
+def _get_definitions_impl(
     *,
     fields: Sequence[ModelField],
     model_name_map: ModelNameMap,
     separate_input_output_schemas: bool = True,
+    clone_aliased: bool = True,
+    plain_json_state: list[bool] | None = None,
 ) -> tuple[
     dict[tuple[ModelField, Literal["validation", "serialization"]], JsonSchemaValue],
     dict[str, dict[str, Any]],
@@ -2668,29 +2702,49 @@ def get_definitions(
     field_mapping, definitions = schema_generator.generate_definitions(
         inputs=dedup_inputs
     )
+    if plain_json_state is not None and plain_json_state[0]:
+        for schema_val in field_mapping.values():
+            if not _is_plain_json_value(schema_val):
+                plain_json_state[0] = False
+                break
+        if plain_json_state[0]:
+            for def_k, def_val in definitions.items():
+                if (
+                    type(def_k) is not str
+                    or def_k.startswith("_sa")
+                    or not _is_plain_json_value(def_val)
+                ):
+                    plain_json_state[0] = False
+                    break
     if aliased_fields:
-        rep_schema_cache: dict[
-            tuple[int, Literal["validation", "serialization"]],
-            tuple[JsonSchemaValue, int, tuple[str, ...]],
-        ] = {}
-        for field, effective_mode, rep in aliased_fields:
-            rep_cache_key = (id(rep), effective_mode)
-            cached_rep = rep_schema_cache.get(rep_cache_key)
-            if cached_rep is None:
-                rep_schema = field_mapping[(rep, effective_mode)]
-                copy_kind, list_keys = _classify_json_schema_for_copy(rep_schema)
-                rep_schema_cache[rep_cache_key] = (rep_schema, copy_kind, list_keys)
-            else:
-                rep_schema, copy_kind, list_keys = cached_rep
-            if copy_kind == 0:
-                copied_schema: JsonSchemaValue = rep_schema.copy()
-            elif copy_kind == 1:
-                copied_schema = rep_schema.copy()
-                for lk in list_keys:
-                    copied_schema[lk] = [item.copy() for item in rep_schema[lk]]
-            else:
-                copied_schema = _copy_json_schema(rep_schema)
-            field_mapping[(field, effective_mode)] = copied_schema
+        if not clone_aliased:
+            for field, effective_mode, rep in aliased_fields:
+                field_mapping[(field, effective_mode)] = field_mapping[
+                    (rep, effective_mode)
+                ]
+        else:
+            rep_schema_cache: dict[
+                tuple[int, Literal["validation", "serialization"]],
+                tuple[JsonSchemaValue, int, tuple[str, ...]],
+            ] = {}
+            for field, effective_mode, rep in aliased_fields:
+                rep_cache_key = (id(rep), effective_mode)
+                cached_rep = rep_schema_cache.get(rep_cache_key)
+                if cached_rep is None:
+                    rep_schema = field_mapping[(rep, effective_mode)]
+                    copy_kind, list_keys = _classify_json_schema_for_copy(rep_schema)
+                    rep_schema_cache[rep_cache_key] = (rep_schema, copy_kind, list_keys)
+                else:
+                    rep_schema, copy_kind, list_keys = cached_rep
+                if copy_kind == 0:
+                    copied_schema: JsonSchemaValue = rep_schema.copy()
+                elif copy_kind == 1:
+                    copied_schema = rep_schema.copy()
+                    for lk in list_keys:
+                        copied_schema[lk] = [item.copy() for item in rep_schema[lk]]
+                else:
+                    copied_schema = _copy_json_schema(rep_schema)
+                field_mapping[(field, effective_mode)] = copied_schema
     for item_def in cast(dict[str, dict[str, Any]], definitions).values():
         if "description" in item_def:
             item_description = cast(str, item_def["description"]).split("\f")[0]
@@ -2701,6 +2755,23 @@ def get_definitions(
     # DefsRef = NewType('DefsRef', str)
     # So, a cast to simplify the types here
     return field_mapping, cast(dict[str, dict[str, Any]], definitions)
+
+
+def get_definitions(
+    *,
+    fields: Sequence[ModelField],
+    model_name_map: ModelNameMap,
+    separate_input_output_schemas: bool = True,
+) -> tuple[
+    dict[tuple[ModelField, Literal["validation", "serialization"]], JsonSchemaValue],
+    dict[str, dict[str, Any]],
+]:
+    return _get_definitions_impl(
+        fields=fields,
+        model_name_map=model_name_map,
+        separate_input_output_schemas=separate_input_output_schemas,
+        clone_aliased=True,
+    )
 
 
 def is_scalar_field(field: ModelField) -> bool:
