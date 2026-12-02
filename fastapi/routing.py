@@ -14506,6 +14506,9 @@ class _LazyAPIRouteApp:
 _UNSET_LAZY_DEFAULT: Any = object()
 
 
+_DEFAULT_RE_COMPILE = re.compile
+
+
 class _LazyPathRegex:
     __slots__ = ("_default_when_unset",)
 
@@ -14525,7 +14528,7 @@ class _LazyPathRegex:
             raise AttributeError(
                 f"{type(instance).__name__!r} object has no attribute 'path_regex'"
             )
-        compiled = re.compile(pat)
+        compiled = _DEFAULT_RE_COMPILE(pat)
         with _effective_app_build_lock:
             if "path_regex" in inst_dict:
                 return inst_dict["path_regex"]
@@ -14797,7 +14800,6 @@ _DEFAULT_VALIDATE_MAX_BODY_SIZE = validate_max_body_size
 _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE = is_body_allowed_for_status_code
 _DEFAULT_GET_PATH_PARAM_NAMES = get_path_param_names
 _DEFAULT_RE_SUB = re.sub
-_DEFAULT_RE_COMPILE = re.compile
 _DEFAULT_PARAM_REGEX: re.Pattern[str] | None = getattr(routing, "PARAM_REGEX", None)
 _UNIQUE_ID_NON_WORD_RE = re.compile(r"\W")
 _DEFAULT_CONVERTOR_BY_ID: dict[int, tuple[str, Any, str]] = {

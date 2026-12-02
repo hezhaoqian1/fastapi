@@ -3697,10 +3697,16 @@ def analyze_param(
     type_ann_type = type(type_annotation)
     is_special_type = (
         depends is None
-        and type_ann_type is not types.UnionType
-        and type_ann_type is not types.GenericAlias
         and not (
-            type_ann_type is type and type_annotation in _BUILTIN_NON_SPECIAL_TYPES
+            lenient_issubclass is _DEFAULT_LENIENT_ISSUBCLASS
+            and (
+                type_ann_type is types.UnionType
+                or type_ann_type is types.GenericAlias
+                or (
+                    type_ann_type is type
+                    and type_annotation in _BUILTIN_NON_SPECIAL_TYPES
+                )
+            )
         )
         and lenient_issubclass(
             type_annotation,
