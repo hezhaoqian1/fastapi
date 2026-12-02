@@ -50,7 +50,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
 from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.middleware.exceptions import ExceptionMiddleware
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import BaseRoute, Router
 from starlette.types import (
@@ -62,6 +62,7 @@ from starlette.types import (
     Scope,
     Send,
 )
+from starlette.websockets import WebSocket
 from typing_extensions import deprecated
 
 AppType = TypeVar("AppType", bound="FastAPI")
@@ -80,9 +81,17 @@ _DEFAULT_EXC_TELEMETRY_MW_CALL: Any = ExceptionTelemetryMiddleware.__call__
 _DEFAULT_BODY_LIMIT_MW = AppBodyLimitMiddleware
 _DEFAULT_BODY_LIMIT_MW_CALL: Any = AppBodyLimitMiddleware.__call__
 _DEFAULT_EXC_MW = ExceptionMiddleware
+_DEFAULT_EXC_MW_INIT: Any = ExceptionMiddleware.__init__
 _DEFAULT_EXC_MW_CALL: Any = ExceptionMiddleware.__call__
 _DEFAULT_ASTACK_MW = AsyncExitStackMiddleware
 _DEFAULT_ASTACK_MW_CALL: Any = AsyncExitStackMiddleware.__call__
+_DEFAULT_MIDDLEWARE = Middleware
+_DEFAULT_STARLETTE_REQUEST = Request
+_DEFAULT_STARLETTE_REQUEST_INIT: Any = Request.__init__
+_DEFAULT_HTTP_CONNECTION = HTTPConnection
+_DEFAULT_HTTP_CONNECTION_INIT: Any = HTTPConnection.__init__
+_DEFAULT_STARLETTE_WEBSOCKET = WebSocket
+_CAN_MARK_COROUTINE_CALLABLE: bool = sys.version_info >= (3, 12)
 _DEFAULT_ROUTER_CALL: Any = Router.__call__
 _DEFAULT_API_ROUTER_APP: Any = routing._DEFAULT_API_ROUTER_APP
 _DEFAULT_GET_ROUTE_PATH: Any = routing._DEFAULT_GET_ROUTE_PATH
@@ -229,8 +238,129 @@ class _StartedSend:
         return self._send(message)
 
 
-if sys.version_info >= (3, 12):
+if _CAN_MARK_COROUTINE_CALLABLE:
+    inspect.markcoroutinefunction(_StartedSend)
     inspect.markcoroutinefunction(_StartedSend.__call__)
+
+
+async def _call_user_mw_with_coro_send(
+    target: ASGIApp,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    server_error_mw: ServerErrorMiddleware,
+) -> None:
+    started = False
+
+    async def _send(message: Message) -> None:
+        nonlocal started
+        if message["type"] == "http.response.start":
+            started = True
+        await send(message)
+
+    try:
+        await target(scope, receive, _send)
+    except Exception as exc:
+        await _handle_server_error_exception(
+            exc,
+            scope=scope,
+            scope_type="http",
+            receive=receive,
+            send=send,
+            started=started,
+            server_error_mw=server_error_mw,
+        )
+
+
+async def _handle_inner_exception(
+    exc: Exception,
+    *,
+    scope: Scope,
+    scope_type: str,
+    receive: Receive,
+    response_send: Send,
+    started: bool,
+    exc_handlers: dict[Any, Any],
+    status_handlers: dict[Any, Any],
+) -> None:
+    handler: Any = None
+    try:
+        http_exc_cls = _STARLETTE_EXC_HANDLER_NS["HTTPException"]
+    except KeyError:
+        raise NameError("name 'HTTPException' is not defined") from None
+    if isinstance(exc, http_exc_cls):
+        handler = status_handlers.get(exc.status_code)
+    if handler is None:
+        try:
+            lookup_fn = _STARLETTE_EXC_HANDLER_NS["_lookup_exception_handler"]
+        except KeyError:
+            raise NameError("name '_lookup_exception_handler' is not defined") from None
+        handler = lookup_fn(exc_handlers, exc)
+    if handler is None:
+        raise exc
+    if started:
+        raise RuntimeError(
+            "Caught handled exception, but response already started."
+        ) from exc
+    conn: Any
+    if scope_type == "http":
+        try:
+            conn_cls = _STARLETTE_EXC_MW_NS["Request"]
+        except KeyError:
+            raise NameError("name 'Request' is not defined") from None
+    else:
+        try:
+            conn_cls = _STARLETTE_EXC_MW_NS["WebSocket"]
+        except KeyError:
+            raise NameError("name 'WebSocket' is not defined") from None
+    conn = conn_cls(scope, receive, response_send)
+    try:
+        is_async_fn = _STARLETTE_EXC_HANDLER_NS["is_async_callable"]
+    except KeyError:
+        raise NameError("name 'is_async_callable' is not defined") from None
+    if is_async_fn(handler):
+        response = await handler(conn, exc)
+    else:
+        try:
+            run_in_tp = _STARLETTE_EXC_HANDLER_NS["run_in_threadpool"]
+        except KeyError:
+            raise NameError("name 'run_in_threadpool' is not defined") from None
+        response = await run_in_tp(handler, conn, exc)
+    if response is not None:
+        await response(scope, receive, response_send)
+    exc.__traceback__ = None
+
+
+async def _handle_server_error_exception(
+    server_exc: Exception,
+    *,
+    scope: Scope,
+    scope_type: str,
+    receive: Receive,
+    send: Send,
+    started: bool,
+    server_error_mw: ServerErrorMiddleware,
+) -> None:
+    _telemetry_asgi._exception(scope=scope, exc=server_exc)
+    if scope_type == "http":
+        request = _ns_get(_STARLETTE_ERR_MW_NS, "Request")(scope)
+        if server_error_mw.debug:
+            err_response = await _ns_get(_STARLETTE_ERR_MW_NS, "run_in_threadpool")(
+                server_error_mw.debug_response, request, server_exc
+            )
+        elif server_error_mw.handler is None:
+            err_response = server_error_mw.error_response(request, server_exc)
+        else:
+            server_handler: Any = server_error_mw.handler
+            if _ns_get(_STARLETTE_ERR_MW_NS, "is_async_callable")(server_handler):
+                err_response = await server_handler(request, server_exc)
+            else:
+                err_response = await _ns_get(_STARLETTE_ERR_MW_NS, "run_in_threadpool")(
+                    server_handler, request, server_exc
+                )
+        if not started:
+            await err_response(scope, receive, send)
+    raise server_exc
 
 
 async def _handle_default_middleware_exception(
@@ -246,56 +376,266 @@ async def _handle_default_middleware_exception(
     server_error_mw: ServerErrorMiddleware,
 ) -> None:
     try:
-        handler: Any = None
-        http_exc_cls = _ns_get(_STARLETTE_EXC_HANDLER_NS, "HTTPException")
-        if isinstance(exc, http_exc_cls):
-            handler = status_handlers.get(exc.status_code)
-        if handler is None:
-            handler = _ns_get(_STARLETTE_EXC_HANDLER_NS, "_lookup_exception_handler")(
-                exc_handlers, exc
-            )
-        if handler is None:
-            raise exc
-        if sender.started:
-            raise RuntimeError(
-                "Caught handled exception, but response already started."
-            ) from exc
-        conn: Any
-        if scope_type == "http":
-            conn = _ns_get(_STARLETTE_EXC_MW_NS, "Request")(scope, receive, sender)
-        else:
-            conn = _ns_get(_STARLETTE_EXC_MW_NS, "WebSocket")(scope, receive, sender)
-        if _ns_get(_STARLETTE_EXC_HANDLER_NS, "is_async_callable")(handler):
-            response = await handler(conn, exc)
-        else:
-            response = await _ns_get(_STARLETTE_EXC_HANDLER_NS, "run_in_threadpool")(
-                handler, conn, exc
-            )
-        if response is not None:
-            await response(scope, receive, sender)
-        exc.__traceback__ = None
+        await _handle_inner_exception(
+            exc,
+            scope=scope,
+            scope_type=scope_type,
+            receive=receive,
+            response_send=sender,
+            started=sender.started,
+            exc_handlers=exc_handlers,
+            status_handlers=status_handlers,
+        )
         return
     except Exception as server_exc:
-        _telemetry_asgi._exception(scope=scope, exc=server_exc)
-        if scope_type == "http":
-            request = _ns_get(_STARLETTE_ERR_MW_NS, "Request")(scope)
-            if server_error_mw.debug:
-                err_response = await _ns_get(_STARLETTE_ERR_MW_NS, "run_in_threadpool")(
-                    server_error_mw.debug_response, request, server_exc
+        await _handle_server_error_exception(
+            server_exc,
+            scope=scope,
+            scope_type=scope_type,
+            receive=receive,
+            send=send,
+            started=sender.started,
+            server_error_mw=server_error_mw,
+        )
+
+
+class _FastExceptionMiddleware(ExceptionMiddleware):
+    def __init__(
+        self,
+        app: ASGIApp,
+        handlers: dict[Any, ExceptionHandler] | None = None,
+        debug: bool = False,
+    ) -> None:
+        super().__init__(app, handlers=handlers, debug=debug)
+        self._fast_astack_mw: AsyncExitStackMiddleware | None = None
+        self._fast_router: Any = None
+        self._fast_exc_handlers_tuple: tuple[dict[Any, Any], dict[Any, Any]] | None = (
+            None
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope["type"]
+        astack_mw = self._fast_astack_mw
+        router = self._fast_router
+        if (
+            scope_type == "http"
+            and astack_mw is not None
+            and router is not None
+            and self.app is astack_mw
+            and astack_mw.app is router
+            and _DEFAULT_EXC_MW.__call__ is _DEFAULT_EXC_MW_CALL
+            and _DEFAULT_ASTACK_MW.__call__ is _DEFAULT_ASTACK_MW_CALL
+            and _DEFAULT_ASYNC_EXIT_STACK.__aenter__ is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+            and _DEFAULT_ASYNC_EXIT_STACK.__aexit__ is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+        ):
+            try:
+                can_fast_ns = (
+                    _STARLETTE_EXC_MW_NS["wrap_app_handling_exceptions"]
+                    is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
+                    and _STARLETTE_EXC_MW_NS["Request"] is _DEFAULT_STARLETTE_REQUEST
+                    and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+                    and _DEFAULT_STARLETTE_REQUEST.__init__
+                    is _DEFAULT_STARLETTE_REQUEST_INIT
+                    and _DEFAULT_HTTP_CONNECTION.__new__ is object.__new__
+                    and _DEFAULT_HTTP_CONNECTION.__init__
+                    is _DEFAULT_HTTP_CONNECTION_INIT
+                    and _ASTACK_MW_NS["AsyncExitStack"] is _DEFAULT_ASYNC_EXIT_STACK
                 )
-            elif server_error_mw.handler is None:
-                err_response = server_error_mw.error_response(request, server_exc)
-            else:
-                server_handler: Any = server_error_mw.handler
-                if _ns_get(_STARLETTE_ERR_MW_NS, "is_async_callable")(server_handler):
-                    err_response = await server_handler(request, server_exc)
-                else:
-                    err_response = await _ns_get(
-                        _STARLETTE_ERR_MW_NS, "run_in_threadpool"
-                    )(server_handler, request, server_exc)
-            if not sender.started:
-                await err_response(scope, receive, send)
-        raise server_exc
+            except KeyError:
+                can_fast_ns = False
+            if can_fast_ns:
+                exc_handlers_tuple = self._fast_exc_handlers_tuple
+                if (
+                    exc_handlers_tuple is None
+                    or exc_handlers_tuple[0] is not self._exception_handlers
+                    or exc_handlers_tuple[1] is not self._status_handlers
+                ):
+                    exc_handlers_tuple = (
+                        self._exception_handlers,
+                        self._status_handlers,
+                    )
+                    self._fast_exc_handlers_tuple = exc_handlers_tuple
+                scope["starlette.exception_handlers"] = exc_handlers_tuple
+                context_name = astack_mw.context_name
+                target: Any = None
+                if (
+                    _CAN_FAST_ROUTER_CALL
+                    and type(router) is routing.APIRouter
+                    and routing.APIRouter.__call__ is _DEFAULT_ROUTER_CALL
+                    and routing.APIRouter.app is _DEFAULT_API_ROUTER_APP
+                    and "app" not in router.__dict__
+                    and type(router_mw_stack := router.middleware_stack)
+                    is types.MethodType
+                    and router_mw_stack.__func__ is _DEFAULT_API_ROUTER_APP
+                    and router_mw_stack.__self__ is router
+                ):
+                    try:
+                        direct_app = router._resolve_direct_http(scope)
+                    except Exception as exc:
+                        await _handle_inner_exception(
+                            exc,
+                            scope=scope,
+                            scope_type=scope_type,
+                            receive=receive,
+                            response_send=send,
+                            started=False,
+                            exc_handlers=exc_handlers_tuple[0],
+                            status_handlers=exc_handlers_tuple[1],
+                        )
+                        return
+                    if direct_app is not None:
+                        if (
+                            type(direct_app) is types.MethodType
+                            and direct_app.__func__ is _FUSED_API_ROUTE_APP_CALL
+                            and type(fused_app := direct_app.__self__)
+                            is _FUSED_API_ROUTE_APP
+                            and context_name == "fastapi_middleware_astack"
+                            and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+                            and _DEFAULT_ASYNC_EXIT_STACK.__init__
+                            is _DEFAULT_ASYNC_EXIT_STACK_INIT
+                        ):
+                            started_box = [False]
+                            trusted_direct = (
+                                type(scope) is dict and "fastapi.telemetry" not in scope
+                            )
+                            direct_exc_tuple = (
+                                exc_handlers_tuple if trusted_direct else None
+                            )
+                            try:
+                                if fused_app.is_streaming_endpoint:
+                                    await fused_app._call_streaming_from_fastapi(
+                                        scope,
+                                        receive,
+                                        send,
+                                        True,
+                                        context_name,
+                                        started_box,
+                                        trusted_direct,
+                                        direct_exc_tuple,
+                                    )
+                                else:
+                                    await fused_app._call_from_fastapi(
+                                        scope,
+                                        receive,
+                                        send,
+                                        True,
+                                        context_name,
+                                        started_box,
+                                        trusted_direct,
+                                        direct_exc_tuple,
+                                    )
+                            except Exception as exc:
+                                await _handle_inner_exception(
+                                    exc,
+                                    scope=scope,
+                                    scope_type=scope_type,
+                                    receive=receive,
+                                    response_send=send,
+                                    started=started_box[0],
+                                    exc_handlers=exc_handlers_tuple[0],
+                                    status_handlers=exc_handlers_tuple[1],
+                                )
+                            return
+                        target = direct_app
+                    elif (
+                        context_name == "fastapi_middleware_astack"
+                        and _ROUTING_NS.get("get_route_path") is _DEFAULT_GET_ROUTE_PATH
+                        and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+                        and _DEFAULT_ASYNC_EXIT_STACK.__init__
+                        is _DEFAULT_ASYNC_EXIT_STACK_INIT
+                    ):
+                        started_box = [False]
+                        trusted_direct = (
+                            type(scope) is dict and "fastapi.telemetry" not in scope
+                        )
+                        direct_exc_tuple = (
+                            exc_handlers_tuple if trusted_direct else None
+                        )
+                        try:
+                            await router._app_after_direct_miss(
+                                scope,
+                                receive,
+                                send,
+                                True,
+                                context_name,
+                                started_box,
+                                trusted_direct,
+                                direct_exc_tuple,
+                            )
+                        except Exception as exc:
+                            await _handle_inner_exception(
+                                exc,
+                                scope=scope,
+                                scope_type=scope_type,
+                                receive=receive,
+                                response_send=send,
+                                started=started_box[0],
+                                exc_handlers=exc_handlers_tuple[0],
+                                status_handlers=exc_handlers_tuple[1],
+                            )
+                        return
+                    else:
+                        target = router._app_after_direct_miss
+                sender = _StartedSend(send)
+                if target is None:
+                    target = (
+                        router.middleware_stack
+                        if (
+                            _CAN_FAST_ROUTER_CALL
+                            and type(router) is routing.APIRouter
+                            and routing.APIRouter.__call__ is _DEFAULT_ROUTER_CALL
+                        )
+                        else router
+                    )
+                try:
+                    previous_stack = scope.get(context_name, _ASTACK_MISSING)
+                    try:
+                        stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope[context_name] = stack
+                        try:
+                            await target(scope, receive, sender)
+                        except BaseException as inner_exc:
+                            try:
+                                has_callbacks = bool(stack.__dict__["_exit_callbacks"])
+                            except KeyError:
+                                has_callbacks = True
+                            if has_callbacks:
+                                if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    stack,
+                                    type(inner_exc),
+                                    inner_exc,
+                                    inner_exc.__traceback__,
+                                ):
+                                    raise
+                            else:
+                                raise
+                        else:
+                            try:
+                                has_callbacks = bool(stack.__dict__["_exit_callbacks"])
+                            except KeyError:
+                                has_callbacks = True
+                            if has_callbacks:
+                                await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    stack, None, None, None
+                                )
+                    finally:
+                        if previous_stack is _ASTACK_MISSING:
+                            scope.pop(context_name, None)
+                        else:
+                            scope[context_name] = previous_stack
+                except Exception as exc:
+                    await _handle_inner_exception(
+                        exc,
+                        scope=scope,
+                        scope_type=scope_type,
+                        receive=receive,
+                        response_send=send,
+                        started=sender.started,
+                        exc_handlers=exc_handlers_tuple[0],
+                        status_handlers=exc_handlers_tuple[1],
+                    )
+                return
+        await super().__call__(scope, receive, send)
 
 
 class FastAPI(Starlette):
@@ -1315,6 +1655,15 @@ class FastAPI(Starlette):
             ]
             | None
         ) = None
+        self._fast_user_mw: (
+            tuple[
+                ServerErrorMiddleware,
+                ExceptionTelemetryMiddleware,
+                AppBodyLimitMiddleware,
+                ASGIApp,
+            ]
+            | None
+        ) = None
         self.setup()
 
     def build_middleware_stack(self) -> ASGIApp:
@@ -1330,49 +1679,76 @@ class FastAPI(Starlette):
             else:
                 exception_handlers[key] = value
 
-        middleware = (
-            [
-                Middleware(ServerErrorMiddleware, handler=error_handler, debug=debug),
-                Middleware(ExceptionTelemetryMiddleware),
-                Middleware(AppBodyLimitMiddleware, max_body_size=self.max_body_size),
-            ]
-            + self.user_middleware
-            + [
-                Middleware(
-                    ExceptionMiddleware,
-                    handlers=exception_handlers,
-                    debug=debug,
-                ),
-                # Add FastAPI-specific AsyncExitStackMiddleware for closing files.
-                # Before this was also used for closing dependencies with yield but
-                # those now have their own AsyncExitStack, to properly support
-                # streaming responses while keeping compatibility with the previous
-                # versions (as of writing 0.117.1) that allowed doing
-                # except HTTPException inside a dependency with yield.
-                # This needs to happen after user middlewares because those create a
-                # new contextvars context copy by using a new AnyIO task group.
-                # This AsyncExitStack preserves the context for contextvars, not
-                # strictly necessary for closing files but it was one of the original
-                # intentions.
-                # If the AsyncExitStack lived outside of the custom middlewares and
-                # contextvars were set, for example in a dependency with 'yield'
-                # in that internal contextvars context, the values would not be
-                # available in the outer context of the AsyncExitStack.
-                # By placing the middleware and the AsyncExitStack here, inside all
-                # user middlewares, the same context is used.
-                # This is currently not needed, only for closing files, but used to be
-                # important when dependencies with yield were closed here.
-                Middleware(AsyncExitStackMiddleware),
-            ]
+        has_user_mw = bool(self.user_middleware)
+        use_fast_exc_mw = (
+            _CAN_FAST_DEFAULT_MIDDLEWARE
+            and has_user_mw
+            and Middleware is _DEFAULT_MIDDLEWARE
+            and ExceptionMiddleware is _DEFAULT_EXC_MW
+            and ExceptionMiddleware.__new__ is object.__new__
+            and ExceptionMiddleware.__init__ is _DEFAULT_EXC_MW_INIT
+            and ExceptionMiddleware.__call__ is _DEFAULT_EXC_MW_CALL
+            and AsyncExitStackMiddleware is _DEFAULT_ASTACK_MW
+            and AsyncExitStackMiddleware.__call__ is _DEFAULT_ASTACK_MW_CALL
+        )
+        inner_exc_cls: type[ExceptionMiddleware] = (
+            _FastExceptionMiddleware if use_fast_exc_mw else ExceptionMiddleware
         )
 
+        outer_middleware = [
+            Middleware(ServerErrorMiddleware, handler=error_handler, debug=debug),
+            Middleware(ExceptionTelemetryMiddleware),
+            Middleware(AppBodyLimitMiddleware, max_body_size=self.max_body_size),
+        ]
+        inner_middleware = [
+            Middleware(
+                inner_exc_cls,
+                handlers=exception_handlers,
+                debug=debug,
+            ),
+            # Add FastAPI-specific AsyncExitStackMiddleware for closing files.
+            # Before this was also used for closing dependencies with yield but
+            # those now have their own AsyncExitStack, to properly support
+            # streaming responses while keeping compatibility with the previous
+            # versions (as of writing 0.117.1) that allowed doing
+            # except HTTPException inside a dependency with yield.
+            # This needs to happen after user middlewares because those create a
+            # new contextvars context copy by using a new AnyIO task group.
+            # This AsyncExitStack preserves the context for contextvars, not
+            # strictly necessary for closing files but it was one of the original
+            # intentions.
+            # If the AsyncExitStack lived outside of the custom middlewares and
+            # contextvars were set, for example in a dependency with 'yield'
+            # in that internal contextvars context, the values would not be
+            # available in the outer context of the AsyncExitStack.
+            # By placing the middleware and the AsyncExitStack here, inside all
+            # user middlewares, the same context is used.
+            # This is currently not needed, only for closing files, but used to be
+            # important when dependencies with yield were closed here.
+            Middleware(AsyncExitStackMiddleware),
+        ]
+
         app: ASGIApp = self.router
-        for cls, args, kwargs in reversed(middleware):
+        for cls, args, kwargs in reversed(inner_middleware):
             app = cls(app, *args, **kwargs)
+        if (
+            use_fast_exc_mw
+            and type(app) is _FastExceptionMiddleware
+            and type(app.app) is _DEFAULT_ASTACK_MW
+            and app.app.app is self.router
+        ):
+            app._fast_astack_mw = app.app
+            app._fast_router = self.router
+        for cls, args, kwargs in reversed(self.user_middleware):
+            app = cls(app, *args, **kwargs)
+        user_mw_entry: ASGIApp = app
+        for cls, args, kwargs in reversed(outer_middleware):
+            app = cls(app, *args, **kwargs)
+
         built_app: Any = app
         if (
             _CAN_FAST_DEFAULT_MIDDLEWARE
-            and not self.user_middleware
+            and not has_user_mw
             and self.max_body_size is None
             and ServerErrorMiddleware is _DEFAULT_SERVER_ERROR_MW
             and ExceptionTelemetryMiddleware is _DEFAULT_EXC_TELEMETRY_MW
@@ -1400,8 +1776,29 @@ class FastAPI(Starlette):
                 (exc_mw._exception_handlers, exc_mw._status_handlers),
                 self.router,
             )
+            self._fast_user_mw = None
+        elif (
+            _CAN_FAST_DEFAULT_MIDDLEWARE
+            and has_user_mw
+            and self.max_body_size is None
+            and ServerErrorMiddleware is _DEFAULT_SERVER_ERROR_MW
+            and ExceptionTelemetryMiddleware is _DEFAULT_EXC_TELEMETRY_MW
+            and AppBodyLimitMiddleware is _DEFAULT_BODY_LIMIT_MW
+            and type(built_app) is _DEFAULT_SERVER_ERROR_MW
+            and type(built_app.app) is _DEFAULT_EXC_TELEMETRY_MW
+            and type(built_app.app.app) is _DEFAULT_BODY_LIMIT_MW
+            and built_app.app.app.app is user_mw_entry
+        ):
+            self._fast_default_mw = None
+            self._fast_user_mw = (
+                built_app,
+                built_app.app,
+                built_app.app.app,
+                user_mw_entry,
+            )
         else:
             self._fast_default_mw = None
+            self._fast_user_mw = None
         return app
 
     def openapi(self) -> dict[str, Any]:
@@ -1584,6 +1981,13 @@ class FastAPI(Starlette):
                                 is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
                                 and _ASTACK_MW_NS["AsyncExitStack"]
                                 is _DEFAULT_ASYNC_EXIT_STACK
+                                and (
+                                    _STARLETTE_EXC_MW_NS["Request"]
+                                    is _DEFAULT_STARLETTE_REQUEST
+                                    if scope_type == "http"
+                                    else _STARLETTE_EXC_MW_NS["WebSocket"]
+                                    is _DEFAULT_STARLETTE_WEBSOCKET
+                                )
                             )
                         except KeyError:
                             can_fast_ns = False
@@ -1792,6 +2196,55 @@ class FastAPI(Starlette):
                                     server_error_mw=server_error_mw,
                                 )
                             return
+                elif (
+                    is_http_or_ws
+                    and (fast_user_mw := self._fast_user_mw) is not None
+                    and MAX_BODY_SIZE_SCOPE_KEY not in scope
+                ):
+                    (
+                        server_error_mw,
+                        exc_telem_mw,
+                        body_limit_mw,
+                        target,
+                    ) = fast_user_mw
+                    if (
+                        server_error_mw is middleware_stack
+                        and server_error_mw.app is exc_telem_mw
+                        and exc_telem_mw.app is body_limit_mw
+                        and body_limit_mw.app is target
+                        and _DEFAULT_SERVER_ERROR_MW.__call__
+                        is _DEFAULT_SERVER_ERROR_MW_CALL
+                        and _DEFAULT_EXC_TELEMETRY_MW.__call__
+                        is _DEFAULT_EXC_TELEMETRY_MW_CALL
+                        and _DEFAULT_BODY_LIMIT_MW.__call__
+                        is _DEFAULT_BODY_LIMIT_MW_CALL
+                    ):
+                        if scope_type == "http":
+                            if _CAN_MARK_COROUTINE_CALLABLE:
+                                sender = _StartedSend(send)
+                                try:
+                                    await target(scope, receive, sender)
+                                except Exception as exc:
+                                    await _handle_server_error_exception(
+                                        exc,
+                                        scope=scope,
+                                        scope_type=scope_type,
+                                        receive=receive,
+                                        send=send,
+                                        started=sender.started,
+                                        server_error_mw=server_error_mw,
+                                    )
+                            else:
+                                await _call_user_mw_with_coro_send(
+                                    target, scope, receive, send, server_error_mw
+                                )
+                        else:
+                            try:
+                                await target(scope, receive, send)
+                            except Exception as exc:
+                                _telemetry_asgi._exception(scope=scope, exc=exc)
+                                raise
+                        return
                 await middleware_stack(scope, receive, send)
                 return
             await super().__call__(scope, receive, send)

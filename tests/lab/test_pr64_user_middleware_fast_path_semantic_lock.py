@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import cProfile
+import gc
+import pstats
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
@@ -687,3 +691,276 @@ def test_pr64_introspection_monkeypatch_body_limit_ws_and_cancellation_parity(
 
     # Ensure fastapi.applications.Middleware reference is untouched
     assert fastapi_apps.Middleware is not None
+
+
+def test_pr64_structural_zero_cellvars_cprofile_and_dynamic_app_gc_lock() -> None:
+    # 1. Bytecode zero-cellvars lock on hot ASGI entrypoints
+    assert fastapi_apps.FastAPI.__call__.__code__.co_cellvars == ()
+    assert fastapi_apps._FastExceptionMiddleware.__call__.__code__.co_cellvars == ()
+
+    # 2. Deterministic cProfile lock proving outer 3 + inner 2 + APIRouter.app + AsyncExitStack are bypassed
+    app = FastAPI()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["https://cors.example"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health")
+    async def health() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/items/{item_id}")
+    async def get_item(item_id: int) -> dict[str, int]:
+        return {"item_id": item_id}
+
+    @app.get("/orgs/{org}/items/{item_id}")
+    async def get_org_item(org: str, item_id: int) -> dict[str, Any]:
+        return {"org": org, "item_id": item_id}
+
+    origin_hdrs = [(b"origin", b"https://cors.example")]
+
+    async def _run_batch(
+        paths: list[str], count: int
+    ) -> dict[tuple[str, int, str], int]:
+        for p in paths:
+            st, hdrs, _ = await _raw_asgi_http(app, "GET", p, headers=origin_hdrs)
+            assert st == (404 if p == "/missing/path" else 200)
+            assert (
+                dict(hdrs).get(b"access-control-allow-origin")
+                == b"https://cors.example"
+            )
+
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(count):
+            for p in paths:
+                await _raw_asgi_http(app, "GET", p, headers=origin_hdrs)
+        pr.disable()
+        ps: Any = pstats.Stats(pr)
+        return {k: v[0] for k, v in ps.stats.items()}
+
+    import contextlib
+
+    import fastapi._body_limit as body_limit_mod
+    import fastapi.routing as fastapi_routing
+    import starlette._exception_handler as starlette_exc_handler
+    import starlette.requests as starlette_requests
+
+    forbidden_code_objs: dict[str, Any] = {
+        "ServerErrorMiddleware.__call__": ServerErrorMiddleware.__call__.__code__,
+        "ExceptionTelemetryMiddleware.__call__": ExceptionTelemetryMiddleware.__call__.__code__,
+        "AppBodyLimitMiddleware.__call__": body_limit_mod.AppBodyLimitMiddleware.__call__.__code__,
+        "ExceptionMiddleware.__call__": ExceptionMiddleware.__call__.__code__,
+        "wrap_app_handling_exceptions": starlette_exc_handler.wrap_app_handling_exceptions.__code__,
+        "AsyncExitStackMiddleware.__call__": AsyncExitStackMiddleware.__call__.__code__,
+        "AsyncExitStack.__init__": contextlib.AsyncExitStack.__init__.__code__,
+        "APIRouter.app": fastapi_routing.APIRouter.app.__code__,
+        "_FusedAPIRouteApp.__call__": fastapi_routing._FusedAPIRouteApp.__call__.__code__,
+    }
+
+    happy_paths = ["/health", "/items/42", "/orgs/acme/items/42"]
+    happy_counts = asyncio.run(_run_batch(happy_paths, 10))
+    for label, code in forbidden_code_objs.items():
+        key = (code.co_filename, code.co_firstlineno, code.co_name)
+        assert happy_counts.get(key, 0) == 0, (
+            f"Unexpected call to {label}: {happy_counts.get(key)}"
+        )
+    req_init_code = starlette_requests.HTTPConnection.__init__.__code__
+    req_key = (
+        req_init_code.co_filename,
+        req_init_code.co_firstlineno,
+        req_init_code.co_name,
+    )
+    assert happy_counts.get(req_key, 0) == 0, (
+        "Unexpected Request/HTTPConnection allocation on happy path"
+    )
+
+    fast_exc_code = fastapi_apps._FastExceptionMiddleware.__call__.__code__
+    fast_exc_key = (
+        fast_exc_code.co_filename,
+        fast_exc_code.co_firstlineno,
+        fast_exc_code.co_name,
+    )
+    assert happy_counts.get(fast_exc_key, 0) == 30
+
+    err_counts = asyncio.run(_run_batch(["/missing/path"], 10))
+    for label, code in forbidden_code_objs.items():
+        key = (code.co_filename, code.co_firstlineno, code.co_name)
+        assert err_counts.get(key, 0) == 0, (
+            f"Unexpected 404 call to {label}: {err_counts.get(key)}"
+        )
+    assert err_counts.get(fast_exc_key, 0) == 10
+
+    # 3. Dynamic-app GC lock: 20 short-lived FastAPI + CORSMiddleware apps collect cleanly
+    app_refs: list[weakref.ref[FastAPI]] = []
+    exc_refs: list[weakref.ref[Any]] = []
+
+    async def _exercise_dynamic_apps() -> None:
+        for idx in range(20):
+            dyn = FastAPI()
+            dyn.add_middleware(
+                CORSMiddleware,
+                allow_origins=["https://gc.example"],
+                allow_methods=["*"],
+            )
+
+            @dyn.get(f"/dyn/{idx}")
+            async def _dyn_ep(i: int = idx) -> dict[str, int]:
+                return {"i": i}
+
+            st1, _, _ = await _raw_asgi_http(
+                dyn, "GET", f"/dyn/{idx}", headers=[(b"origin", b"https://gc.example")]
+            )
+            assert st1 == 200
+            st2, _, _ = await _raw_asgi_http(
+                dyn, "GET", "/nope", headers=[(b"origin", b"https://gc.example")]
+            )
+            assert st2 == 404
+            app_refs.append(weakref.ref(dyn))
+            mw_stack: Any = dyn.middleware_stack
+            exc_refs.append(weakref.ref(mw_stack.app.app.app.app))
+
+    asyncio.run(_exercise_dynamic_apps())
+    gc.collect()
+    alive_apps = sum(1 for r in app_refs if r() is not None)
+    alive_excs = sum(1 for r in exc_refs if r() is not None)
+    assert alive_apps == 0, f"{alive_apps}/20 dynamic FastAPI apps leaked"
+    assert alive_excs == 0, f"{alive_excs}/20 _FastExceptionMiddleware instances leaked"
+
+
+def test_pr64_send_introspection_request_patch_and_prebuild_exc_mw_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+
+    import starlette.middleware.exceptions as exc_mw_mod
+    from starlette._utils import is_async_callable
+    from starlette.requests import HTTPConnection
+
+    # 1. User ASGI middleware inspecting send with inspect.iscoroutinefunction & is_async_callable
+    send_checks: dict[str, bool] = {}
+
+    class _InspectSendMW:
+        def __init__(self, app: ASGIApp) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "http":
+                send_checks["inspect_coro"] = inspect.iscoroutinefunction(send)
+                send_checks["starlette_async"] = is_async_callable(send)
+            await self.app(scope, receive, send)
+
+    app_send = FastAPI()
+    app_send.add_middleware(_InspectSendMW)
+
+    @app_send.get("/ok")
+    async def _send_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    assert TestClient(app_send).get("/ok").status_code == 200
+    assert send_checks == {"inspect_coro": True, "starlette_async": True}
+
+    # Python 3.11 fallback path (_call_user_mw_with_coro_send) also passes real coroutine function
+    send_checks.clear()
+    monkeypatch.setattr(fastapi_apps, "_CAN_MARK_COROUTINE_CALLABLE", False)
+    assert TestClient(app_send).get("/ok").status_code == 200
+    assert send_checks == {"inspect_coro": True, "starlette_async": True}
+    monkeypatch.undo()
+
+    # 2. Monkeypatching starlette.middleware.exceptions.Request & Request.__init__ / HTTPConnection.__init__
+    app_req = FastAPI()
+    app_req.add_middleware(
+        CORSMiddleware, allow_origins=["https://a.example"], allow_methods=["*"]
+    )
+
+    @app_req.get("/ok")
+    async def _req_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    c_req = TestClient(app_req, raise_server_exceptions=True)
+    assert c_req.get("/ok", headers={"origin": "https://a.example"}).status_code == 200
+
+    seen_req_paths: list[str] = []
+
+    class _TrackingRequest(Request):
+        def __init__(self, scope: Scope, *args: Any, **kwargs: Any) -> None:
+            seen_req_paths.append(scope["path"])
+            super().__init__(scope, *args, **kwargs)
+
+    monkeypatch.setattr(exc_mw_mod, "Request", _TrackingRequest)
+    assert c_req.get("/ok", headers={"origin": "https://a.example"}).status_code == 200
+    assert seen_req_paths == ["/ok"]
+    monkeypatch.undo()
+
+    init_hits = 0
+    orig_req_init = Request.__init__
+
+    def _spy_req_init(self: Request, scope: Scope, *args: Any, **kwargs: Any) -> None:
+        nonlocal init_hits
+        init_hits += 1
+        orig_req_init(self, scope, *args, **kwargs)
+
+    monkeypatch.setattr(Request, "__init__", _spy_req_init)
+    assert c_req.get("/ok", headers={"origin": "https://a.example"}).status_code == 200
+    assert init_hits == 2
+    monkeypatch.undo()
+
+    conn_hits = 0
+    orig_conn_init = HTTPConnection.__init__
+
+    def _spy_conn_init(
+        self: HTTPConnection, scope: Scope, receive: Receive | None = None
+    ) -> None:
+        nonlocal conn_hits
+        conn_hits += 1
+        orig_conn_init(self, scope, receive)
+
+    monkeypatch.setattr(HTTPConnection, "__init__", _spy_conn_init)
+    assert c_req.get("/ok", headers={"origin": "https://a.example"}).status_code == 200
+    assert conn_hits >= 1
+    monkeypatch.undo()
+
+    # Deleting starlette.middleware.exceptions.Request raises NameError just like upstream
+    monkeypatch.delattr(exc_mw_mod, "Request")
+    with pytest.raises(NameError, match="Request"):
+        c_req.get("/ok", headers={"origin": "https://a.example"})
+    monkeypatch.undo()
+
+    # Same Request monkeypatch check on middleware-free app
+    app_nomw = FastAPI()
+
+    @app_nomw.get("/ok")
+    async def _nomw_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    seen_req_paths.clear()
+    monkeypatch.setattr(exc_mw_mod, "Request", _TrackingRequest)
+    assert TestClient(app_nomw).get("/ok").status_code == 200
+    assert seen_req_paths == ["/ok"]
+    monkeypatch.undo()
+
+    # 3. Pre-build monkeypatch of ExceptionMiddleware.__call__ must preserve exact type(self) is ExceptionMiddleware
+    seen_types: list[type[Any]] = []
+    orig_em_call = ExceptionMiddleware.__call__
+
+    async def _prebuild_spy_em(
+        self: ExceptionMiddleware, scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        seen_types.append(type(self))
+        await orig_em_call(self, scope, receive, send)
+
+    monkeypatch.setattr(ExceptionMiddleware, "__call__", _prebuild_spy_em)
+    app_pre = FastAPI()
+    app_pre.add_middleware(
+        CORSMiddleware, allow_origins=["https://a.example"], allow_methods=["*"]
+    )
+
+    @app_pre.get("/ok")
+    async def _pre_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    assert TestClient(app_pre).get("/ok").status_code == 200
+    assert seen_types == [ExceptionMiddleware]
+    monkeypatch.undo()
