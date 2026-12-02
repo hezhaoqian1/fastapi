@@ -19201,6 +19201,15 @@ class APIRouter(routing.Router):
                     ):
                         guards_valid = False
                         break
+            if guards_valid and state.starlette_ws_route_guards:
+                for ws_route, built_ws_regex in state.starlette_ws_route_guards:
+                    if (
+                        ws_route.path_regex is not built_ws_regex
+                        or "matches" in ws_route.__dict__
+                        or "handle" in ws_route.__dict__
+                    ):
+                        guards_valid = False
+                        break
             if guards_valid and state.http_skipped_ws_dicts:
                 for ws_d in state.http_skipped_ws_dicts:
                     if "matches" in ws_d:
@@ -19443,6 +19452,7 @@ class APIRouter(routing.Router):
                 return None
             for ws_d in state.http_skipped_ws_dicts:
                 if "matches" in ws_d:
+                    self._get_app_dispatch_state(routes)
                     return None
         if "path" not in scope or "method" not in scope:
             return None
