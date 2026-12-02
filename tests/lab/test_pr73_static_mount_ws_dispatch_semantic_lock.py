@@ -1,11 +1,20 @@
 import asyncio
+import cProfile
+import gc
 import json
+import pstats
 import re
-from typing import Any
+import subprocess
+import sys
+import tracemalloc
+import weakref
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI, WebSocket
+from fastapi import routing as fastapi_routing
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.telemetry._api import _route_selected as _orig_route_selected
 from fastapi.testclient import TestClient
 from starlette import routing as starlette_routing
 from starlette._utils import get_route_path as _orig_get_route_path
@@ -400,3 +409,254 @@ def test_pr73_static_mount_ws_monkeypatches_and_live_mutations(
     finally:
         mount_route.__dict__.pop("handle", None)
     assert inst_h_hits == 1
+
+
+def test_pr73_structural_profile_telemetry_zero_cellvars_preimport_and_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Zero-cellvars & local-slot hygiene locks
+    for fn_obj in (
+        fastapi_routing.APIRouter._resolve_direct_ws,
+        fastapi_routing.APIRouter._resolve_direct_mount_ws,
+    ):
+        assert fn_obj.__code__.co_cellvars == ()
+    assert fastapi_routing.APIRouter._resolve_direct_ws.__code__.co_nlocals <= 45
+    assert fastapi_routing.APIRouter._resolve_direct_mount_ws.__code__.co_nlocals <= 30
+
+    # 2. Mount-free WS app keeps empty direct_static_mounts_ws
+    ctrl = FastAPI()
+
+    @ctrl.websocket("/ws/ping")
+    async def ctrl_ws(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    ctrl_st = ctrl.router._get_app_dispatch_state(ctrl.router.routes)
+    assert ctrl_st is not None
+    assert ctrl_st.direct_static_mounts_ws == {}
+
+    # 3. Parent app with ONLY mounted WS sub-apps (no top-level WS routes) + HTTP routes
+    app = FastAPI()
+    sub = FastAPI()
+
+    @sub.websocket("/chat")
+    async def sub_chat(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.send_text("ok")
+        await websocket.close()
+
+    @sub.websocket("/rooms/{room_id}")
+    async def sub_room(websocket: WebSocket, room_id: str) -> None:
+        await websocket.accept()
+        await websocket.send_text(room_id)
+        await websocket.close()
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"ok": "1"}
+
+    app.mount("/sub", sub)
+
+    seen_pp: list[dict[str, Any]] = []
+    record_pp = False
+
+    async def raw_ws(scope: Scope, receive: Receive, send: Send) -> None:
+        if record_pp:
+            seen_pp.append(dict(scope.get("path_params", {})))
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close"})
+
+    app.mount("/rawws", raw_ws)
+
+    st = app.router._get_app_dispatch_state(app.router.routes)
+    assert st is not None
+    assert set(st.direct_static_mounts_ws.keys()) == {"sub", "rawws"}
+
+    # 4. cProfile lock: 0 calls to Mount.matches, Mount.handle, PathConvertor.convert, get_route_path, _app_after_direct_miss
+    async def _exercise_profile() -> None:
+        for path in ("/sub/chat", "/sub/rooms/7", "/rawws/hi"):
+            for _ in range(5):
+                msgs = await _raw_asgi_ws(app, path)
+                assert msgs[0]["type"] == "websocket.accept"
+        pr = cProfile.Profile()
+        pr.enable()
+        for path in ("/sub/chat", "/sub/rooms/7", "/rawws/hi"):
+            for _ in range(30):
+                msgs = await _raw_asgi_ws(app, path)
+                assert msgs[0]["type"] == "websocket.accept"
+        pr.disable()
+        stats: dict[Any, Any] = cast(Any, pstats.Stats(pr)).stats
+        called = {(k[0].replace("\\", "/").lower(), k[2]) for k in stats.keys()}
+        for bad_file_part, bad_fn in (
+            ("starlette/routing.py", "matches"),
+            ("starlette/routing.py", "handle"),
+            ("starlette/convertors.py", "convert"),
+            ("starlette/_utils.py", "get_route_path"),
+            ("fastapi/routing.py", "_app_after_direct_miss"),
+        ):
+            assert not any(
+                bad_file_part in fname and fn == bad_fn for fname, fn in called
+            ), f"Unexpected call to {bad_file_part}:{bad_fn} on direct WS mount"
+
+    asyncio.run(_exercise_profile())
+
+    # 5. Telemetry mount=True, outer path_params copied (not aliased), explicit path_params=None raises TypeError
+    tel_events: list[tuple[str | None, bool]] = []
+
+    def spy_tel(*, scope: Scope, path: str | None, mount: bool = False) -> None:
+        tel_events.append((path, mount))
+        _orig_route_selected(scope=scope, path=path, mount=mount)
+
+    outer_pp = {"outer": "1"}
+    record_pp = True
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(fastapi_routing, "_route_selected", spy_tel)
+            seen_pp.clear()
+            msgs_tel = asyncio.run(
+                _raw_asgi_ws(
+                    app,
+                    "/rawws/check",
+                    extra_scope={
+                        "path_params": outer_pp,
+                        "fastapi.telemetry": object(),
+                    },
+                )
+            )
+    finally:
+        record_pp = False
+    assert msgs_tel[0]["type"] == "websocket.accept"
+    assert tel_events == [("/rawws/{path}", True)]
+    assert seen_pp == [{"outer": "1"}]
+
+    with pytest.raises(TypeError):
+        asyncio.run(
+            _raw_asgi_ws(app, "/rawws/nullpp", extra_scope={"path_params": None})
+        )
+
+    # 6. Earlier HTTP route __dict__["matches"] mutation observed on WS mount path
+    health_route = next(
+        r for r in app.router.routes if getattr(r, "path", None) == "/health"
+    )
+    h_ws_hits = 0
+    orig_h_matches = health_route.matches
+
+    def spy_h_m(scope: Scope) -> tuple[Match, Scope]:
+        nonlocal h_ws_hits
+        h_ws_hits += 1
+        return orig_h_matches(scope)
+
+    health_route.__dict__["matches"] = spy_h_m
+    try:
+        assert asyncio.run(_raw_asgi_ws(app, "/sub/chat"))[0]["type"] == (
+            "websocket.accept"
+        )
+    finally:
+        health_route.__dict__.pop("matches", None)
+    assert h_ws_hits == 1
+
+    # 7. Pre-import wrap probe for WS Mount
+    probe_code = """
+import starlette.routing as sr
+hits = {"mm": 0, "mh": 0}
+_orig_mm = sr.Mount.matches
+_orig_mh = sr.Mount.handle
+def w_mm(self, scope):
+    hits["mm"] += 1
+    return _orig_mm(self, scope)
+async def w_mh(self, scope, receive, send):
+    hits["mh"] += 1
+    return await _orig_mh(self, scope, receive, send)
+sr.Mount.matches = w_mm
+sr.Mount.handle = w_mh
+
+import asyncio
+from fastapi import FastAPI, WebSocket
+from fastapi import routing as fr
+assert fr._CAN_FAST_STATIC_MOUNT is False
+app = FastAPI()
+sub = FastAPI()
+@sub.websocket("/chat")
+async def c(ws: WebSocket):
+    await ws.accept()
+    await ws.close()
+app.mount("/sub", sub)
+async def go():
+    scope = {
+        "type": "websocket", "asgi": {"version": "3.0"}, "scheme": "ws",
+        "path": "/sub/chat", "raw_path": b"/sub/chat", "query_string": b"",
+        "root_path": "", "headers": [], "subprotocols": [],
+        "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+    }
+    sent = []
+    async def recv(): return {"type": "websocket.connect"}
+    async def send(m): sent.append(m["type"])
+    await app(scope, recv, send)
+    assert sent[0] == "websocket.accept"
+asyncio.run(go())
+assert hits["mm"] >= 1 and hits["mh"] >= 1, hits
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Pre-import WS mount probe failed:\n{proc.stdout}\n{proc.stderr}"
+    )
+
+    # 8. Dynamic App GC (0/20) & steady-state gc.disable() <= 0 B FastAPI net
+    refs: list[weakref.ref[FastAPI]] = []
+    for _ in range(20):
+        dp = FastAPI()
+        ds = FastAPI()
+
+        @ds.websocket("/w")
+        async def _dw(ws: WebSocket) -> None:
+            await ws.accept()
+            await ws.close()
+
+        dp.mount("/m", ds)
+        assert asyncio.run(_raw_asgi_ws(dp, "/m/w"))[0]["type"] == "websocket.accept"
+        refs.append(weakref.ref(dp))
+        del dp, ds
+    gc.collect()
+    assert sum(1 for r in refs if r() is not None) == 0
+
+    async def _check_steady_zero_bytes() -> tuple[int, int]:
+        for _ in range(20):
+            await _raw_asgi_ws(app, "/sub/chat")
+            await _raw_asgi_ws(app, "/rawws/hi")
+        gc.collect()
+        gc.disable()
+        try:
+            tracemalloc.start()
+            for _ in range(100):
+                await _raw_asgi_ws(app, "/sub/chat")
+                await _raw_asgi_ws(app, "/rawws/hi")
+            snap1 = tracemalloc.take_snapshot()
+            for _ in range(200):
+                await _raw_asgi_ws(app, "/sub/chat")
+                await _raw_asgi_ws(app, "/rawws/hi")
+            snap2 = tracemalloc.take_snapshot()
+            for _ in range(400):
+                await _raw_asgi_ws(app, "/sub/chat")
+                await _raw_asgi_ws(app, "/rawws/hi")
+            snap3 = tracemalloc.take_snapshot()
+            tracemalloc.stop()
+
+            def _net(a: tracemalloc.Snapshot, b: tracemalloc.Snapshot) -> int:
+                return sum(
+                    d.size_diff
+                    for d in b.compare_to(a, "filename")
+                    if "/fastapi/fastapi/"
+                    in d.traceback[0].filename.replace("\\", "/").lower()
+                )
+
+            return _net(snap1, snap2), _net(snap2, snap3)
+        finally:
+            gc.enable()
+
+    net_200, net_400 = asyncio.run(_check_steady_zero_bytes())
+    assert net_200 <= 256 and net_400 <= 256

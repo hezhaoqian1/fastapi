@@ -16955,6 +16955,7 @@ class _AppDispatchState:
     direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry]
     direct_multi_param_trie: dict[int, _MultiParamTrieNode]
     direct_static_mounts: dict[str, tuple[_DirectMountEntry, ...]]
+    direct_static_mounts_ws: dict[str, tuple[_DirectMountEntry, ...]]
     direct_static_ws: dict[str, _DirectStaticWsEntry]
     direct_single_param_ws: dict[str, _DirectSingleParamWsEntry]
     direct_multi_param_ws_trie: dict[int, _MultiParamWsTrieNode]
@@ -17291,6 +17292,8 @@ def _build_app_dispatch_state(
     ws_mp_trie_roots_mut: dict[int, list[Any]] = {}
     ws_prior_dynamic: list[tuple[re.Pattern[str], str]] = []
     ws_prior_opaque: list[str] = []
+    ws_mount_prior_blockers: list[str] = []
+    direct_static_mounts_ws_mut: dict[str, list[_DirectMountEntry]] = {}
     ws_mp_prior_fixed: dict[int, list[tuple[str | None, ...]]] = {}
     ws_seen_route_dicts: list[dict[str, Any]] = []
     ws_last_indexed_dict_count = 0
@@ -17481,6 +17484,7 @@ def _build_app_dispatch_state(
                                     ws_struct
                                 )
                             ws_prior_dynamic.append((eff_ws_regex, ws_path_or_pref))
+                            ws_mount_prior_blockers.append(ws_path_or_pref)
                 for is_static, path_or_prefix, flat_entry in flat_items:
                     idx = next_idx
                     next_idx += 1
@@ -17629,6 +17633,7 @@ def _build_app_dispatch_state(
                                 ws_struct
                             )
                         ws_prior_dynamic.append((ws_regex, ws_dyn_prefix))
+                        ws_mount_prior_blockers.append(ws_dyn_prefix)
                 if _CAN_FAST_SKIP_WS_FOR_HTTP and "matches" not in ws_route.__dict__:
                     has_skipped_ws_routes = True
                     http_skipped_ws_dicts.append(ws_route.__dict__)
@@ -17665,6 +17670,32 @@ def _build_app_dispatch_state(
                     ws_seen_route_dicts.append(mount_route.__dict__)
                     ws_prior_dynamic.append((m_regex, m_prefix))
                     ws_prior_opaque.append(m_prefix)
+                    if not ws_opaque_barrier:
+                        ws_mount_shadowed = False
+                        for ws_blocker_pref in ws_mount_prior_blockers:
+                            if (
+                                not ws_blocker_pref
+                                or m_prefix.startswith(ws_blocker_pref)
+                                or ws_blocker_pref.startswith(m_prefix)
+                            ):
+                                ws_mount_shadowed = True
+                                break
+                        if ws_mount_shadowed:
+                            ws_mount_prior_blockers.append(m_prefix)
+                        else:
+                            ws_m_s2 = m_prefix.find("/", 1)
+                            direct_static_mounts_ws_mut.setdefault(
+                                m_prefix[1:ws_m_s2], []
+                            ).append(
+                                (
+                                    mount_route,
+                                    m_path,
+                                    m_prefix,
+                                    m_regex,
+                                    m_path_conv,
+                                )
+                            )
+                            ws_last_indexed_dict_count = len(ws_seen_route_dicts)
                     non_http_candidates.append(route)
                     idx = next_idx
                     next_idx += 1
@@ -18008,6 +18039,11 @@ def _build_app_dispatch_state(
         if direct_static_mounts_mut
         else {}
     )
+    direct_static_mounts_ws: dict[str, tuple[_DirectMountEntry, ...]] = (
+        {seg: tuple(entries) for seg, entries in direct_static_mounts_ws_mut.items()}
+        if direct_static_mounts_ws_mut
+        else {}
+    )
 
     compacted_dynamic = (
         _compact_flattened_dynamic_candidates(dynamic_candidates)
@@ -18090,6 +18126,7 @@ def _build_app_dispatch_state(
         direct_single_param_http=direct_single_param_http,
         direct_multi_param_trie=direct_multi_param_trie,
         direct_static_mounts=direct_static_mounts,
+        direct_static_mounts_ws=direct_static_mounts_ws,
         direct_static_ws=direct_static_ws,
         direct_single_param_ws=direct_single_param_ws,
         direct_multi_param_ws_trie=direct_multi_param_ws_trie,
@@ -19574,6 +19611,7 @@ class APIRouter(routing.Router):
             not state.direct_static_ws
             and not state.direct_single_param_ws
             and not state.direct_multi_param_ws_trie
+            and not state.direct_static_mounts_ws
         ):
             return None
         if state.has_flattened_included and not (
@@ -19590,12 +19628,22 @@ class APIRouter(routing.Router):
             return None
         if "path" not in scope:
             return None
-        if (
-            _CAN_FAST_GET_ROUTE_PATH
-            and get_route_path is _DEFAULT_GET_ROUTE_PATH
-            and not ("root_path" in scope and scope["root_path"])
-        ):
+        if _CAN_FAST_GET_ROUTE_PATH and get_route_path is _DEFAULT_GET_ROUTE_PATH:
             route_path: str = scope["path"]
+            if "root_path" in scope:
+                ws_root_path = scope["root_path"]
+                if ws_root_path:
+                    if type(ws_root_path) is str and type(route_path) is str:
+                        if route_path.startswith(ws_root_path):
+                            ws_rp_len = len(ws_root_path)
+                            if len(route_path) == ws_rp_len:
+                                route_path = ""
+                            elif route_path[ws_rp_len] == "/":
+                                route_path = route_path[ws_rp_len:]
+                    else:
+                        if "router" not in scope:
+                            scope["router"] = self
+                        route_path = get_route_path(scope)
         else:
             if "router" not in scope:
                 scope["router"] = self
@@ -19642,7 +19690,23 @@ class APIRouter(routing.Router):
                 and _DEFAULT_STRING_CONVERTOR.convert
                 is _DEFAULT_STRING_CONVERTOR_CONVERT
             ):
-                return self._resolve_direct_multi_param_ws(state, scope, route_path)
+                mp_ws_app = self._resolve_direct_multi_param_ws(
+                    state, scope, route_path
+                )
+                if mp_ws_app is not None:
+                    return mp_ws_app
+            if (
+                state.direct_static_mounts_ws
+                and route_path.startswith("/")
+                and "\n" not in route_path
+            ):
+                m_s2 = route_path.find("/", 1)
+                if m_s2 > 1:
+                    m_entries = state.direct_static_mounts_ws.get(route_path[1:m_s2])
+                    if m_entries is not None:
+                        return self._resolve_direct_mount_ws(
+                            state, scope, route_path, m_entries
+                        )
             return None
 
         for r_d in state.ws_prior_route_dicts:
@@ -19734,6 +19798,62 @@ class APIRouter(routing.Router):
                 mount=False,
             )
         return ws_target.app
+
+    def _resolve_direct_mount_ws(
+        self,
+        state: _AppDispatchState,
+        scope: Scope,
+        route_path: str,
+        entries: tuple[_DirectMountEntry, ...],
+    ) -> ASGIApp | None:
+        if (
+            not _CAN_FAST_STATIC_MOUNT
+            or routing.Mount.handle is not _DEFAULT_STARLETTE_MOUNT_HANDLE
+            or _DEFAULT_PATH_CONVERTOR.convert is not _DEFAULT_PATH_CONVERTOR_CONVERT
+        ):
+            return None
+        for r_d in state.ws_prior_route_dicts:
+            if "matches" in r_d:
+                return None
+        for m_route, m_path, m_prefix, m_built_rx, m_path_conv in entries:
+            if not route_path.startswith(m_prefix):
+                continue
+            if (
+                type(m_route) is not routing.Mount
+                or "matches" in m_route.__dict__
+                or "handle" in m_route.__dict__
+                or m_route.path_regex is not m_built_rx
+                or type(m_convs := m_route.param_convertors) is not dict
+                or len(m_convs) != 1
+                or m_convs.get("path") is not m_path_conv
+                or "convert" in m_path_conv.__dict__
+            ):
+                return None
+            root_path = scope["root_path"] if "root_path" in scope else ""
+            if type(root_path) is not str:
+                return None
+            if "path_params" in scope:
+                existing_params: Any = scope["path_params"]
+                if type(existing_params) is not dict:
+                    return None
+            else:
+                existing_params = None
+            m_app = m_route.app
+            if "router" not in scope:
+                scope["router"] = self
+            scope["path_params"] = dict(existing_params) if existing_params else {}
+            if "app_root_path" not in scope:
+                scope["app_root_path"] = root_path
+            scope["root_path"] = root_path + m_path
+            scope["endpoint"] = m_app
+            if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+                _route_selected(
+                    scope=scope,
+                    path=getattr(m_route, "path_format", None),
+                    mount=True,
+                )
+            return m_app
+        return None
 
     def _resolve_direct_multi_param_ws(
         self,
