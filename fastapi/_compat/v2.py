@@ -7,7 +7,7 @@ import warnings
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
-from dataclasses import dataclass, is_dataclass
+from dataclasses import InitVar, dataclass, is_dataclass
 from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
 from datetime import date, datetime, time, timedelta
@@ -50,6 +50,7 @@ from pydantic import (
 from pydantic import PydanticSchemaGenerationError as PydanticSchemaGenerationError
 from pydantic import PydanticUndefinedAnnotation as PydanticUndefinedAnnotation
 from pydantic import ValidationError as ValidationError
+from pydantic import fields as _pydantic_fields
 from pydantic import json_schema as _pydantic_json_schema
 from pydantic._internal import _typing_extra as _pydantic_typing_extra
 from pydantic._internal._schema_generation_shared import (  # type: ignore[attr-defined]
@@ -428,6 +429,58 @@ def asdict(field_info: FieldInfo) -> dict[str, Any]:
     }
 
 
+_DEFAULT_ASDICT: Any = asdict
+_DEFAULT_COPY: Any = copy
+_HAS_EXCLUDE_IF_SLOT: bool = "exclude_if" in FieldInfo.__slots__
+_HAS_FINAL_SLOT: bool = "_final" in FieldInfo.__slots__
+_PYDANTIC_FIELD_ATTRS: Any = getattr(_pydantic_fields, "_Attrs", None)
+_CAN_FAST_FIELD_INFO_ATTRS: bool = not isinstance(
+    _PYDANTIC_FIELD_ATTRS, dict
+) or frozenset(_PYDANTIC_FIELD_ATTRS) <= frozenset(_Attrs)
+_UNSUPPORTED_FIELD_ATTRIBUTE_WARNING: type[Warning] | None = None
+if shared.PYDANTIC_VERSION_MINOR_TUPLE >= (2, 12):
+    from pydantic.warnings import UnsupportedFieldAttributeWarning
+
+    _UNSUPPORTED_FIELD_ATTRIBUTE_WARNING = UnsupportedFieldAttributeWarning
+
+_ANNOTATED_ALIAS_TYPE: type[Any] = type(Annotated[int, 1])
+_FIELD_INFO_SLOT_DESCRIPTORS: tuple[Any, ...] = tuple(
+    getattr(FieldInfo, slot_name) for slot_name in FieldInfo.__slots__
+)
+_DEFAULT_FIELD_INFO_FROM_ANNOTATION: Any = FieldInfo.from_annotation
+_DEFAULT_FIELD_INFO_CONSTRUCT_FUNC: Any = getattr(
+    getattr(FieldInfo, "_construct", None), "__func__", None
+)
+_FIELD_INFO_VALID_ATTRS_SET_KEYS: frozenset[str] = frozenset(_Attrs) | {"annotation"}
+_MODEL_METACLASS = type(BaseModel)
+_ENUM_METACLASS = type(Enum)
+_PLAIN_ORIGIN_METATYPES: frozenset[type[Any]] = frozenset(
+    {type, _MODEL_METACLASS, _ENUM_METACLASS}
+)
+_FAST_FIELD_INFO_TYPES: frozenset[type[Any]] | None = None
+
+
+def _get_fast_field_info_types() -> frozenset[type[Any]]:
+    global _FAST_FIELD_INFO_TYPES
+    if _FAST_FIELD_INFO_TYPES is None:
+        from fastapi import params
+
+        _FAST_FIELD_INFO_TYPES = frozenset(
+            {
+                FieldInfo,
+                params.Param,
+                params.Path,
+                params.Query,
+                params.Header,
+                params.Cookie,
+                params.Body,
+                params.Form,
+                params.File,
+            }
+        )
+    return _FAST_FIELD_INFO_TYPES
+
+
 _BARE_TYPE_ADAPTER_ATTR = "_fastapi_bare_type_adapter"
 _bare_model_type_adapter_lock = threading.Lock()
 
@@ -549,6 +602,17 @@ def _canonicalize_cacheable_annotation(annotation: Any, depth: int = 0) -> Any:
         if annotation in _CACHEABLE_SCALAR_TYPES:
             return annotation
         return None
+    if ann_type is types.UnionType and depth < _MAX_CACHEABLE_ANNOTATION_DEPTH:
+        union_args = annotation.__args__
+        if len(union_args) == 2:
+            a0, a1 = union_args
+            if (
+                type(a0) is type
+                and a0 in _CACHEABLE_SCALAR_TYPES
+                and type(a1) is type
+                and a1 in _CACHEABLE_SCALAR_TYPES
+            ):
+                return ("union", union_args)
     if type(ann_type) is not type or ann_type not in _CACHEABLE_GENERIC_ALIAS_TYPES:
         return None
     origin = get_origin(annotation)
@@ -821,6 +885,202 @@ def _get_cacheable_base_model(
     return annotation, current_schema
 
 
+def _is_bare_field_info(field_info: FieldInfo) -> bool:
+    undef: Any = Undefined
+    if field_info.default is not undef:
+        return False
+    if (
+        (
+            field_info.default_factory is not None
+            and field_info.default_factory is not undef
+        )
+        or (field_info.title is not None and field_info.title is not undef)
+        or (
+            field_info.field_title_generator is not None
+            and field_info.field_title_generator is not undef
+        )
+        or (field_info.description is not None and field_info.description is not undef)
+        or (field_info.examples is not None and field_info.examples is not undef)
+        or (field_info.exclude is not None and field_info.exclude is not undef)
+        or (
+            _HAS_EXCLUDE_IF_SLOT
+            and field_info.exclude_if is not None
+            and field_info.exclude_if is not undef
+        )
+        or (
+            field_info.discriminator is not None
+            and field_info.discriminator is not undef
+        )
+        or (field_info.deprecated is not None and field_info.deprecated is not undef)
+        or (
+            field_info.json_schema_extra is not None
+            and field_info.json_schema_extra is not undef
+        )
+        or (field_info.frozen is not None and field_info.frozen is not undef)
+        or (
+            field_info.validate_default is not None
+            and field_info.validate_default is not undef
+        )
+        or (field_info.repr is not True and field_info.repr is not undef)
+        or (field_info.init is not None and field_info.init is not undef)
+        or (field_info.init_var is not None and field_info.init_var is not undef)
+        or (field_info.kw_only is not None and field_info.kw_only is not undef)
+    ):
+        return False
+    ap = field_info.alias_priority
+    if ap is not None and ap is not undef and type(ap) is not int:
+        return False
+    alias = field_info.alias
+    if alias is not None and alias is not undef and type(alias) is not str:
+        return False
+    va = field_info.validation_alias
+    if va is not None and va is not undef and type(va) is not str:
+        return False
+    sa = field_info.serialization_alias
+    if sa is not None and sa is not undef and type(sa) is not str:
+        return False
+    return True
+
+
+def _get_cacheable_base_model_from_field_info(
+    *,
+    config: ConfigDict | None,
+    field_info: FieldInfo,
+) -> tuple[type[BaseModel], dict[str, Any]] | None:
+    if config is not None or field_info.metadata:
+        return None
+    annotation: Any = field_info.annotation
+    ann_type = type(annotation)
+    if ann_type is type or ann_type is types.UnionType:
+        return None
+    if (
+        not lenient_issubclass(annotation, BaseModel)
+        or annotation is BaseModel
+        or annotation is RootModel
+    ):
+        return None
+    generic_meta = getattr(annotation, "__pydantic_generic_metadata__", None)
+    if generic_meta and generic_meta.get("parameters"):
+        return None
+    if getattr(annotation, "__pydantic_complete__", False) is not True:
+        return None
+    current_schema = getattr(annotation, "__pydantic_core_schema__", None)
+    if not isinstance(current_schema, dict):
+        return None
+    if not _is_bare_field_info(field_info):
+        return None
+    return annotation, current_schema
+
+
+def _canonicalize_cacheable_default_from_field_info(field_info: FieldInfo) -> Any:
+    undef: Any = Undefined
+    if (
+        (
+            field_info.default_factory is not None
+            and field_info.default_factory is not undef
+        )
+        or (
+            field_info.field_title_generator is not None
+            and field_info.field_title_generator is not undef
+        )
+        or (field_info.examples is not None and field_info.examples is not undef)
+        or (field_info.exclude is not None and field_info.exclude is not undef)
+        or (
+            _HAS_EXCLUDE_IF_SLOT
+            and field_info.exclude_if is not None
+            and field_info.exclude_if is not undef
+        )
+        or (
+            field_info.discriminator is not None
+            and field_info.discriminator is not undef
+        )
+        or (
+            field_info.json_schema_extra is not None
+            and field_info.json_schema_extra is not undef
+        )
+        or (field_info.frozen is not None and field_info.frozen is not undef)
+        or (
+            field_info.validate_default is not None
+            and field_info.validate_default is not undef
+        )
+        or (field_info.repr is not True and field_info.repr is not undef)
+        or (field_info.init is not None and field_info.init is not undef)
+        or (field_info.init_var is not None and field_info.init_var is not undef)
+        or (field_info.kw_only is not None and field_info.kw_only is not undef)
+    ):
+        return None
+    ap = field_info.alias_priority
+    if ap is not None and ap is not undef and type(ap) is not int:
+        return None
+    alias = field_info.alias
+    if alias is not None and alias is not undef and type(alias) is not str:
+        return None
+    va = field_info.validation_alias
+    if va is not None and va is not undef and type(va) is not str:
+        return None
+    sa = field_info.serialization_alias
+    if sa is not None and sa is not undef and type(sa) is not str:
+        return None
+
+    default_val = field_info.default
+    if default_val is undef:
+        default_key: Any = _NO_DEFAULT
+    else:
+        default_key = _canonicalize_cacheable_primitive(default_val)
+        if default_key is None:
+            return None
+
+    desc_val = field_info.description
+    if desc_val is None or desc_val is undef:
+        desc_key: str | None = None
+    elif type(desc_val) is str and len(desc_val) <= _MAX_CACHEABLE_FIELD_STR_LEN:
+        desc_key = desc_val
+    else:
+        return None
+
+    title_val = field_info.title
+    if title_val is None or title_val is undef:
+        title_key: str | None = None
+    elif type(title_val) is str and len(title_val) <= _MAX_CACHEABLE_FIELD_STR_LEN:
+        title_key = title_val
+    else:
+        return None
+
+    dep_val = field_info.deprecated
+    if dep_val is None or dep_val is undef:
+        dep_key: bool | str | None = None
+    elif type(dep_val) is bool:
+        dep_key = dep_val
+    elif type(dep_val) is str and len(dep_val) <= _MAX_CACHEABLE_FIELD_STR_LEN:
+        dep_key = dep_val
+    else:
+        return None
+
+    if desc_key is None and title_key is None and dep_key is None:
+        return default_key
+    return (default_key, desc_key, title_key, dep_key)
+
+
+def _get_scalar_type_adapter_cache_key_from_field_info(
+    *,
+    config: ConfigDict | None,
+    field_info: FieldInfo,
+) -> tuple[Any, Any, tuple[Any, ...], tuple[tuple[str, Any], ...]] | None:
+    canon_annotation = _canonicalize_cacheable_annotation(field_info.annotation)
+    if canon_annotation is None:
+        return None
+    canon_default = _canonicalize_cacheable_default_from_field_info(field_info)
+    if canon_default is None:
+        return None
+    canon_metadata = _canonicalize_cacheable_metadata(field_info.metadata)
+    if canon_metadata is None:
+        return None
+    canon_config = _canonicalize_cacheable_config(config)
+    if canon_config is None:
+        return None
+    return (canon_annotation, canon_default, canon_metadata, canon_config)
+
+
 @dataclass
 class ModelField:
     field_info: FieldInfo
@@ -855,11 +1115,24 @@ class ModelField:
     def __post_init__(self) -> None:
         # TODO: remove after setting the min Pydantic to v2.12.3
         # that adds asdict(), and use self.field_info.asdict() instead
-        field_dict = asdict(self.field_info)
-        cacheable = _get_cacheable_base_model(
-            config=self.config,
-            field_dict=field_dict,
+        field_info = self.field_info
+        use_direct_field_info = (
+            _CAN_FAST_FIELD_INFO_ATTRS
+            and asdict is _DEFAULT_ASDICT
+            and type(field_info) in _get_fast_field_info_types()
         )
+        field_dict: dict[str, Any] | None = None
+        if use_direct_field_info:
+            cacheable = _get_cacheable_base_model_from_field_info(
+                config=self.config,
+                field_info=field_info,
+            )
+        else:
+            field_dict = asdict(field_info)
+            cacheable = _get_cacheable_base_model(
+                config=self.config,
+                field_dict=field_dict,
+            )
         if cacheable is not None:
             model_cls, current_schema = cacheable
             cached = model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
@@ -869,14 +1142,19 @@ class ModelField:
             ):
                 self._type_adapter: TypeAdapter[Any] = cached.adapter
                 return
-        scalar_cache_key = (
-            None
-            if cacheable is not None
-            else _get_scalar_type_adapter_cache_key(
+        if cacheable is not None:
+            scalar_cache_key = None
+        elif use_direct_field_info:
+            scalar_cache_key = _get_scalar_type_adapter_cache_key_from_field_info(
+                config=self.config,
+                field_info=field_info,
+            )
+        else:
+            assert field_dict is not None
+            scalar_cache_key = _get_scalar_type_adapter_cache_key(
                 config=self.config,
                 field_dict=field_dict,
             )
-        )
         if scalar_cache_key is not None:
             with _scalar_type_adapter_lock:
                 cached_scalar = _scalar_type_adapter_cache.get(scalar_cache_key)
@@ -889,15 +1167,18 @@ class ModelField:
             # (e.g. `TypeAdapter(Annotated[int, Field(alias='b')])`). In some cases, we
             # end up building the type adapter from a model field annotation so we
             # need to ignore the warning:
-            if shared.PYDANTIC_VERSION_MINOR_TUPLE >= (2, 12):
-                from pydantic.warnings import UnsupportedFieldAttributeWarning
-
+            if (
+                shared.PYDANTIC_VERSION_MINOR_TUPLE >= (2, 12)
+                and _UNSUPPORTED_FIELD_ATTRIBUTE_WARNING is not None
+            ):
                 warnings.simplefilter(
-                    "ignore", category=UnsupportedFieldAttributeWarning
+                    "ignore", category=_UNSUPPORTED_FIELD_ATTRIBUTE_WARNING
                 )
             if cacheable is not None:
                 self._type_adapter = TypeAdapter(cacheable[0])
             else:
+                if field_dict is None:
+                    field_dict = asdict(field_info)
                 adapter_attrs = {
                     k: v
                     for k, v in field_dict["attributes"].items()
@@ -2233,8 +2514,148 @@ def is_scalar_field(field: ModelField) -> bool:
     ) and not isinstance(field.field_info, params.Body)
 
 
+def _is_plain_annotation_origin(origin: Any) -> bool:
+    if origin is Any:
+        return True
+    orig_type = type(origin)
+    if orig_type in _PLAIN_ORIGIN_METATYPES:
+        return origin is not InitVar
+    if orig_type is types.GenericAlias:
+        ga_origin = origin.__origin__
+        if not isinstance(ga_origin, type) or ga_origin is InitVar:
+            return False
+    elif orig_type is not types.UnionType:
+        return False
+    for arg in origin.__args__:
+        if arg is Any:
+            continue
+        arg_type = type(arg)
+        if arg_type in _PLAIN_ORIGIN_METATYPES:
+            if arg is InitVar:
+                return False
+            continue
+        if arg_type is types.GenericAlias:
+            arg_origin = arg.__origin__
+            if not isinstance(arg_origin, type) or arg_origin is InitVar:
+                return False
+            for sub in arg.__args__:
+                if sub is Any or (
+                    type(sub) in _PLAIN_ORIGIN_METATYPES and sub is not InitVar
+                ):
+                    continue
+                return False
+            continue
+        return False
+    return True
+
+
+def _is_pristine_field_info_for_copy(field_info: FieldInfo) -> bool:
+    if _HAS_FINAL_SLOT and field_info._final:
+        return False
+    attrs_set = field_info._attributes_set
+    n_attrs = len(attrs_set)
+    if n_attrs == 0 or (n_attrs == 1 and "annotation" in attrs_set):
+        return (
+            field_info.default is Undefined
+            and field_info.default_factory is None
+            and field_info.alias is None
+            and field_info.alias_priority is None
+            and field_info.validation_alias is None
+            and field_info.serialization_alias is None
+            and field_info.title is None
+            and field_info.field_title_generator is None
+            and field_info.description is None
+            and field_info.examples is None
+            and field_info.exclude is None
+            and (not _HAS_EXCLUDE_IF_SLOT or field_info.exclude_if is None)
+            and field_info.discriminator is None
+            and field_info.deprecated is None
+            and field_info.json_schema_extra is None
+            and field_info.frozen is None
+            and field_info.validate_default is None
+            and field_info.repr is True
+            and field_info.init is None
+            and field_info.init_var is None
+            and field_info.kw_only is None
+        )
+    for k in attrs_set:
+        if k not in _FIELD_INFO_VALID_ATTRS_SET_KEYS:
+            return False
+    if "default" in attrs_set:
+        dv = attrs_set["default"]
+        if dv is Undefined or dv is Ellipsis or field_info.default is not dv:
+            return False
+    elif field_info.default is not Undefined:
+        return False
+    if field_info.default is not Undefined and field_info.default_factory is not None:
+        return False
+    alias_is_set = (
+        field_info.alias is not None
+        or field_info.validation_alias is not None
+        or field_info.serialization_alias is not None
+    )
+    expected_ap = (attrs_set.get("alias_priority") or 2) if alias_is_set else None
+    if (
+        type(field_info.alias_priority) is not type(expected_ap)
+        or field_info.alias_priority != expected_ap
+    ):
+        return False
+    expected_repr = attrs_set["repr"] if "repr" in attrs_set else True
+    if expected_repr is Undefined or field_info.repr is not expected_repr:
+        return False
+    return (
+        field_info.default_factory is attrs_set.get("default_factory")
+        and field_info.alias is attrs_set.get("alias")
+        and field_info.validation_alias is attrs_set.get("validation_alias")
+        and field_info.serialization_alias is attrs_set.get("serialization_alias")
+        and field_info.title is attrs_set.get("title")
+        and field_info.field_title_generator is attrs_set.get("field_title_generator")
+        and field_info.description is attrs_set.get("description")
+        and field_info.examples is attrs_set.get("examples")
+        and field_info.exclude is attrs_set.get("exclude")
+        and (
+            not _HAS_EXCLUDE_IF_SLOT
+            or field_info.exclude_if is attrs_set.get("exclude_if")
+        )
+        and field_info.discriminator is attrs_set.get("discriminator")
+        and field_info.deprecated is attrs_set.get("deprecated")
+        and field_info.json_schema_extra is attrs_set.get("json_schema_extra")
+        and field_info.frozen is attrs_set.get("frozen")
+        and field_info.validate_default is attrs_set.get("validate_default")
+        and field_info.init is attrs_set.get("init")
+        and field_info.init_var is attrs_set.get("init_var")
+        and field_info.kw_only is attrs_set.get("kw_only")
+    )
+
+
 def copy_field_info(*, field_info: FieldInfo, annotation: Any) -> FieldInfo:
     cls = type(field_info)
+    if (
+        _CAN_FAST_FIELD_INFO_ATTRS
+        and copy is _DEFAULT_COPY
+        and type(annotation) is _ANNOTATED_ALIAS_TYPE
+        and cls in _get_fast_field_info_types()
+        and cls.from_annotation is _DEFAULT_FIELD_INFO_FROM_ANNOTATION
+        and _DEFAULT_FIELD_INFO_CONSTRUCT_FUNC is not None
+        and getattr(FieldInfo._construct, "__func__", None)
+        is _DEFAULT_FIELD_INFO_CONSTRUCT_FUNC
+        and len(annotation.__metadata__) == 1
+        and annotation.__metadata__[0] is field_info
+        and _is_plain_annotation_origin(annotation.__origin__)
+        and _is_pristine_field_info_for_copy(field_info)
+    ):
+        origin = annotation.__origin__
+        new_field_info: FieldInfo = FieldInfo.__new__(cls)
+        for desc in _FIELD_INFO_SLOT_DESCRIPTORS:
+            desc.__set__(new_field_info, desc.__get__(field_info))
+        if cls is not FieldInfo:
+            new_field_info.__dict__.update(field_info.__dict__)
+        new_attrs = field_info._attributes_set.copy()
+        new_attrs["annotation"] = origin
+        new_field_info._attributes_set = new_attrs
+        new_field_info.metadata = list(field_info.metadata)
+        new_field_info.annotation = origin
+        return new_field_info
     merged_field_info = cls.from_annotation(annotation)
     new_field_info = copy(field_info)
     for attr in _Attrs:
@@ -2324,8 +2745,6 @@ _DEFAULT_GET_MODEL_FIELDS: Any = get_model_fields
 _FLAT_MODEL_PRIMITIVE_TYPES: frozenset[type[Any]] = frozenset(
     {int, str, float, bool, bytes, type(None)}
 )
-_MODEL_METACLASS = type(BaseModel)
-_ENUM_METACLASS = type(Enum)
 
 
 def _walk_flat_models_from_type(

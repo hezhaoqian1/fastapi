@@ -86,55 +86,111 @@ class Param(FieldInfo):  # type: ignore[misc]  # ty: ignore[subclass-of-final-cl
         self.example = example
         self.include_in_schema = include_in_schema
         self.openapi_examples = openapi_examples
-        kwargs = {
-            "default": default,
-            "default_factory": default_factory,
-            "alias": alias,
-            "title": title,
-            "description": description,
-            "examples": examples,
-            "gt": gt,
-            "ge": ge,
-            "lt": lt,
-            "le": le,
-            "min_length": min_length,
-            "max_length": max_length,
-            "discriminator": discriminator,
-            "validate_default": validate_default,
-            "union_mode": union_mode,
-            "fail_fast": fail_fast,
-            "multiple_of": multiple_of,
-            "allow_inf_nan": allow_inf_nan,
-            "max_digits": max_digits,
-            "decimal_places": decimal_places,
-        }
         if regex is not None:
             warnings.warn(
                 "`regex` has been deprecated, please use `pattern` instead",
                 category=FastAPIDeprecationWarning,
                 stacklevel=4,
             )
-        kwargs["deprecated"] = deprecated
 
         if serialization_alias in (_Unset, None) and isinstance(alias, str):
             serialization_alias = alias
         if validation_alias in (_Unset, None):
             validation_alias = alias
-        kwargs.update(
-            {
-                "annotation": annotation,
-                "alias_priority": alias_priority,
-                "validation_alias": validation_alias,
-                "serialization_alias": serialization_alias,
-                "strict": strict,
-                "json_schema_extra": json_schema_extra,
-            }
-        )
-        kwargs["pattern"] = pattern or regex
+        pattern_value = pattern or regex
 
-        use_kwargs = {k: v for k, v in kwargs.items() if v is not _Unset}
+        if (
+            default is not _Unset
+            and annotation is not _Unset
+            and default_factory is _Unset
+            and alias is _Unset
+            and alias_priority is _Unset
+            and validation_alias is _Unset
+            and serialization_alias is _Unset
+            and title is _Unset
+            and description is _Unset
+            and gt is None
+            and ge is None
+            and lt is None
+            and le is None
+            and min_length is None
+            and max_length is None
+            and pattern_value is None
+            and discriminator is _Unset
+            and strict is _Unset
+            and validate_default is _Unset
+            and union_mode is _Unset
+            and fail_fast is _Unset
+            and multiple_of is _Unset
+            and allow_inf_nan is _Unset
+            and max_digits is _Unset
+            and decimal_places is _Unset
+            and examples is _Unset
+            and deprecated is _Unset
+            and json_schema_extra is _Unset
+        ):
+            super().__init__(default=default, annotation=annotation)
+            return
 
-        super().__init__(**use_kwargs)  # ty: ignore[invalid-argument-type]
+        use_kwargs: dict[str, Any] = {}
+        if default is not _Unset:
+            use_kwargs["default"] = default
+        if annotation is not _Unset:
+            use_kwargs["annotation"] = annotation
+        if default_factory is not _Unset:
+            use_kwargs["default_factory"] = default_factory
+        if alias is not _Unset:
+            use_kwargs["alias"] = alias
+        if alias_priority is not _Unset:
+            use_kwargs["alias_priority"] = alias_priority
+        if validation_alias is not _Unset:
+            use_kwargs["validation_alias"] = validation_alias
+        if serialization_alias is not _Unset:
+            use_kwargs["serialization_alias"] = serialization_alias
+        if title is not _Unset:
+            use_kwargs["title"] = title
+        if description is not _Unset:
+            use_kwargs["description"] = description
+        if examples is not _Unset:
+            use_kwargs["examples"] = examples
+        if gt is not None:
+            use_kwargs["gt"] = gt
+        if ge is not None:
+            use_kwargs["ge"] = ge
+        if lt is not None:
+            use_kwargs["lt"] = lt
+        if le is not None:
+            use_kwargs["le"] = le
+        if min_length is not None:
+            use_kwargs["min_length"] = min_length
+        if max_length is not None:
+            use_kwargs["max_length"] = max_length
+        if pattern_value is not None:
+            use_kwargs["pattern"] = pattern_value
+        if discriminator is not _Unset:
+            use_kwargs["discriminator"] = discriminator
+        if strict is not _Unset:
+            use_kwargs["strict"] = strict
+        if validate_default is not _Unset:
+            use_kwargs["validate_default"] = validate_default
+        if union_mode is not _Unset:
+            use_kwargs["union_mode"] = union_mode
+        if fail_fast is not _Unset:
+            use_kwargs["fail_fast"] = fail_fast
+        if multiple_of is not _Unset:
+            use_kwargs["multiple_of"] = multiple_of
+        if allow_inf_nan is not _Unset:
+            use_kwargs["allow_inf_nan"] = allow_inf_nan
+        if max_digits is not _Unset:
+            use_kwargs["max_digits"] = max_digits
+        if decimal_places is not _Unset:
+            use_kwargs["decimal_places"] = decimal_places
+        if deprecated is not _Unset:
+            use_kwargs["deprecated"] = deprecated
+        if json_schema_extra is not _Unset:
+            use_kwargs["json_schema_extra"] = json_schema_extra
+
+        super().__init__(**use_kwargs)
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.default})"
@@ -559,54 +615,110 @@ class Body(FieldInfo):  # type: ignore[misc]  # ty: ignore[subclass-of-final-cla
         self.example = example
         self.include_in_schema = include_in_schema
         self.openapi_examples = openapi_examples
-        kwargs = {
-            "default": default,
-            "default_factory": default_factory,
-            "alias": alias,
-            "title": title,
-            "description": description,
-            "examples": examples,
-            "gt": gt,
-            "ge": ge,
-            "lt": lt,
-            "le": le,
-            "min_length": min_length,
-            "max_length": max_length,
-            "discriminator": discriminator,
-            "validate_default": validate_default,
-            "union_mode": union_mode,
-            "fail_fast": fail_fast,
-            "multiple_of": multiple_of,
-            "allow_inf_nan": allow_inf_nan,
-            "max_digits": max_digits,
-            "decimal_places": decimal_places,
-        }
         if regex is not None:
             warnings.warn(
                 "`regex` has been deprecated, please use `pattern` instead",
                 category=FastAPIDeprecationWarning,
                 stacklevel=4,
             )
-        kwargs["deprecated"] = deprecated
         if serialization_alias in (_Unset, None) and isinstance(alias, str):
             serialization_alias = alias
         if validation_alias in (_Unset, None):
             validation_alias = alias
-        kwargs.update(
-            {
-                "annotation": annotation,
-                "alias_priority": alias_priority,
-                "validation_alias": validation_alias,
-                "serialization_alias": serialization_alias,
-                "strict": strict,
-                "json_schema_extra": json_schema_extra,
-            }
-        )
-        kwargs["pattern"] = pattern or regex
+        pattern_value = pattern or regex
 
-        use_kwargs = {k: v for k, v in kwargs.items() if v is not _Unset}
+        if (
+            default is not _Unset
+            and annotation is not _Unset
+            and default_factory is _Unset
+            and alias is _Unset
+            and alias_priority is _Unset
+            and validation_alias is _Unset
+            and serialization_alias is _Unset
+            and title is _Unset
+            and description is _Unset
+            and gt is None
+            and ge is None
+            and lt is None
+            and le is None
+            and min_length is None
+            and max_length is None
+            and pattern_value is None
+            and discriminator is _Unset
+            and strict is _Unset
+            and validate_default is _Unset
+            and union_mode is _Unset
+            and fail_fast is _Unset
+            and multiple_of is _Unset
+            and allow_inf_nan is _Unset
+            and max_digits is _Unset
+            and decimal_places is _Unset
+            and examples is _Unset
+            and deprecated is _Unset
+            and json_schema_extra is _Unset
+        ):
+            super().__init__(default=default, annotation=annotation)
+            return
 
-        super().__init__(**use_kwargs)  # ty: ignore[invalid-argument-type]
+        use_kwargs: dict[str, Any] = {}
+        if default is not _Unset:
+            use_kwargs["default"] = default
+        if annotation is not _Unset:
+            use_kwargs["annotation"] = annotation
+        if default_factory is not _Unset:
+            use_kwargs["default_factory"] = default_factory
+        if alias is not _Unset:
+            use_kwargs["alias"] = alias
+        if alias_priority is not _Unset:
+            use_kwargs["alias_priority"] = alias_priority
+        if validation_alias is not _Unset:
+            use_kwargs["validation_alias"] = validation_alias
+        if serialization_alias is not _Unset:
+            use_kwargs["serialization_alias"] = serialization_alias
+        if title is not _Unset:
+            use_kwargs["title"] = title
+        if description is not _Unset:
+            use_kwargs["description"] = description
+        if examples is not _Unset:
+            use_kwargs["examples"] = examples
+        if gt is not None:
+            use_kwargs["gt"] = gt
+        if ge is not None:
+            use_kwargs["ge"] = ge
+        if lt is not None:
+            use_kwargs["lt"] = lt
+        if le is not None:
+            use_kwargs["le"] = le
+        if min_length is not None:
+            use_kwargs["min_length"] = min_length
+        if max_length is not None:
+            use_kwargs["max_length"] = max_length
+        if pattern_value is not None:
+            use_kwargs["pattern"] = pattern_value
+        if discriminator is not _Unset:
+            use_kwargs["discriminator"] = discriminator
+        if strict is not _Unset:
+            use_kwargs["strict"] = strict
+        if validate_default is not _Unset:
+            use_kwargs["validate_default"] = validate_default
+        if union_mode is not _Unset:
+            use_kwargs["union_mode"] = union_mode
+        if fail_fast is not _Unset:
+            use_kwargs["fail_fast"] = fail_fast
+        if multiple_of is not _Unset:
+            use_kwargs["multiple_of"] = multiple_of
+        if allow_inf_nan is not _Unset:
+            use_kwargs["allow_inf_nan"] = allow_inf_nan
+        if max_digits is not _Unset:
+            use_kwargs["max_digits"] = max_digits
+        if decimal_places is not _Unset:
+            use_kwargs["decimal_places"] = decimal_places
+        if deprecated is not _Unset:
+            use_kwargs["deprecated"] = deprecated
+        if json_schema_extra is not _Unset:
+            use_kwargs["json_schema_extra"] = json_schema_extra
+
+        super().__init__(**use_kwargs)
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.default})"

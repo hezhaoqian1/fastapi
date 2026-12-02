@@ -1,7 +1,12 @@
+import cProfile
 import dataclasses
+import gc
 import hashlib
 import json
+import pstats
+import types
 import warnings
+import weakref
 from collections import deque
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
@@ -391,3 +396,295 @@ def test_pr77_copy_field_info_model_field_post_init_and_app_registration_parity(
         r_422 = client.post("/v1/items/0/0", json={"x": 5})
         assert r_422.status_code == 422
     assert v2.asdict(q)["annotation"] is None
+
+
+def test_pr77_edge_cases_mutated_final_custom_subclass_and_monkeypatch_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Mutated non-_final FieldInfo (attribute changed without updating _attributes_set)
+    # must match upstream FieldInfo.from_annotation behavior (resetting unrecorded title).
+    mut = QueryParam()
+    mut.title = "MutatedDirectly"
+    copied_mut = copy_field_info(field_info=mut, annotation=Annotated[int, mut])
+    assert copied_mut.title is None
+    assert copied_mut.annotation is int
+
+    # 2. _final=True FieldInfo from model_fields preserves direct mutations
+    final_src = _MyModel.model_fields["x"]
+    assert final_src._final is True
+    copied_final_src = copy_field_info(
+        field_info=final_src, annotation=Annotated[int | None, final_src]
+    )
+    assert copied_final_src.annotation == (int | None)
+
+    # 3. Custom Query subclass with custom __copy__ must take fallback path
+    copy_calls = 0
+
+    def _custom_copy(self: Any) -> Any:
+        nonlocal copy_calls
+        copy_calls += 1
+        cls = type(self)
+        inst = FieldInfo.__new__(cls)
+        for slot in FieldInfo.__slots__:
+            setattr(inst, slot, getattr(self, slot))
+        inst.__dict__.update(self.__dict__)
+        return inst
+
+    custom_query_cls: Any = type(
+        "_CustomQuery", (QueryParam,), {"__copy__": _custom_copy}
+    )
+    cq = custom_query_cls(description="sub")
+    copied_cq = copy_field_info(field_info=cq, annotation=Annotated[str, cq])
+    assert copy_calls == 1
+    assert type(copied_cq) is custom_query_cls
+    assert copied_cq.description == "sub"
+
+    # 4. Annotated[list[str] | None, ...], Annotated[Any, ...], Annotated[_MyModel | None, ...]
+    q_list = QueryParam(description="tags")
+    c_list = copy_field_info(
+        field_info=q_list, annotation=Annotated[list[str] | None, q_list]
+    )
+    assert c_list.annotation == (list[str] | None)
+    assert c_list.description == "tags"
+
+    q_any = QueryParam()
+    c_any = copy_field_info(field_info=q_any, annotation=Annotated[Any, q_any])
+    assert c_any.annotation is Any
+
+    b_opt = BodyParam(embed=True)
+    c_body = copy_field_info(
+        field_info=b_opt, annotation=Annotated[_MyModel | None, b_opt]
+    )
+    assert c_body.annotation == (_MyModel | None)
+    assert getattr(c_body, "embed", None) is True
+
+    # 5. Monkeypatch guards on v2.copy, v2.asdict, FieldInfo._construct, shared classifiers
+    copy_hits = 0
+    v2_mod: Any = v2
+    orig_copy = v2_mod.copy
+
+    def spy_copy(obj: Any) -> Any:
+        nonlocal copy_hits
+        copy_hits += 1
+        return orig_copy(obj)
+
+    q_guard = QueryParam()
+    with monkeypatch.context() as mp:
+        mp.setattr(v2, "copy", spy_copy)
+        _ = copy_field_info(field_info=q_guard, annotation=Annotated[int, q_guard])
+    assert copy_hits == 1
+
+    asdict_hits = 0
+    orig_asdict = v2.asdict
+
+    def spy_asdict(fi: FieldInfo) -> dict[str, Any]:
+        nonlocal asdict_hits
+        asdict_hits += 1
+        return orig_asdict(fi)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(v2, "asdict", spy_asdict)
+        _ = ModelField(field_info=FieldInfo(annotation=int), name="n")
+    assert asdict_hits == 1
+
+    v1_hits = 0
+    orig_v1 = shared.is_pydantic_v1_model_class
+
+    def spy_v1(cls: Any) -> bool:
+        nonlocal v1_hits
+        v1_hits += 1
+        return orig_v1(cls)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(shared, "is_pydantic_v1_model_class", spy_v1)
+        assert shared.annotation_is_pydantic_v1(int) is False
+    assert v1_hits >= 1
+
+    # 6. shared.py union edge cases (dict | list[int] vs dict | list[bytes])
+    assert shared.field_annotation_is_scalar_sequence(dict | list[int]) is False
+    assert shared.is_bytes_sequence_annotation(dict | list[bytes]) is True
+    assert shared.is_uploadfile_sequence_annotation(dict | list[UploadFile]) is True
+
+    # 7. Param explicit-None / zero-bound / empty-pattern edge cases
+    p_zero = QueryParam(gt=0, ge=0, lt=0, le=0, min_length=0, max_length=0)
+    assert len(p_zero.metadata) == 6
+    p_explicit_none = QueryParam(
+        default=None, default_factory=None, alias=None, strict=None, pattern=""
+    )
+    assert p_explicit_none.default is None
+    assert "default" in p_explicit_none._attributes_set
+    assert "default_factory" in p_explicit_none._attributes_set
+    assert "alias" in p_explicit_none._attributes_set
+    assert p_explicit_none.metadata == []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        p_empty_regex = QueryParam(regex="")
+    assert any(issubclass(w.category, FastAPIDeprecationWarning) for w in caught)
+    assert len(p_empty_regex.metadata) == 1
+
+
+def test_pr77_startup_structural_call_reduction_and_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _build_mixed(n: int) -> FastAPI:
+        app = FastAPI(title="PR77 Structural")
+
+        def dep(x_tok: Annotated[str | None, Header()] = None) -> str:
+            return x_tok or "none"
+
+        for i in range(n):
+            if i % 3 == 0:
+
+                def _post(
+                    item_id: Annotated[int, Path(gt=0)],
+                    payload: Annotated[_MyModel, Body()],
+                    q: Annotated[str | None, Query(max_length=50)] = None,
+                    tok: str = Depends(dep),
+                ) -> _MyModel:
+                    return _MyModel(x=item_id, y=f"{payload.y}:{q}:{tok}")
+
+                app.post(f"/p/{i}/{{item_id}}", response_model=_MyModel)(_post)
+            elif i % 3 == 1:
+
+                def _get(
+                    item_id: int,
+                    limit: int = 10,
+                    q: str | None = None,
+                    x_req: Annotated[str | None, Header()] = None,
+                    tok: str = Depends(dep),
+                ) -> _MyModel:
+                    return _MyModel(x=item_id, y=f"{limit}:{q}:{x_req}:{tok}")
+
+                app.get(f"/g/{i}/{{item_id}}", response_model=_MyModel)(_get)
+            else:
+
+                def _list(
+                    tags: Annotated[list[str] | None, Query()] = None,
+                    active: bool = True,
+                    tok: str = Depends(dep),
+                ) -> list[_MyModel]:
+                    return []
+
+                app.get(f"/l/{i}", response_model=list[_MyModel])(_list)
+        return app
+
+    # Warm scalar/bare-model caches once before structural profiling
+    _warm = _build_mixed(3)
+    _ = _warm.openapi()
+    del _warm
+    gc.collect()
+
+    pr = cProfile.Profile()
+    with monkeypatch.context() as mp:
+        mp.setattr(shared, "_get_pydantic_v1_base_model", lambda: None)
+        pr.enable()
+        app = _build_mixed(150)
+        pr.disable()
+    stats = pstats.Stats(pr)
+
+    from_ann_calls = 0
+    asdict_calls = 0
+    seq_calls = 0
+    stats_obj: Any = stats
+    raw_stats: dict[Any, Any] = stats_obj.stats
+    for (filename, _lineno, funcname), (
+        _cc,
+        nc,
+        _tt,
+        _ct,
+        _callers,
+    ) in raw_stats.items():
+        if funcname == "from_annotation":
+            from_ann_calls += nc
+        elif funcname == "asdict" and filename.endswith("v2.py"):
+            asdict_calls += nc
+        elif funcname == "field_annotation_is_sequence":
+            seq_calls += nc
+
+    assert from_ann_calls == 0
+    assert asdict_calls <= 55
+    assert seq_calls <= 60
+    del app
+    gc.collect()
+
+    # Dynamic App GC leak check: 20 apps must all collect to 0 surviving weakrefs
+    refs: list[weakref.ReferenceType[FastAPI]] = []
+    for _ in range(20):
+        a = _build_mixed(9)
+        _ = a.openapi()
+        refs.append(weakref.ref(a))
+        del a
+    gc.collect()
+    assert sum(1 for r in refs if r() is not None) == 0
+
+
+def test_pr77_gate2_p1_p2_p3_reproducers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.datastructures import _Unset
+
+    # P1-a: Bare dataclasses.InitVar inside Annotated must normalize to Any
+    q_init = QueryParam()
+    annotated_form: Any = Annotated
+    copied_initvar = copy_field_info(
+        field_info=q_init, annotation=annotated_form[dataclasses.InitVar, q_init]
+    )
+    assert copied_initvar.annotation is Any
+    assert copied_initvar._attributes_set["annotation"] is Any
+
+    # P1-b: types.GenericAlias wrapping typing qualifier Final must unwrap and set frozen=True
+    q_ga = QueryParam()
+    final_origin: Any = Final
+    ga_final = types.GenericAlias(final_origin, (int,))
+    copied_ga = copy_field_info(
+        field_info=q_ga, annotation=annotated_form[ga_final, q_ga]
+    )
+    assert copied_ga.annotation is int
+    assert copied_ga.frozen is True
+
+    # P2-a: Non-list metadata iterable (tuple) must not crash with AttributeError
+    q_tuple_meta: Any = QueryParam()
+    q_tuple_meta.metadata = (Gt(1),)
+    copied_tuple = copy_field_info(
+        field_info=q_tuple_meta, annotation=Annotated[int, q_tuple_meta]
+    )
+    assert copied_tuple.metadata == [Gt(1)]
+
+    # P2-b: Mutated alias_priority with bool/float equal to int must reset to int
+    q_ap1: Any = QueryParam(alias="x", alias_priority=1)
+    q_ap1.alias_priority = True
+    copied_ap1 = copy_field_info(field_info=q_ap1, annotation=Annotated[str, q_ap1])
+    assert type(copied_ap1.alias_priority) is int
+    assert copied_ap1.alias_priority == 1
+
+    q_ap2: Any = QueryParam(alias="x")
+    q_ap2.alias_priority = 2.0
+    copied_ap2 = copy_field_info(field_info=q_ap2, annotation=Annotated[str, q_ap2])
+    assert type(copied_ap2.alias_priority) is int
+    assert copied_ap2.alias_priority == 2
+
+    # P3-a: _canonicalize_cacheable_annotation depth symmetry for depth-4 UnionType
+    deep_union = list[list[list[str | None]]]
+    assert v2._canonicalize_cacheable_annotation(deep_union) is None
+
+    # P3-b: Param/Body called with internal _Unset for default/annotation preserves is_required()
+    p_unset = QueryParam(default=_Unset, annotation=_Unset)
+    assert p_unset.is_required() is True
+    assert "default" not in p_unset._attributes_set
+    assert "annotation" not in p_unset._attributes_set
+    b_unset = BodyParam(default=_Unset, annotation=_Unset)
+    assert b_unset.is_required() is True
+    assert "default" not in b_unset._attributes_set
+    assert "annotation" not in b_unset._attributes_set
+
+    # P3-c: Monkeypatching shared.field_annotation_is_scalar is observed inside UnionType
+    scalar_hits = 0
+    orig_is_scalar = shared.field_annotation_is_scalar
+
+    def spy_is_scalar(ann: Any) -> bool:
+        nonlocal scalar_hits
+        scalar_hits += 1
+        return orig_is_scalar(ann)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(shared, "field_annotation_is_scalar", spy_is_scalar)
+        assert shared.field_annotation_is_scalar_sequence(str | list[int]) is True
+    assert scalar_hits >= 1
