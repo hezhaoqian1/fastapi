@@ -483,14 +483,23 @@ def _get_fast_field_info_types() -> frozenset[type[Any]]:
 
 _BARE_TYPE_ADAPTER_ATTR = "_fastapi_bare_type_adapter"
 _bare_model_type_adapter_lock = threading.Lock()
+_MODEL_CONTAINER_ADAPTER_MAXSIZE = 32
+_DEFAULT_TYPE_ADAPTER: Any = TypeAdapter
+_DEFAULT_FIELD: Any = Field
 
 
 class _BareTypeAdapterCacheEntry:
-    __slots__ = ("schema", "adapter")
+    __slots__ = ("schema", "adapter", "containers")
 
-    def __init__(self, schema: Any, adapter: TypeAdapter[Any]) -> None:
+    def __init__(
+        self,
+        schema: Any,
+        adapter: TypeAdapter[Any] | None,
+        containers: dict[Any, TypeAdapter[Any]] | None = None,
+    ) -> None:
         self.schema = schema
         self.adapter = adapter
+        self.containers = containers
 
 
 def _has_user_bare_adapter_attr(model_cls: type[BaseModel]) -> bool:
@@ -885,10 +894,8 @@ def _get_cacheable_base_model(
     return annotation, current_schema
 
 
-def _is_bare_field_info(field_info: FieldInfo) -> bool:
+def _is_bare_non_default_field_info(field_info: FieldInfo) -> bool:
     undef: Any = Undefined
-    if field_info.default is not undef:
-        return False
     if (
         (
             field_info.default_factory is not None
@@ -940,6 +947,121 @@ def _is_bare_field_info(field_info: FieldInfo) -> bool:
     if sa is not None and sa is not undef and type(sa) is not str:
         return False
     return True
+
+
+def _is_bare_field_info(field_info: FieldInfo) -> bool:
+    undef: Any = Undefined
+    if field_info.default is not undef:
+        return False
+    return _is_bare_non_default_field_info(field_info)
+
+
+def _validate_cacheable_inner_model(
+    inner: Any,
+) -> tuple[type[BaseModel], dict[str, Any]] | None:
+    inner_type = type(inner)
+    if inner_type is type or inner_type is types.UnionType:
+        return None
+    if (
+        not lenient_issubclass(inner, BaseModel)
+        or inner is BaseModel
+        or inner is RootModel
+    ):
+        return None
+    generic_meta = getattr(inner, "__pydantic_generic_metadata__", None)
+    if generic_meta and generic_meta.get("parameters"):
+        return None
+    if getattr(inner, "__pydantic_complete__", False) is not True:
+        return None
+    current_schema = getattr(inner, "__pydantic_core_schema__", None)
+    if not isinstance(current_schema, dict):
+        return None
+    return inner, current_schema
+
+
+def _get_cacheable_model_container_from_field_info(
+    *,
+    config: ConfigDict | None,
+    field_info: FieldInfo,
+) -> tuple[type[BaseModel], dict[str, Any], tuple[Any, ...], bool, Any] | None:
+    if config is not None or field_info.metadata:
+        return None
+    annotation: Any = field_info.annotation
+    ann_type = type(annotation)
+    if (
+        ann_type is type
+        or type(ann_type) is not type
+        or ann_type not in _CACHEABLE_GENERIC_ALIAS_TYPES
+    ):
+        return None
+    undef: Any = Undefined
+    default_val = field_info.default
+    if default_val is undef:
+        has_default_none = False
+    elif default_val is None:
+        has_default_none = True
+    else:
+        return None
+    if not _is_bare_non_default_field_info(field_info):
+        return None
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    validated: tuple[type[BaseModel], dict[str, Any]] | None = None
+    shape_key: tuple[Any, ...] | None = None
+    if origin is list or origin is set or origin is frozenset:
+        if len(args) == 1:
+            validated = _validate_cacheable_inner_model(args[0])
+            if validated is not None:
+                shape_key = (origin,)
+    elif origin is dict:
+        if (
+            len(args) == 2
+            and type(args[0]) is type
+            and args[0] in _CACHEABLE_SCALAR_TYPES
+        ):
+            validated = _validate_cacheable_inner_model(args[1])
+            if validated is not None:
+                shape_key = (dict, args[0])
+    elif (origin is Union or origin is UnionType) and len(args) == 2:
+        a0, a1 = args
+        if a1 is type(None):
+            validated = _validate_cacheable_inner_model(a0)
+            if validated is not None:
+                shape_key = ("union_model_none",)
+            elif (
+                type(type(a0)) is type
+                and type(a0) in _CACHEABLE_GENERIC_ALIAS_TYPES
+                and get_origin(a0) is list
+            ):
+                sub_args = get_args(a0)
+                if len(sub_args) == 1:
+                    validated = _validate_cacheable_inner_model(sub_args[0])
+                    if validated is not None:
+                        shape_key = ("union_list_none",)
+        elif a0 is type(None):
+            validated = _validate_cacheable_inner_model(a1)
+            if validated is not None:
+                shape_key = ("union_none_model",)
+            elif (
+                type(type(a1)) is type
+                and type(a1) in _CACHEABLE_GENERIC_ALIAS_TYPES
+                and get_origin(a1) is list
+            ):
+                sub_args = get_args(a1)
+                if len(sub_args) == 1:
+                    validated = _validate_cacheable_inner_model(sub_args[0])
+                    if validated is not None:
+                        shape_key = ("union_none_list",)
+    if validated is None or shape_key is None:
+        return None
+    model_cls, current_schema = validated
+    return (
+        model_cls,
+        current_schema,
+        (*shape_key, has_default_none),
+        has_default_none,
+        annotation,
+    )
 
 
 def _get_cacheable_base_model_from_field_info(
@@ -1139,6 +1261,7 @@ class ModelField:
             if (
                 isinstance(cached, _BareTypeAdapterCacheEntry)
                 and cached.schema is current_schema
+                and cached.adapter is not None
             ):
                 self._type_adapter: TypeAdapter[Any] = cached.adapter
                 return
@@ -1162,6 +1285,33 @@ class ModelField:
                     _scalar_type_adapter_cache.move_to_end(scalar_cache_key)
                     self._type_adapter = cached_scalar
                     return
+        container_cacheable: (
+            tuple[type[BaseModel], dict[str, Any], tuple[Any, ...], bool, Any] | None
+        ) = None
+        if (
+            cacheable is None
+            and scalar_cache_key is None
+            and use_direct_field_info
+            and TypeAdapter is _DEFAULT_TYPE_ADAPTER
+            and Field is _DEFAULT_FIELD
+        ):
+            container_cacheable = _get_cacheable_model_container_from_field_info(
+                config=self.config,
+                field_info=field_info,
+            )
+            if container_cacheable is not None:
+                c_model_cls, c_schema, c_key, _, _ = container_cacheable
+                with _bare_model_type_adapter_lock:
+                    c_entry = c_model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
+                    if (
+                        isinstance(c_entry, _BareTypeAdapterCacheEntry)
+                        and c_entry.schema is c_schema
+                        and c_entry.containers is not None
+                    ):
+                        c_hit = c_entry.containers.get(c_key)
+                        if c_hit is not None:
+                            self._type_adapter = c_hit
+                            return
         with warnings.catch_warnings():
             # Pydantic >= 2.12.0 warns about field specific metadata that is unused
             # (e.g. `TypeAdapter(Annotated[int, Field(alias='b')])`). In some cases, we
@@ -1176,6 +1326,15 @@ class ModelField:
                 )
             if cacheable is not None:
                 self._type_adapter = TypeAdapter(cacheable[0])
+            elif container_cacheable is not None:
+                _, _, _, c_has_default_none, c_ann = container_cacheable
+                if c_has_default_none:
+                    annotated_form: Any = Annotated
+                    self._type_adapter = TypeAdapter(
+                        annotated_form[c_ann, Field(default=None)]
+                    )
+                else:
+                    self._type_adapter = TypeAdapter(c_ann)
             else:
                 if field_dict is None:
                     field_dict = asdict(field_info)
@@ -1218,7 +1377,10 @@ class ModelField:
                         isinstance(existing, _BareTypeAdapterCacheEntry)
                         and existing.schema is current_schema
                     ):
-                        self._type_adapter = existing.adapter
+                        if existing.adapter is not None:
+                            self._type_adapter = existing.adapter
+                        else:
+                            existing.adapter = self._type_adapter
                     else:
                         try:
                             type.__setattr__(
@@ -1226,6 +1388,41 @@ class ModelField:
                                 _BARE_TYPE_ADAPTER_ATTR,
                                 _BareTypeAdapterCacheEntry(
                                     current_schema, self._type_adapter
+                                ),
+                            )
+                        except (TypeError, AttributeError):
+                            pass
+        elif (
+            container_cacheable is not None
+            and getattr(self._type_adapter, "pydantic_complete", False) is True
+        ):
+            c_model_cls, c_schema, c_key, _, _ = container_cacheable
+            with _bare_model_type_adapter_lock:
+                if (
+                    not _has_user_bare_adapter_attr(c_model_cls)
+                    and getattr(c_model_cls, "__pydantic_core_schema__", None)
+                    is c_schema
+                ):
+                    existing = c_model_cls.__dict__.get(_BARE_TYPE_ADAPTER_ATTR)
+                    if (
+                        isinstance(existing, _BareTypeAdapterCacheEntry)
+                        and existing.schema is c_schema
+                    ):
+                        if existing.containers is None:
+                            existing.containers = {c_key: self._type_adapter}
+                        elif c_key in existing.containers:
+                            self._type_adapter = existing.containers[c_key]
+                        elif (
+                            len(existing.containers) < _MODEL_CONTAINER_ADAPTER_MAXSIZE
+                        ):
+                            existing.containers[c_key] = self._type_adapter
+                    else:
+                        try:
+                            type.__setattr__(
+                                c_model_cls,
+                                _BARE_TYPE_ADAPTER_ATTR,
+                                _BareTypeAdapterCacheEntry(
+                                    c_schema, None, {c_key: self._type_adapter}
                                 ),
                             )
                         except (TypeError, AttributeError):

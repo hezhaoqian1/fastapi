@@ -1,12 +1,15 @@
+import cProfile
 import gc
 import hashlib
 import inspect
 import json
+import pstats
 import threading
 import typing
 import weakref
 from typing import Annotated, Any, Generic, TypeVar
 
+import pytest
 from annotated_types import Gt
 from fastapi import (
     APIRouter,
@@ -512,3 +515,291 @@ def test_pr78_end_to_end_app_registration_concurrent_openapi_and_runtime() -> No
         assert r4.json() == {"alice": {"id": 1, "name": "alice", "price": 0.0}}
 
     assert v2.asdict(QueryParam())["annotation"] is None
+
+
+def test_pr78_container_cache_bounds_monkeypatch_guards_and_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    typing_mod: Any = typing
+
+    # 1. Container-first then bare, and bare-first then container must both coexist
+    # inside _BareTypeAdapterCacheEntry without clobbering each other.
+    class _ContFirst(BaseModel):
+        a: int
+
+    mf_cf_list1 = ModelField(
+        field_info=FieldInfo(annotation=list[_ContFirst]), name="l1"
+    )
+    mf_cf_list2 = ModelField(
+        field_info=FieldInfo(annotation=typing_mod.List[_ContFirst]), name="l2"
+    )
+    assert mf_cf_list1._type_adapter is mf_cf_list2._type_adapter
+    mf_cf_bare1 = ModelField(field_info=FieldInfo(annotation=_ContFirst), name="b1")
+    mf_cf_bare2 = ModelField(field_info=FieldInfo(annotation=_ContFirst), name="b2")
+    assert mf_cf_bare1._type_adapter is mf_cf_bare2._type_adapter
+    # Re-check list cache was NOT clobbered when bare adapter was stored
+    mf_cf_list3 = ModelField(
+        field_info=FieldInfo(annotation=list[_ContFirst]), name="l3"
+    )
+    assert mf_cf_list3._type_adapter is mf_cf_list1._type_adapter
+
+    class _BareFirst(BaseModel):
+        a: int
+
+    mf_bf_bare1 = ModelField(field_info=FieldInfo(annotation=_BareFirst), name="b1")
+    mf_bf_opt1 = ModelField(
+        field_info=FieldInfo(annotation=_BareFirst | None, default=None), name="o1"
+    )
+    mf_bf_opt2 = ModelField(
+        field_info=FieldInfo(annotation=typing_mod.Optional[_BareFirst], default=None),
+        name="o2",
+    )
+    assert mf_bf_opt1._type_adapter is mf_bf_opt2._type_adapter
+    mf_bf_bare2 = ModelField(field_info=FieldInfo(annotation=_BareFirst), name="b2")
+    assert mf_bf_bare2._type_adapter is mf_bf_bare1._type_adapter
+
+    # None | M and M | None keep distinct keys while each hits its own cache slot
+    mf_nf1 = ModelField(field_info=FieldInfo(annotation=None | _BareFirst), name="nf1")
+    mf_nf2 = ModelField(
+        field_info=FieldInfo(annotation=typing_mod.Union[None, _BareFirst]), name="nf2"
+    )
+    assert mf_nf1._type_adapter is mf_nf2._type_adapter
+    assert mf_nf1._type_adapter is not mf_bf_opt1._type_adapter
+
+    # list[M] | None and None | list[M] both hit cache
+    mf_ln1 = ModelField(
+        field_info=FieldInfo(annotation=list[_BareFirst] | None, default=None),
+        name="ln1",
+    )
+    mf_ln2 = ModelField(
+        field_info=FieldInfo(annotation=list[_BareFirst] | None, default=None),
+        name="ln2",
+    )
+    assert mf_ln1._type_adapter is mf_ln2._type_adapter
+
+    mf_nl1 = ModelField(
+        field_info=FieldInfo(annotation=None | list[_BareFirst]), name="nl1"
+    )
+    mf_nl2 = ModelField(
+        field_info=FieldInfo(annotation=None | list[_BareFirst]), name="nl2"
+    )
+    assert mf_nl1._type_adapter is mf_nl2._type_adapter
+
+    # 2. Subclass dict key (str subclass) must NOT conflate with dict[str, M]
+    class _StrSub(str):
+        pass
+
+    mf_d_str = ModelField(
+        field_info=FieldInfo(annotation=dict[str, _BareFirst]), name="ds"
+    )
+    assert mf_d_str._type_adapter is not None
+    with pytest.raises(v2.PydanticSchemaGenerationError):
+        ModelField(
+            field_info=FieldInfo(annotation=dict[_StrSub, _BareFirst]), name="dsub"
+        )
+
+    # 3. Class-level __dict__ user attribute on base class must NOT be overwritten
+    class _BaseWithAttr(BaseModel):
+        x: int
+
+    type.__setattr__(_BaseWithAttr, "_fastapi_bare_type_adapter", "custom_base")
+
+    class _SubWithBaseAttr(_BaseWithAttr):
+        y: int = 1
+
+    mf_sub = ModelField(
+        field_info=FieldInfo(annotation=list[_SubWithBaseAttr]), name="sub"
+    )
+    assert _BaseWithAttr.__dict__["_fastapi_bare_type_adapter"] == "custom_base"
+    assert "_fastapi_bare_type_adapter" not in _SubWithBaseAttr.__dict__
+    assert len(mf_sub._type_adapter.validate_python([{"x": 1}])) == 1
+
+    # 4. Bounded _MODEL_CONTAINER_ADAPTER_MAXSIZE prevents unbounded growth
+    with monkeypatch.context() as mp:
+        mp.setattr(v2, "_MODEL_CONTAINER_ADAPTER_MAXSIZE", 2)
+
+        class _CappedModel(BaseModel):
+            v: int
+
+        _ = ModelField(field_info=FieldInfo(annotation=list[_CappedModel]), name="c1")
+        _ = ModelField(
+            field_info=FieldInfo(annotation=dict[str, _CappedModel]), name="c2"
+        )
+        _ = ModelField(
+            field_info=FieldInfo(annotation=dict[int, _CappedModel]), name="c3"
+        )
+        entry = _CappedModel.__dict__.get("_fastapi_bare_type_adapter")
+        assert entry is not None and entry.containers is not None
+        assert len(entry.containers) == 2
+
+    # 5. Monkeypatch guards on v2.TypeAdapter, v2.Field, v2.asdict, dep_utils.is_typealiastype/get_origin
+    v2_mod: Any = v2
+    dep_mod: Any = dep_utils
+    ta_hits = 0
+    orig_ta = v2_mod.TypeAdapter
+
+    def spy_ta(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ta_hits
+        ta_hits += 1
+        return orig_ta(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(v2, "TypeAdapter", spy_ta)
+        _ = ModelField(field_info=FieldInfo(annotation=list[_ContFirst]), name="mp1")
+    assert ta_hits == 1
+
+    asdict_hits = 0
+    orig_asdict = v2.asdict
+
+    def spy_asdict(fi: FieldInfo) -> dict[str, Any]:
+        nonlocal asdict_hits
+        asdict_hits += 1
+        return orig_asdict(fi)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(v2, "asdict", spy_asdict)
+        _ = ModelField(field_info=FieldInfo(annotation=list[_ContFirst]), name="mp2")
+    assert asdict_hits == 1
+
+    ta_check_hits = 0
+    orig_is_ta = dep_mod.is_typealiastype
+
+    def spy_is_ta(obj: Any) -> bool:
+        nonlocal ta_check_hits
+        ta_check_hits += 1
+        return bool(orig_is_ta(obj))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dep_utils, "is_typealiastype", spy_is_ta)
+        _ = dep_utils.analyze_param(
+            param_name="x",
+            annotation=int,
+            value=inspect.Signature.empty,
+            path_param_names=set(),
+        )
+    assert ta_check_hits == 1
+
+    go_hits = 0
+    orig_go = dep_mod.get_origin
+
+    def spy_go(tp: Any) -> Any:
+        nonlocal go_hits
+        go_hits += 1
+        return orig_go(tp)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dep_utils, "get_origin", spy_go)
+        _ = dep_utils.analyze_param(
+            param_name="x",
+            annotation=Annotated[int, QueryParam()],
+            value=1,
+            path_param_names=set(),
+        )
+    assert go_hits >= 1
+
+    # 6. _clone_model_field tolerates deleted FieldInfo slot cleanly
+    fi_del = QueryParam(annotation=int, default=1)
+    mf_del = ModelField(field_info=fi_del, name="d")
+    del fi_del.title
+    cloned_del = dep_utils._clone_model_field(mf_del)
+    assert cloned_del.field_info.default == 1
+    assert not hasattr(cloned_del.field_info, "title")
+
+    # 7. _contains_unresolved_forward_ref depth-8 boundary on Annotated[UnionType]
+    assert (
+        dep_utils._contains_unresolved_forward_ref(
+            Annotated[str | None, QueryParam()], depth=8
+        )
+        is True
+    )
+    assert (
+        dep_utils._contains_unresolved_forward_ref(
+            Annotated[str, QueryParam()], depth=8
+        )
+        is False
+    )
+
+
+def test_pr78_structural_zero_redundant_type_adapter_and_asdict() -> None:
+    def _build_containers(n: int) -> FastAPI:
+        app = FastAPI(title="PR78 Structural")
+
+        def dep(x_tok: Annotated[str | None, Header()] = None) -> str:
+            return x_tok or "anon"
+
+        for i in range(n):
+            if i % 3 == 0:
+
+                def _list(
+                    q: Annotated[str | None, Query(max_length=50)] = None,
+                    tok: str = Depends(dep),
+                ) -> list[_ItemOut]:
+                    return []
+
+                app.get(f"/l/{i}", response_model=list[_ItemOut])(_list)
+            elif i % 3 == 1:
+
+                def _opt(
+                    item_id: Annotated[int, Path(gt=0)],
+                    payload: Annotated[_ItemIn | None, Body()] = None,
+                    tok: str = Depends(dep),
+                ) -> _ItemOut | None:
+                    return None
+
+                app.post(f"/o/{i}/{{item_id}}", response_model=_ItemOut | None)(_opt)
+            else:
+
+                def _map(
+                    payload: Annotated[list[_ItemIn] | None, Body()] = None,
+                    tok: str = Depends(dep),
+                ) -> dict[str, _ItemOut]:
+                    return {}
+
+                app.post(f"/m/{i}", response_model=dict[str, _ItemOut])(_map)
+        return app
+
+    # Warm once so all container & scalar caches are populated
+    _w = _build_containers(3)
+    _ = _w.openapi()
+    del _w
+    gc.collect()
+
+    pr = cProfile.Profile()
+    pr.enable()
+    app = _build_containers(120)
+    pr.disable()
+    stats = pstats.Stats(pr)
+    stats_obj: Any = stats
+    raw_stats: dict[Any, Any] = stats_obj.stats
+
+    ta_init_calls = 0
+    asdict_calls = 0
+    for (filename, _lineno, funcname), (
+        _cc,
+        nc,
+        _tt,
+        _ct,
+        _callers,
+    ) in raw_stats.items():
+        if funcname == "__init__" and filename.endswith("type_adapter.py"):
+            ta_init_calls += nc
+        elif funcname == "asdict" and filename.endswith("v2.py"):
+            asdict_calls += nc
+
+    assert ta_init_calls == 0
+    assert asdict_calls == 0
+    del app
+    gc.collect()
+
+    # Dynamic App GC check: 20 apps must collect cleanly to 0 surviving weakrefs
+    typing_mod: Any = typing
+    refs: list[weakref.ReferenceType[FastAPI]] = []
+    for _ in range(20):
+        a = _build_containers(6)
+        _ = a.openapi()
+        refs.append(weakref.ref(a))
+        del a
+    for cleanup in getattr(typing_mod, "_cleanups", ()):
+        cleanup()
+    gc.collect()
+    assert sum(1 for r in refs if r() is not None) == 0

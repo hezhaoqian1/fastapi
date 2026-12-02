@@ -65,6 +65,10 @@ from fastapi._compat import (
     value_is_sequence,
 )
 from fastapi._compat.v2 import (
+    _ANNOTATED_ALIAS_TYPE,
+    _ENUM_METACLASS,
+    _FIELD_INFO_SLOT_DESCRIPTORS,
+    _MODEL_METACLASS,
     _PYDANTIC_GENERAL_META_TYPE,
     _canonicalize_cacheable_annotation,
     _regenerate_error_with_loc,
@@ -99,6 +103,7 @@ from fastapi.concurrency import (
     asynccontextmanager,
     contextmanager_in_threadpool,
 )
+from fastapi.datastructures import DefaultPlaceholder
 from fastapi.dependencies import models as _dep_models
 from fastapi.dependencies.models import (
     _CALL_ASYNC_GEN,
@@ -275,10 +280,14 @@ def _clone_model_field(field: ModelField) -> ModelField:
     fi_cls = type(fi)
     if fi_cls in _CACHEABLE_FIELD_INFO_TYPES:
         fi_copy: FieldInfo = object.__new__(fi_cls)
-        for slot in FieldInfo.__slots__:
-            val = getattr(fi, slot, _UNSET_CALL)
-            if val is not _UNSET_CALL:
-                setattr(fi_copy, slot, val)
+        try:
+            for desc in _FIELD_INFO_SLOT_DESCRIPTORS:
+                desc.__set__(fi_copy, desc.__get__(fi))
+        except AttributeError:
+            for slot in FieldInfo.__slots__:
+                val = getattr(fi, slot, _UNSET_CALL)
+                if val is not _UNSET_CALL:
+                    setattr(fi_copy, slot, val)
         fi_dict = getattr(fi, "__dict__", None)
         if fi_dict:
             fi_copy.__dict__.update(fi_dict)
@@ -287,7 +296,7 @@ def _clone_model_field(field: ModelField) -> ModelField:
     fi_copy._attributes_set = fi_copy._attributes_set.copy()
     qualifiers = getattr(fi_copy, "_qualifiers", None)
     if qualifiers is not None:
-        fi_copy._qualifiers = qualifiers.copy()
+        fi_copy._qualifiers = qualifiers.copy() if qualifiers else set()
     raw_meta = fi_copy.metadata
     if raw_meta:
         if _PYDANTIC_GENERAL_META_TYPE is not None:
@@ -1008,15 +1017,43 @@ def _snapshot_matches_function(
     return True
 
 
+_NON_FWDREF_METATYPES: frozenset[type[Any]] = frozenset(
+    {type, _MODEL_METACLASS, _ENUM_METACLASS}
+)
+
+
 def _contains_unresolved_forward_ref(annotation: Any, depth: int = 0) -> bool:
+    ann_type = type(annotation)
     if (
-        type(annotation) is type
+        ann_type in _NON_FWDREF_METATYPES
         or annotation is Any
         or annotation is inspect.Parameter.empty
     ):
         return False
     if depth > 8:
         return True
+    if ann_type is _ANNOTATED_ALIAS_TYPE:
+        inner = annotation.__origin__
+        inner_type = type(inner)
+        if inner_type in _NON_FWDREF_METATYPES or inner is Any:
+            return False
+        if inner_type is types.UnionType:
+            if depth >= 8:
+                return True
+            for arg in inner.__args__:
+                if type(arg) in _NON_FWDREF_METATYPES or arg is Any:
+                    continue
+                if _contains_unresolved_forward_ref(arg, depth + 2):
+                    return True
+            return False
+        return _contains_unresolved_forward_ref(inner, depth + 1)
+    if ann_type is types.UnionType:
+        for arg in annotation.__args__:
+            if type(arg) in _NON_FWDREF_METATYPES or arg is Any:
+                continue
+            if _contains_unresolved_forward_ref(arg, depth + 1):
+                return True
+        return False
     if isinstance(annotation, (str, ForwardRef)):
         return True
     if isinstance(annotation, list):
@@ -1414,12 +1451,18 @@ _SubtreeChildEdge = tuple[
 ]
 
 
+_FP_NONE: tuple[type[None], None] = (type(None), None)
+_FP_TRUE: tuple[type[bool], bool] = (bool, True)
+_FP_FALSE: tuple[type[bool], bool] = (bool, False)
+
+
 def _normalize_fp_value(v: Any) -> Any:
+    if v is None:
+        return _FP_NONE
     v_cls = type(v)
-    if (
-        v_cls.__name__ == "DefaultPlaceholder"
-        and v_cls.__module__ == "fastapi.datastructures"
-    ):
+    if v_cls is bool:
+        return _FP_TRUE if v else _FP_FALSE
+    if v_cls is DefaultPlaceholder:
         inner = v.value
         return (v_cls, type(inner), inner)
     return (v_cls, v)
@@ -1433,7 +1476,8 @@ def _fingerprint_field_info_fast(fi: FieldInfo) -> tuple[Any, ...]:
             for m in meta:
                 if type(m) is _PYDANTIC_GENERAL_META_TYPE:
                     md_items = [
-                        (k, _normalize_fp_value(v)) for k, v in m.__dict__.items()
+                        (k, _FP_NONE if v is None else _normalize_fp_value(v))
+                        for k, v in m.__dict__.items()
                     ]
                     meta_items.append((_PYDANTIC_GENERAL_META_TYPE, tuple(md_items)))
                 else:
@@ -1445,38 +1489,65 @@ def _fingerprint_field_info_fast(fi: FieldInfo) -> tuple[Any, ...]:
         meta_fp = ()
     attrs = fi._attributes_set
     attrs_fp = (
-        tuple([(k, _normalize_fp_value(v)) for k, v in attrs.items()]) if attrs else ()
+        tuple(
+            [
+                (k, _FP_NONE if v is None else _normalize_fp_value(v))
+                for k, v in attrs.items()
+            ]
+        )
+        if attrs
+        else ()
     )
     fi_dict = getattr(fi, "__dict__", None)
     dict_fp = (
-        tuple([(k, _normalize_fp_value(v)) for k, v in fi_dict.items()])
+        tuple(
+            [
+                (k, _FP_NONE if v is None else _normalize_fp_value(v))
+                for k, v in fi_dict.items()
+            ]
+        )
         if fi_dict
         else ()
     )
     qualifiers = getattr(fi, "_qualifiers", None)
     qual_fp: frozenset[Any] = frozenset(qualifiers) if qualifiers else frozenset()
+    ap = fi.alias_priority
+    va = fi.validation_alias
+    sa = fi.serialization_alias
+    dep = fi.deprecated
+    exc = fi.exclude
+    disc = fi.discriminator
+    frz = fi.frozen
+    vd = fi.validate_default
+    rp = fi.repr
+    ini = fi.init
+    iv = fi.init_var
+    ko = fi.kw_only
+    orig_asgn = getattr(fi, "_original_assignment", _SIG_CACHE_MISSING)
     return (
         type(fi),
-        _normalize_fp_value(fi.default),
+        _FP_NONE if fi.default is None else _normalize_fp_value(fi.default),
         fi.alias,
-        _normalize_fp_value(fi.alias_priority),
-        _normalize_fp_value(fi.validation_alias),
-        _normalize_fp_value(fi.serialization_alias),
+        _FP_NONE if ap is None else _normalize_fp_value(ap),
+        _FP_NONE if va is None else _normalize_fp_value(va),
+        _FP_NONE if sa is None else _normalize_fp_value(sa),
         fi.title,
         fi.description,
-        _normalize_fp_value(fi.deprecated),
-        _normalize_fp_value(fi.exclude),
-        _normalize_fp_value(fi.discriminator),
-        _normalize_fp_value(fi.frozen),
-        _normalize_fp_value(fi.validate_default),
-        _normalize_fp_value(fi.repr),
-        _normalize_fp_value(fi.init),
-        _normalize_fp_value(fi.init_var),
-        _normalize_fp_value(fi.kw_only),
+        _FP_NONE if dep is None else _normalize_fp_value(dep),
+        _FP_NONE if exc is None else _normalize_fp_value(exc),
+        _FP_NONE if disc is None else _normalize_fp_value(disc),
+        _FP_NONE if frz is None else _normalize_fp_value(frz),
+        _FP_NONE if vd is None else _normalize_fp_value(vd),
+        _FP_TRUE
+        if rp is True
+        else (_FP_FALSE if rp is False else _normalize_fp_value(rp)),
+        _FP_NONE if ini is None else _normalize_fp_value(ini),
+        _FP_NONE if iv is None else _normalize_fp_value(iv),
+        _FP_NONE if ko is None else _normalize_fp_value(ko),
         fi.annotation,
         getattr(fi, "_complete", None),
         getattr(fi, "_final", None),
-        _normalize_fp_value(getattr(fi, "_original_assignment", _SIG_CACHE_MISSING)),
+        _FP_NONE if orig_asgn is None else _normalize_fp_value(orig_asgn),
         getattr(fi, "_original_annotation", _SIG_CACHE_MISSING),
         getattr(fi, "in_", None),
         qual_fp,
@@ -3270,6 +3341,73 @@ class ParamDetails:
     field: ModelField | None
 
 
+_DEFAULT_IS_TYPEALIASTYPE: Any = is_typealiastype
+_DEFAULT_GET_ORIGIN: Any = get_origin
+_DEFAULT_GET_ARGS: Any = get_args
+_NON_TYPEALIAS_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        type,
+        types.UnionType,
+        _ANNOTATED_ALIAS_TYPE,
+        types.GenericAlias,
+        _MODEL_METACLASS,
+        _ENUM_METACLASS,
+    }
+)
+_NON_ANNOTATED_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        type,
+        types.UnionType,
+        types.GenericAlias,
+        _MODEL_METACLASS,
+        _ENUM_METACLASS,
+    }
+)
+_BUILTIN_NON_SPECIAL_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        int,
+        str,
+        float,
+        bool,
+        bytes,
+        type(None),
+        dict,
+        list,
+        tuple,
+        set,
+        frozenset,
+        object,
+    }
+)
+_FASTAPI_SPECIFIC_ANNOTATIONS = (params.Param, params.Body, params.Depends)
+_KNOWN_IN_PARAM_TYPES: frozenset[type[Any]] = frozenset(
+    {params.Path, params.Query, params.Header, params.Cookie}
+)
+_NON_FORM_FIELD_INFO_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        FieldInfo,
+        params.Param,
+        params.Path,
+        params.Query,
+        params.Header,
+        params.Cookie,
+        params.Body,
+    }
+)
+_NO_CONVERT_UNDERSCORES_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        FieldInfo,
+        params.Param,
+        params.Path,
+        params.Query,
+        params.Cookie,
+        params.Body,
+        params.Form,
+        params.File,
+    }
+)
+
+
 def analyze_param(
     *,
     param_name: str,
@@ -3282,14 +3420,41 @@ def analyze_param(
     depends = None
     type_annotation: Any = Any
     use_annotation: Any = Any
-    if is_typealiastype(annotation):
-        # unpack in case PEP 695 type syntax is used
-        annotation = annotation.__value__
     if annotation is not inspect.Signature.empty:
+        if (
+            is_typealiastype is not _DEFAULT_IS_TYPEALIASTYPE
+            or type(annotation) not in _NON_TYPEALIAS_TYPES
+        ) and is_typealiastype(annotation):
+            # unpack in case PEP 695 type syntax is used
+            annotation = annotation.__value__
         use_annotation = annotation
         type_annotation = annotation
     # Extract Annotated info
-    if get_origin(use_annotation) is Annotated:
+    use_ann_type = type(use_annotation)
+    is_annotated = False
+    if (
+        use_ann_type is _ANNOTATED_ALIAS_TYPE
+        and get_origin is _DEFAULT_GET_ORIGIN
+        and get_args is _DEFAULT_GET_ARGS
+    ):
+        is_annotated = True
+        type_annotation = use_annotation.__origin__
+        meta = use_annotation.__metadata__
+        fastapi_annotation: FieldInfo | params.Depends | None = None
+        if len(meta) == 1:
+            m0 = meta[0]
+            if isinstance(m0, _FASTAPI_SPECIFIC_ANNOTATIONS):
+                fastapi_annotation = m0
+        else:
+            for arg in reversed(meta):
+                if isinstance(arg, _FASTAPI_SPECIFIC_ANNOTATIONS):
+                    fastapi_annotation = arg
+                    break
+    elif (
+        get_origin is not _DEFAULT_GET_ORIGIN
+        or use_ann_type not in _NON_ANNOTATED_TYPES
+    ) and get_origin(use_annotation) is Annotated:
+        is_annotated = True
         annotated_args = get_args(annotation)
         type_annotation = annotated_args[0]
         fastapi_annotations = [
@@ -3300,21 +3465,16 @@ def analyze_param(
         fastapi_specific_annotations = [
             arg
             for arg in fastapi_annotations
-            if isinstance(
-                arg,
-                (
-                    params.Param,
-                    params.Body,
-                    params.Depends,
-                ),
-            )
+            if isinstance(arg, _FASTAPI_SPECIFIC_ANNOTATIONS)
         ]
         if fastapi_specific_annotations:
-            fastapi_annotation: FieldInfo | params.Depends | None = (
-                fastapi_specific_annotations[-1]
-            )
+            fastapi_annotation = fastapi_specific_annotations[-1]
         else:
             fastapi_annotation = None
+    else:
+        fastapi_annotation = None
+
+    if is_annotated:
         # Set default for Annotated FieldInfo
         if isinstance(fastapi_annotation, FieldInfo):
             # Copy `field_info` because we mutate `field_info.default` below.
@@ -3365,17 +3525,27 @@ def analyze_param(
     # Handle non-param type annotations like Request
     # Only apply special handling when there's no explicit Depends - if there's a Depends,
     # the dependency will be called and its return value used instead of the special injection
-    if depends is None and lenient_issubclass(
-        type_annotation,
-        (
-            Request,
-            WebSocket,
-            HTTPConnection,
-            Response,
-            StarletteBackgroundTasks,
-            SecurityScopes,
-        ),
-    ):
+    type_ann_type = type(type_annotation)
+    is_special_type = (
+        depends is None
+        and type_ann_type is not types.UnionType
+        and type_ann_type is not types.GenericAlias
+        and not (
+            type_ann_type is type and type_annotation in _BUILTIN_NON_SPECIAL_TYPES
+        )
+        and lenient_issubclass(
+            type_annotation,
+            (
+                Request,
+                WebSocket,
+                HTTPConnection,
+                Response,
+                StarletteBackgroundTasks,
+                SecurityScopes,
+            ),
+        )
+    )
+    if is_special_type:
         assert field_info is None, (
             f"Cannot specify FastAPI annotation for type {type_annotation!r}"
         )
@@ -3395,7 +3565,7 @@ def analyze_param(
             field_info = params.Body(annotation=use_annotation, default=default_value)
         else:
             field_info = params.Query(annotation=use_annotation, default=default_value)
-        if get_origin(use_annotation) is Annotated:
+        if is_annotated:
             inferred_default = field_info.default
             field_info = copy_field_info(
                 field_info=field_info,
@@ -3410,6 +3580,7 @@ def analyze_param(
     field = None
     # It's a field_info, not a dependency
     if field_info is not None:
+        fi_type = type(field_info)
         # Handle field_info.in_
         if is_path_param:
             assert isinstance(field_info, params.Path), (
@@ -3417,12 +3588,15 @@ def analyze_param(
                 f" {param_name!r}"
             )
         elif (
-            isinstance(field_info, params.Param)
+            fi_type not in _KNOWN_IN_PARAM_TYPES
+            and isinstance(field_info, params.Param)
             and getattr(field_info, "in_", None) is None
         ):
             field_info.in_ = params.ParamTypes.query
         use_annotation_from_field_info = use_annotation
-        if isinstance(field_info, params.Form):
+        if fi_type not in _NON_FORM_FIELD_INFO_TYPES and isinstance(
+            field_info, params.Form
+        ):
             ensure_multipart_is_installed()
             if _get_form_union_models(field_info.annotation):
                 field_info.annotation = _add_form_union_validators(
@@ -3430,7 +3604,8 @@ def analyze_param(
                 )
         validation_alias = field_info.validation_alias
         if (
-            isinstance(field_info, params.Path)
+            validation_alias is not None
+            and isinstance(field_info, params.Path)
             and isinstance(validation_alias, AliasChoices)
             and all(isinstance(choice, str) for choice in validation_alias.choices)
         ):
@@ -3441,7 +3616,11 @@ def analyze_param(
                     field_info = copy(field_info)
                     field_info.validation_alias = choice
                     break
-        if not field_info.alias and getattr(field_info, "convert_underscores", None):
+        if (
+            not field_info.alias
+            and fi_type not in _NO_CONVERT_UNDERSCORES_TYPES
+            and getattr(field_info, "convert_underscores", None)
+        ):
             alias = param_name.replace("_", "-")
         else:
             alias = field_info.alias or param_name
