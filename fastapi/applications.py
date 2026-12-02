@@ -85,6 +85,8 @@ _DEFAULT_ASTACK_MW = AsyncExitStackMiddleware
 _DEFAULT_ASTACK_MW_CALL: Any = AsyncExitStackMiddleware.__call__
 _DEFAULT_ROUTER_CALL: Any = Router.__call__
 _DEFAULT_API_ROUTER_APP: Any = routing._DEFAULT_API_ROUTER_APP
+_DEFAULT_GET_ROUTE_PATH: Any = routing._DEFAULT_GET_ROUTE_PATH
+_ROUTING_NS: dict[str, Any] = routing.__dict__
 _DEFAULT_ASYNC_EXIT_STACK_INIT: Any = _DEFAULT_ASYNC_EXIT_STACK.__init__
 _FUSED_API_ROUTE_APP = routing._FusedAPIRouteApp
 _FUSED_API_ROUTE_APP_CALL: Any = routing._FusedAPIRouteApp.__call__
@@ -1678,6 +1680,49 @@ class FastAPI(Starlette):
                                             )
                                         return
                                     target = direct_app
+                                elif (
+                                    context_name == "fastapi_middleware_astack"
+                                    and _ROUTING_NS.get("get_route_path")
+                                    is _DEFAULT_GET_ROUTE_PATH
+                                    and _DEFAULT_ASYNC_EXIT_STACK.__new__
+                                    is object.__new__
+                                    and _DEFAULT_ASYNC_EXIT_STACK.__init__
+                                    is _DEFAULT_ASYNC_EXIT_STACK_INIT
+                                ):
+                                    started_box = [False]
+                                    trusted_direct = (
+                                        type(scope) is dict
+                                        and "fastapi.telemetry" not in scope
+                                    )
+                                    direct_exc_tuple = (
+                                        exc_handlers_tuple if trusted_direct else None
+                                    )
+                                    try:
+                                        await router._app_after_direct_miss(
+                                            scope,
+                                            receive,
+                                            send,
+                                            True,
+                                            context_name,
+                                            started_box,
+                                            trusted_direct,
+                                            direct_exc_tuple,
+                                        )
+                                    except Exception as exc:
+                                        exc_sender = _StartedSend(send)
+                                        exc_sender.started = started_box[0]
+                                        await _handle_default_middleware_exception(
+                                            exc,
+                                            scope=scope,
+                                            scope_type=scope_type,
+                                            receive=receive,
+                                            send=send,
+                                            sender=exc_sender,
+                                            exc_handlers=exc_handlers_tuple[0],
+                                            status_handlers=exc_handlers_tuple[1],
+                                            server_error_mw=server_error_mw,
+                                        )
+                                    return
                                 else:
                                     target = router._app_after_direct_miss
                             sender = _StartedSend(send)

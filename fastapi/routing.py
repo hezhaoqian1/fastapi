@@ -223,6 +223,12 @@ _CAN_FAST_STRING_CONVERTOR: bool = (
     and _DEFAULT_STRING_CONVERTOR_CONVERT.__qualname__ == "StringConvertor.convert"
     and not hasattr(_DEFAULT_STRING_CONVERTOR_CONVERT, "__wrapped__")
 )
+_DEFAULT_ROUTER_NOT_FOUND: Any = routing.Router.not_found
+_STARLETTE_ROUTING_NS: dict[str, Any] = routing.__dict__
+_DEFAULT_URL = URL
+_DEFAULT_REDIRECT_RESPONSE = RedirectResponse
+_DEFAULT_REDIRECT_RESPONSE_INIT: Any = RedirectResponse.__init__
+_DEFAULT_REDIRECT_RESPONSE_CALL: Any = RedirectResponse.__call__
 _DEFAULT_STARLETTE_REQUEST = Request
 _DEFAULT_HTTP_CONNECTION = HTTPConnection
 _DEFAULT_STARLETTE_REQUEST_INIT: Any = Request.__init__
@@ -7545,6 +7551,7 @@ _ROUTER_DISPATCH_MUTATION_ATTRS = frozenset(
         "form_limits",
         "include_context",
         "original_router",
+        "_low_priority_routes",
     }
 )
 _ROUTER_ALWAYS_MARK_ATTRS = frozenset({"matches", "handle", "_get_routes_version"})
@@ -12760,6 +12767,9 @@ class _FusedAPIRouteApp:
                     scope[mw_context_name] = previous_mw_astack
 
 
+_FUSED_API_ROUTE_APP_CALL: Any = _FusedAPIRouteApp.__call__
+
+
 def _build_default_api_route_app(route: "APIRoute") -> ASGIApp:
     target = cast(_APIRouteLike, route)
     effective_context = _effective_route_context_var.get()
@@ -13933,6 +13943,9 @@ class _IncludedRouter(BaseRoute):
         default_factory=list
     )
     _effective_low_priority_routes_version: int | None = None
+    _effective_low_priority_global_version: int = -1
+    _effective_low_priority_mutation_version: int = -1
+    _effective_low_priority_can_use_global: bool = False
 
     def __setattr__(self, name: str, value: Any) -> None:
         should_mark = name in _ROUTER_DISPATCH_MUTATION_ATTRS and (
@@ -14093,15 +14106,41 @@ class _IncludedRouter(BaseRoute):
         return self._get_candidates_state().candidates
 
     def effective_low_priority_routes(self) -> list["_EffectiveRouteContext"]:
-        routes_version = self.original_router._get_routes_version()
-        if routes_version == self._effective_low_priority_routes_version:
+        orig_router = self.original_router
+        orig_lp = orig_router._low_priority_routes
+        if (
+            self._effective_low_priority_can_use_global
+            and self._effective_low_priority_routes_version is not None
+            and self._effective_low_priority_global_version == _global_routes_version
+            and self._effective_low_priority_mutation_version == _route_mutation_version
+            and APIRouter._get_routes_version is _DEFAULT_GET_ROUTES_VERSION
+            and "_get_routes_version" not in orig_router.__dict__
+            and type(orig_lp) is _TrackedRouteList
+            and orig_lp._router_ref() is orig_router
+        ):
+            return self._effective_low_priority_routes
+        routes_version = orig_router._get_routes_version()
+        if (
+            routes_version == self._effective_low_priority_routes_version
+            and _route_mutation_version == self._effective_low_priority_mutation_version
+        ):
             return self._effective_low_priority_routes
         with self._effective_routes_lock:
-            routes_version = self.original_router._get_routes_version()
-            if routes_version == self._effective_low_priority_routes_version:
+            global_version = _global_routes_version
+            mutation_version = _route_mutation_version
+            routes_version = orig_router._get_routes_version()
+            can_use_global = _can_router_use_global_lp_version(orig_router, set())
+            if (
+                routes_version == self._effective_low_priority_routes_version
+                and mutation_version == self._effective_low_priority_mutation_version
+            ):
+                self._effective_low_priority_can_use_global = can_use_global
+                self._effective_low_priority_global_version = (
+                    global_version if can_use_global else -1
+                )
                 return self._effective_low_priority_routes
             effective_low_priority_routes: list[_EffectiveRouteContext] = []
-            for route in self.original_router._low_priority_routes:
+            for route in orig_router._low_priority_routes:
                 route_context = self._build_effective_context(route)
                 if route_context is not None:
                     if not isinstance(route, APIRoute):
@@ -14110,7 +14149,7 @@ class _IncludedRouter(BaseRoute):
                             effective_route.handle, self.include_context.max_body_size
                         )
                     effective_low_priority_routes.append(route_context)
-            for route in self.original_router.routes:
+            for route in orig_router.routes:
                 if isinstance(route, _IncludedRouter):
                     child_context = self.include_context.combine(route.include_context)
                     child_branch = _IncludedRouter(
@@ -14122,6 +14161,11 @@ class _IncludedRouter(BaseRoute):
                     )
             self._effective_low_priority_routes = effective_low_priority_routes
             self._effective_low_priority_routes_version = routes_version
+            self._effective_low_priority_mutation_version = mutation_version
+            self._effective_low_priority_can_use_global = can_use_global
+            self._effective_low_priority_global_version = (
+                global_version if can_use_global else -1
+            )
             return effective_low_priority_routes
 
     def _build_effective_context(
@@ -15147,6 +15191,105 @@ _DirectSingleParamEntry = tuple[
     Any,
     tuple[routing.Route | _FlattenedIncludedEntry, ...],
 ]
+_DirectMultiParamEntry = tuple[
+    routing.Route | _FlattenedIncludedEntry,
+    bool,
+    re.Pattern[str] | None,
+    tuple[tuple[int, str, Any], ...],
+    tuple[routing.Route | _FlattenedIncludedEntry, ...],
+]
+_MultiParamTrieNode = tuple[
+    dict[str, Any] | None,
+    Any,
+    dict[str, _DirectMultiParamEntry] | None,
+]
+
+
+def _parse_fixed_segment_pattern(
+    d_path: str,
+    d_regex: re.Pattern[str],
+    d_convs: dict[str, Any],
+) -> tuple[tuple[str | None, ...], tuple[tuple[int, str, Any], ...]] | None:
+    if not d_convs or not d_path.startswith("/") or "\n" in d_path:
+        return None
+    raw_segs = d_path.split("/")[1:]
+    struct_parts: list[str | None] = []
+    param_specs: list[tuple[int, str, Any]] = []
+    rx_parts: list[str] = []
+    seen_names: set[str] = set()
+    for seg_i, seg in enumerate(raw_segs):
+        if "{" not in seg and "}" not in seg:
+            struct_parts.append(seg)
+            rx_parts.append(re.escape(seg))
+            continue
+        if not (seg.startswith("{") and seg.endswith("}")):
+            return None
+        spec = seg[1:-1]
+        if not spec or "{" in spec or "}" in spec:
+            return None
+        if ":" in spec:
+            pname, conv_name = spec.split(":", 1)
+            if conv_name != "str" or not pname:
+                return None
+        else:
+            pname = spec
+        if pname in seen_names:
+            return None
+        conv = d_convs.get(pname)
+        if (
+            conv is None
+            or type(conv) is not _DEFAULT_STRING_CONVERTOR
+            or "convert" in conv.__dict__
+        ):
+            return None
+        seen_names.add(pname)
+        struct_parts.append(None)
+        param_specs.append((seg_i + 1, pname, conv))
+        rx_parts.append(f"(?P<{pname}>[^/]+)")
+    if len(param_specs) != len(d_convs):
+        return None
+    expected_rx = "^/" + "/".join(rx_parts) + "$"
+    if d_regex.pattern != expected_rx or d_regex.flags != re.UNICODE:
+        return None
+    return tuple(struct_parts), tuple(param_specs)
+
+
+def _can_router_use_global_lp_version(router: "APIRouter", seen: set[int]) -> bool:
+    router_id = id(router)
+    if router_id in seen:
+        return True
+    if (
+        type(router) is not APIRouter
+        or APIRouter._get_routes_version is not _DEFAULT_GET_ROUTES_VERSION
+        or "_get_routes_version" in router.__dict__
+    ):
+        return False
+    routes_list = router._routes
+    if (
+        type(routes_list) is not _TrackedRouteList
+        or routes_list._router_ref() is not router
+    ):
+        return False
+    lp_list = router._low_priority_routes
+    if type(lp_list) is not _TrackedRouteList or lp_list._router_ref() is not router:
+        return False
+    seen.add(router_id)
+    for route in routes_list:
+        if isinstance(route, _IncludedRouter):
+            if not _can_router_use_global_lp_version(route.original_router, seen):
+                return False
+    return True
+
+
+def _freeze_multi_param_trie(node: list[Any]) -> _MultiParamTrieNode:
+    lit_mut = node[0]
+    lit_frozen = (
+        {k: _freeze_multi_param_trie(v) for k, v in lit_mut.items()}
+        if lit_mut
+        else None
+    )
+    param_frozen = _freeze_multi_param_trie(node[1]) if node[1] is not None else None
+    return (lit_frozen, param_frozen, node[2])
 
 
 @dataclass(frozen=True, slots=True)
@@ -15156,10 +15299,16 @@ class _AppDispatchState:
     global_version: int
     mutation_version: int
     has_flattened_included: bool
+    has_low_priority_routes: bool
+    has_opaque_dynamic: bool
     static_http_routes: dict[str, tuple[_TopLevelStaticEntry, ...]]
     direct_static_http: dict[tuple[str, str], _DirectStaticEntry]
     direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry]
+    direct_multi_param_trie: dict[int, _MultiParamTrieNode]
     dynamic_candidates: tuple[_TopLevelDynamicEntry, ...]
+    dynamic_by_first_seg: dict[str, tuple[_TopLevelDynamicEntry, ...]] | None
+    dynamic_wildcard: tuple[_TopLevelDynamicEntry, ...]
+    bucketed_route_dicts: tuple[dict[str, Any], ...]
     non_http_candidates: tuple[BaseRoute, ...]
     starlette_route_guards: tuple[tuple[routing.Route, re.Pattern[str]], ...]
 
@@ -15169,13 +15318,13 @@ def _try_flatten_included_router_http(
     parent_form_limits: tuple[_FormLimits, ...],
     seen_router_ids: set[int],
     flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]],
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, bool]:
     if (
         type(inc) is not _IncludedRouter
         or "matches" in inc.__dict__
         or "handle" in inc.__dict__
     ):
-        return False, False
+        return False, False, True
     orig_router = inc.original_router
     if (
         type(orig_router) is not APIRouter
@@ -15184,16 +15333,16 @@ def _try_flatten_included_router_http(
         or type(orig_router)._get_routes_version is not _DEFAULT_GET_ROUTES_VERSION
         or "_get_routes_version" in orig_router.__dict__
     ):
-        return False, False
+        return False, False, True
     orig_routes = orig_router.routes
     if (
         type(orig_routes) is not _TrackedRouteList
         or orig_routes._router_ref() is not orig_router
     ):
-        return False, False
+        return False, False, True
     orig_id = id(orig_router)
     if orig_id in seen_router_ids:
-        return False, False
+        return False, False, True
     seen_router_ids.add(orig_id)
     try:
         cand_state = inc._get_candidates_state()
@@ -15201,16 +15350,26 @@ def _try_flatten_included_router_http(
         chain_limits = (
             (*parent_form_limits, inc_limits) if inc_limits else parent_form_limits
         )
+        orig_lp = orig_router._low_priority_routes
+        has_lp = (
+            bool(orig_lp)
+            or type(orig_lp) is not _TrackedRouteList
+            or orig_lp._router_ref() is not orig_router
+        )
         has_ws = False
         for cand in cand_state.candidates:
             if isinstance(cand, _IncludedRouter):
-                child_ok, child_has_ws = _try_flatten_included_router_http(
-                    cand, chain_limits, seen_router_ids, flat_items
+                child_ok, child_has_ws, child_has_lp = (
+                    _try_flatten_included_router_http(
+                        cand, chain_limits, seen_router_ids, flat_items
+                    )
                 )
                 if not child_ok:
-                    return False, False
+                    return False, False, True
                 if child_has_ws:
                     has_ws = True
+                if child_has_lp:
+                    has_lp = True
                 continue
             orig_route = cand.original_route
             orig_type = type(orig_route)
@@ -15218,7 +15377,7 @@ def _try_flatten_included_router_http(
                 has_ws = True
                 continue
             if orig_type is not APIRoute or "matches" in orig_route.__dict__:
-                return False, False
+                return False, False, True
             route_path = cand.path
             path_regex = cand.path_regex
             entry = _FlattenedIncludedEntry(
@@ -15255,7 +15414,7 @@ def _try_flatten_included_router_http(
                             route_path if brace_idx == -1 else route_path[:brace_idx]
                         )
                 flat_items.append((False, dyn_prefix, entry))
-        return True, has_ws
+        return True, has_ws, has_lp
     finally:
         seen_router_ids.remove(orig_id)
 
@@ -15394,6 +15553,8 @@ def _build_app_dispatch_state(
     *,
     routes_obj: _TrackedRouteList,
     routes_snapshot: tuple[BaseRoute, ...],
+    low_priority_routes_obj: list[BaseRoute],
+    router_self: "APIRouter",
     version: int,
     global_version: int,
     mutation_version: int,
@@ -15403,6 +15564,12 @@ def _build_app_dispatch_state(
     non_http_candidates: list[BaseRoute] = []
     starlette_route_guards: list[tuple[routing.Route, re.Pattern[str]]] = []
     has_flattened_included = False
+    has_low_priority_routes = (
+        bool(low_priority_routes_obj)
+        or type(low_priority_routes_obj) is not _TrackedRouteList
+        or low_priority_routes_obj._router_ref() is not router_self
+    )
+    has_opaque_dynamic = False
     next_idx = 0
 
     for route in routes_snapshot:
@@ -15412,6 +15579,7 @@ def _build_app_dispatch_state(
             next_idx += 1
             http_route = cast(routing.Route, route)
             if "matches" in http_route.__dict__:
+                has_opaque_dynamic = True
                 dynamic_candidates.append(
                     (idx, route, _TOP_LEVEL_OTHER, "", False, None)
                 )
@@ -15467,11 +15635,13 @@ def _build_app_dispatch_state(
 
         if isinstance(route, _IncludedRouter):
             flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]] = []
-            flattened_ok, flattened_has_ws = _try_flatten_included_router_http(
-                route, (), set(), flat_items
+            flattened_ok, flattened_has_ws, flattened_has_lp = (
+                _try_flatten_included_router_http(route, (), set(), flat_items)
             )
             if flattened_ok:
                 has_flattened_included = True
+                if flattened_has_lp:
+                    has_low_priority_routes = True
                 if flattened_has_ws:
                     non_http_candidates.append(route)
                 for is_static, path_or_prefix, flat_entry in flat_items:
@@ -15493,6 +15663,8 @@ def _build_app_dispatch_state(
                             )
                         )
                 continue
+            has_low_priority_routes = True
+            has_opaque_dynamic = True
             non_http_candidates.append(route)
             idx = next_idx
             next_idx += 1
@@ -15500,6 +15672,7 @@ def _build_app_dispatch_state(
                 (idx, route, _TOP_LEVEL_INCLUDED_ROUTER, "", False, None)
             )
         else:
+            has_opaque_dynamic = True
             non_http_candidates.append(route)
             idx = next_idx
             next_idx += 1
@@ -15563,6 +15736,7 @@ def _build_app_dispatch_state(
             prior_targets.append(static_target)
 
     direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry] = {}
+    sp_inserted_ids: set[int] = set()
     if dynamic_candidates:
         sp_priors: dict[str, list[routing.Route | _FlattenedIncludedEntry]] = {}
         sp_shadowed_dirs: set[str] = set()
@@ -15641,6 +15815,7 @@ def _build_app_dispatch_state(
                                 sp_conv,
                                 prior_tuple,
                             )
+                    sp_inserted_ids.add(id(dyn_target))
                     sp_priors.setdefault(p_dir, []).append(dyn_target)
                     sp_prior_dyn.append((p_dir, dyn_prefix))
                 else:
@@ -15649,24 +15824,350 @@ def _build_app_dispatch_state(
             else:
                 sp_prior_dyn.append((None, dyn_prefix))
 
+    mp_trie_roots_mut: dict[int, list[Any]] = {}
+    if dynamic_candidates:
+        mp_prior_opaque: list[str] = []
+        mp_prior_fixed: dict[
+            int,
+            list[
+                tuple[tuple[str | None, ...], routing.Route | _FlattenedIncludedEntry]
+            ],
+        ] = {}
+        mp_leaf_priors: dict[
+            tuple[str | None, ...],
+            list[routing.Route | _FlattenedIncludedEntry],
+        ] = {}
+        mp_shadowed_structs: set[tuple[str | None, ...]] = set()
+        for (
+            _dyn_idx,
+            dyn_target,
+            kind,
+            dyn_prefix,
+            is_api_route,
+            built_regex,
+        ) in dynamic_candidates:
+            if kind in (_TOP_LEVEL_OTHER, _TOP_LEVEL_INCLUDED_ROUTER):
+                mp_prior_opaque.append("")
+                continue
+            if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
+                eff_c = dyn_target.effective_context
+                d_path = eff_c.path
+                d_regex = eff_c.path_regex
+                d_convs = eff_c.param_convertors
+                d_methods = eff_c.methods
+            else:
+                d_path = dyn_target.path
+                d_regex = dyn_target.path_regex
+                d_convs = dyn_target.param_convertors
+                d_methods = dyn_target.methods
+            mp_parsed = _parse_fixed_segment_pattern(d_path, d_regex, d_convs)
+            if mp_parsed is None:
+                mp_prior_opaque.append(dyn_prefix)
+                continue
+            struct_key, param_specs = mp_parsed
+            seg_count = len(struct_key)
+            mp_shadowed = struct_key in mp_shadowed_structs
+            if not mp_shadowed and mp_prior_opaque:
+                for q_pref in mp_prior_opaque:
+                    if (
+                        not q_pref
+                        or not dyn_prefix
+                        or dyn_prefix.startswith(q_pref)
+                        or q_pref.startswith(dyn_prefix)
+                    ):
+                        mp_shadowed = True
+                        break
+            if not mp_shadowed:
+                prior_same_len = mp_prior_fixed.get(seg_count)
+                if prior_same_len is not None:
+                    for q_struct, _q_target in prior_same_len:
+                        if q_struct == struct_key:
+                            continue
+                        is_disjoint = False
+                        for a_seg, b_seg in zip(q_struct, struct_key, strict=True):
+                            if (
+                                a_seg is not None
+                                and b_seg is not None
+                                and a_seg != b_seg
+                            ):
+                                is_disjoint = True
+                                break
+                        if not is_disjoint:
+                            mp_shadowed = True
+                            break
+            if (
+                not mp_shadowed
+                and is_api_route
+                and d_methods
+                and id(dyn_target) not in sp_inserted_ids
+            ):
+                root_mut: list[Any] | None = mp_trie_roots_mut.get(seg_count)
+                if root_mut is None:
+                    root_mut = [{}, None, None]
+                    mp_trie_roots_mut[seg_count] = root_mut
+                cur_node: list[Any] = root_mut
+                for seg_tok in struct_key:
+                    if seg_tok is not None:
+                        lit_map: dict[str, list[Any]] = cur_node[0]
+                        nxt_node: list[Any] | None = lit_map.get(seg_tok)
+                        if nxt_node is None:
+                            nxt_node = [{}, None, None]
+                            lit_map[seg_tok] = nxt_node
+                        cur_node = nxt_node
+                    else:
+                        nxt_param: list[Any] | None = cur_node[1]
+                        if nxt_param is None:
+                            nxt_param = [{}, None, None]
+                            cur_node[1] = nxt_param
+                        cur_node = nxt_param
+                leaf_methods: dict[str, _DirectMultiParamEntry] | None = cur_node[2]
+                if leaf_methods is None:
+                    leaf_methods = {}
+                    cur_node[2] = leaf_methods
+                prior_mp_tuple = tuple(mp_leaf_priors.get(struct_key, ()))
+                for m in d_methods:
+                    if m not in leaf_methods:
+                        leaf_methods[m] = (
+                            dyn_target,
+                            is_api_route,
+                            built_regex,
+                            param_specs,
+                            prior_mp_tuple,
+                        )
+            elif mp_shadowed or not d_methods:
+                mp_shadowed_structs.add(struct_key)
+            mp_leaf_priors.setdefault(struct_key, []).append(dyn_target)
+            mp_prior_fixed.setdefault(seg_count, []).append((struct_key, dyn_target))
+
+    direct_multi_param_trie: dict[int, _MultiParamTrieNode] = {
+        sc: _freeze_multi_param_trie(root_mut)
+        for sc, root_mut in mp_trie_roots_mut.items()
+    }
+
     compacted_dynamic = (
         _compact_flattened_dynamic_candidates(dynamic_candidates)
         if has_flattened_included
         else tuple(dynamic_candidates)
     )
+    seg_buckets: dict[str, list[_TopLevelDynamicEntry]] = {}
+    wildcard_entries: list[_TopLevelDynamicEntry] = []
+    bucketed_dicts_list: list[dict[str, Any]] = []
+    seen_bucketed_dict_ids: set[int] = set()
+    for d_entry in compacted_dynamic:
+        d_pref = d_entry[3]
+        if d_pref.startswith("/"):
+            s2 = d_pref.find("/", 1)
+            if s2 > 1:
+                seg_buckets.setdefault(d_pref[1:s2], []).append(d_entry)
+                d_kind = d_entry[2]
+                if d_kind == _TOP_LEVEL_FLATTENED_PREFIX_GROUP:
+                    for _sub_i, sub_flat, _sub_p in d_entry[1]:
+                        r_d = sub_flat.original_route.__dict__
+                        r_d_id = id(r_d)
+                        if r_d_id not in seen_bucketed_dict_ids:
+                            seen_bucketed_dict_ids.add(r_d_id)
+                            bucketed_dicts_list.append(r_d)
+                elif d_kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
+                    r_d = d_entry[1].original_route.__dict__
+                    r_d_id = id(r_d)
+                    if r_d_id not in seen_bucketed_dict_ids:
+                        seen_bucketed_dict_ids.add(r_d_id)
+                        bucketed_dicts_list.append(r_d)
+                elif d_kind == _TOP_LEVEL_DYNAMIC_HTTP:
+                    r_d = d_entry[1].__dict__
+                    r_d_id = id(r_d)
+                    if r_d_id not in seen_bucketed_dict_ids:
+                        seen_bucketed_dict_ids.add(r_d_id)
+                        bucketed_dicts_list.append(r_d)
+                continue
+        wildcard_entries.append(d_entry)
+    dynamic_by_first_seg: dict[str, tuple[_TopLevelDynamicEntry, ...]] | None
+    dynamic_wildcard: tuple[_TopLevelDynamicEntry, ...]
+    bucketed_route_dicts: tuple[dict[str, Any], ...]
+    if seg_buckets and len(wildcard_entries) * len(seg_buckets) <= 512:
+        if wildcard_entries:
+            dynamic_by_first_seg = {
+                seg: tuple(sorted(bucket + wildcard_entries, key=lambda x: x[0]))
+                for seg, bucket in seg_buckets.items()
+            }
+        else:
+            dynamic_by_first_seg = {
+                seg: tuple(bucket) for seg, bucket in seg_buckets.items()
+            }
+        dynamic_wildcard = tuple(wildcard_entries)
+        bucketed_route_dicts = tuple(bucketed_dicts_list)
+    else:
+        dynamic_by_first_seg = None
+        dynamic_wildcard = compacted_dynamic
+        bucketed_route_dicts = ()
+
     return _AppDispatchState(
         routes_obj=routes_obj,
         version=version,
         global_version=global_version,
         mutation_version=mutation_version,
         has_flattened_included=has_flattened_included,
+        has_low_priority_routes=has_low_priority_routes,
+        has_opaque_dynamic=has_opaque_dynamic,
         static_http_routes=static_http_routes,
         direct_static_http=direct_static_http,
         direct_single_param_http=direct_single_param_http,
+        direct_multi_param_trie=direct_multi_param_trie,
         dynamic_candidates=compacted_dynamic,
+        dynamic_by_first_seg=dynamic_by_first_seg,
+        dynamic_wildcard=dynamic_wildcard,
+        bucketed_route_dicts=bucketed_route_dicts,
         non_http_candidates=tuple(non_http_candidates),
         starlette_route_guards=tuple(starlette_route_guards),
     )
+
+
+def _check_indexed_redirect_slashes(
+    state: _AppDispatchState,
+    scope: Scope,
+    redirect_scope_path: str,
+    manage_mw_astack: bool,
+    mw_context_name: str,
+    mw_stack: AsyncExitStack | None,
+    send: Send,
+    started_box: list[bool] | None,
+    tracked_send: Send,
+) -> tuple[bool, bool, Scope | None, AsyncExitStack | None, Send]:
+    redirect_scope: Scope | None = None
+    if (
+        _CAN_FAST_GET_ROUTE_PATH
+        and get_route_path is _DEFAULT_GET_ROUTE_PATH
+        and not ("root_path" in scope and scope["root_path"])
+    ):
+        redirect_path = redirect_scope_path
+    else:
+        redirect_scope = dict(scope)
+        redirect_scope["path"] = redirect_scope_path
+        redirect_path = get_route_path(redirect_scope)
+
+    if not redirect_path.startswith("/") or "\n" in redirect_path:
+        return False, False, redirect_scope, mw_stack, tracked_send
+
+    r_static = state.static_http_routes.get(redirect_path)
+    r_static_idx: int | None = None
+    if r_static is not None:
+        for s_idx, s_target, _s_is_api, s_built_rx in r_static:
+            if isinstance(s_target, _FlattenedIncludedEntry):
+                if "matches" in s_target.original_route.__dict__:
+                    return False, False, redirect_scope, mw_stack, tracked_send
+            elif (
+                "matches" in s_target.__dict__ or s_target.path_regex is not s_built_rx
+            ):
+                return False, False, redirect_scope, mw_stack, tracked_send
+            r_static_idx = s_idx
+            break
+
+    if r_static_idx == 0:
+        return True, True, redirect_scope, mw_stack, tracked_send
+
+    r_by_first = state.dynamic_by_first_seg
+    if r_by_first is not None:
+        for r_dict in state.bucketed_route_dicts:
+            if "matches" in r_dict:
+                return False, False, redirect_scope, mw_stack, tracked_send
+        rs2 = redirect_path.find("/", 1)
+        r_first = redirect_path[1:rs2] if rs2 != -1 else redirect_path[1:]
+        r_dyn_iter = r_by_first.get(r_first, state.dynamic_wildcard)
+    else:
+        r_dyn_iter = state.dynamic_candidates
+
+    r_fast_str = (
+        _CAN_FAST_STRING_CONVERTOR
+        and _DEFAULT_STRING_CONVERTOR.convert is _DEFAULT_STRING_CONVERTOR_CONVERT
+    )
+    for (
+        r_dyn_idx,
+        r_dyn_route,
+        r_kind,
+        r_dyn_prefix,
+        _r_is_api,
+        r_built_rx,
+    ) in r_dyn_iter:
+        if r_static_idx is not None and r_dyn_idx > r_static_idx:
+            return True, True, redirect_scope, mw_stack, tracked_send
+        if r_kind == _TOP_LEVEL_FLATTENED_PREFIX_GROUP:
+            if not redirect_path.startswith(r_dyn_prefix):
+                continue
+            for r_sub_idx, r_flat, r_sub_prefix in r_dyn_route:
+                if r_static_idx is not None and r_sub_idx > r_static_idx:
+                    return True, True, redirect_scope, mw_stack, tracked_send
+                if "matches" in r_flat.original_route.__dict__:
+                    return False, False, redirect_scope, mw_stack, tracked_send
+                if r_sub_prefix and not redirect_path.startswith(r_sub_prefix):
+                    continue
+                r_eff = r_flat.effective_context
+                r_m = r_eff.path_regex.match(redirect_path)
+                if r_m is not None:
+                    r_convs = r_eff.param_convertors
+                    for r_k, r_v in r_m.groupdict().items():
+                        r_c = r_convs[r_k]
+                        if (
+                            not r_fast_str
+                            or type(r_c) is not _DEFAULT_STRING_CONVERTOR
+                            or "convert" in r_c.__dict__
+                        ):
+                            r_c.convert(r_v)
+                    return True, True, redirect_scope, mw_stack, tracked_send
+            continue
+        if r_kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
+            if "matches" in r_dyn_route.original_route.__dict__:
+                return False, False, redirect_scope, mw_stack, tracked_send
+            if r_dyn_prefix and not redirect_path.startswith(r_dyn_prefix):
+                continue
+            r_eff = r_dyn_route.effective_context
+            r_m = r_eff.path_regex.match(redirect_path)
+            if r_m is not None:
+                r_convs = r_eff.param_convertors
+                for r_k, r_v in r_m.groupdict().items():
+                    r_c = r_convs[r_k]
+                    if (
+                        not r_fast_str
+                        or type(r_c) is not _DEFAULT_STRING_CONVERTOR
+                        or "convert" in r_c.__dict__
+                    ):
+                        r_c.convert(r_v)
+                return True, True, redirect_scope, mw_stack, tracked_send
+            continue
+        if r_kind == _TOP_LEVEL_DYNAMIC_HTTP:
+            if "matches" in r_dyn_route.__dict__:
+                return False, False, redirect_scope, mw_stack, tracked_send
+            if (
+                r_dyn_prefix
+                and r_dyn_route.path_regex is r_built_rx
+                and not redirect_path.startswith(r_dyn_prefix)
+            ):
+                continue
+            r_m = r_dyn_route.path_regex.match(redirect_path)
+            if r_m is not None:
+                r_convs = r_dyn_route.param_convertors
+                for r_k, r_v in r_m.groupdict().items():
+                    r_c = r_convs[r_k]
+                    if (
+                        not r_fast_str
+                        or type(r_c) is not _DEFAULT_STRING_CONVERTOR
+                        or "convert" in r_c.__dict__
+                    ):
+                        r_c.convert(r_v)
+                return True, True, redirect_scope, mw_stack, tracked_send
+            continue
+        if redirect_scope is None:
+            redirect_scope = dict(scope)
+            redirect_scope["path"] = redirect_scope_path
+        if manage_mw_astack and mw_stack is None:
+            mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+            scope[mw_context_name] = mw_stack
+            redirect_scope[mw_context_name] = mw_stack
+            if started_box is not None:
+                tracked_send = _FusedTrackedSend(send, started_box)
+        r_match, _ = r_dyn_route.matches(redirect_scope)
+        if r_match != Match.NONE:
+            return True, True, redirect_scope, mw_stack, tracked_send
+    return True, r_static_idx is not None, redirect_scope, mw_stack, tracked_send
 
 
 class APIRouter(routing.Router):
@@ -16016,7 +16517,7 @@ class APIRouter(routing.Router):
         self.form_limits = _validate_form_limits(form_limits)
         self.strict_content_type = strict_content_type
         self.max_body_size = max_body_size
-        self._low_priority_routes: list[BaseRoute] = []
+        self._low_priority_routes: list[BaseRoute] = _TrackedRouteList(self)
         self._frontend_routes: _FrontendRouteGroup | None = None
 
     @property
@@ -16046,6 +16547,8 @@ class APIRouter(routing.Router):
         )
         super().__setattr__(name, value)
         if should_mark:
+            if name == "_low_priority_routes":
+                self._mark_routes_changed()
             _mark_route_mutated()
 
     def __delattr__(self, name: str) -> None:
@@ -16087,6 +16590,8 @@ class APIRouter(routing.Router):
         new_state = _build_app_dispatch_state(
             routes_obj=routes,
             routes_snapshot=snapshot,
+            low_priority_routes_obj=self._low_priority_routes,
+            router_self=self,
             version=version,
             global_version=global_version,
             mutation_version=mutation_version,
@@ -16625,7 +17130,185 @@ class APIRouter(routing.Router):
                                         mount=False,
                                     )
                                 return top_app
+
+        if (
+            "\n" not in route_path
+            and state.direct_multi_param_trie
+            and route_path.startswith("/")
+            and route_path not in state.static_http_routes
+            and _CAN_FAST_STRING_CONVERTOR
+            and _DEFAULT_STRING_CONVERTOR.convert is _DEFAULT_STRING_CONVERTOR_CONVERT
+        ):
+            return self._resolve_direct_multi_param_http(
+                state, scope, route_path, method
+            )
         return None
+
+    def _resolve_direct_multi_param_http(
+        self,
+        state: _AppDispatchState,
+        scope: Scope,
+        route_path: str,
+        method: str,
+    ) -> ASGIApp | None:
+        mp_segs = route_path.split("/")
+        seg_count = len(mp_segs) - 1
+        mp_trie = state.direct_multi_param_trie
+        if seg_count not in mp_trie:
+            return None
+        mp_node: _MultiParamTrieNode = mp_trie[seg_count]
+        for seg_i in range(1, len(mp_segs)):
+            seg_val = mp_segs[seg_i]
+            lit_map = mp_node[0]
+            if lit_map is not None and seg_val in lit_map:
+                mp_node = lit_map[seg_val]
+            else:
+                nxt_mp = mp_node[1]
+                if nxt_mp is None or not seg_val:
+                    return None
+                mp_node = nxt_mp
+        mp_leaf = mp_node[2]
+        if mp_leaf is None or method not in mp_leaf:
+            return None
+        (
+            mp_target,
+            mp_is_api,
+            mp_built_regex,
+            mp_param_specs,
+            mp_priors,
+        ) = mp_leaf[method]
+        if mp_priors:
+            for prior_target in mp_priors:
+                if isinstance(prior_target, _FlattenedIncludedEntry):
+                    if "matches" in prior_target.original_route.__dict__:
+                        return None
+                    prior_eff = prior_target.effective_context
+                    prior_methods_mp: set[str] | None = prior_eff.methods
+                    prior_convs = prior_eff.param_convertors
+                else:
+                    if "matches" in prior_target.__dict__:
+                        return None
+                    prior_methods_mp = prior_target.methods
+                    prior_convs = prior_target.param_convertors
+                if (
+                    not prior_methods_mp
+                    or method in prior_methods_mp
+                    or type(prior_convs) is not dict
+                ):
+                    return None
+                for prior_conv in prior_convs.values():
+                    if (
+                        type(prior_conv) is not _DEFAULT_STRING_CONVERTOR
+                        or "convert" in prior_conv.__dict__
+                    ):
+                        return None
+        if isinstance(mp_target, _FlattenedIncludedEntry):
+            flat_entry = mp_target
+            orig_route = flat_entry.original_route
+            eff_ctx = flat_entry.effective_context
+            flat_methods = eff_ctx.methods
+            if not (
+                type(orig_route) is APIRoute
+                and "matches" not in orig_route.__dict__
+                and "handle" not in orig_route.__dict__
+                and flat_methods
+                and method in flat_methods
+                and type(p_convs := eff_ctx.param_convertors) is dict
+            ):
+                return None
+            for _seg_idx, p_name, p_conv in mp_param_specs:
+                try:
+                    cur_conv = p_convs[p_name]
+                except KeyError:
+                    return None
+                if cur_conv is not p_conv or "convert" in p_conv.__dict__:
+                    return None
+            eff_app = eff_ctx._app
+            if eff_app is None:
+                if "router" not in scope:
+                    scope["router"] = self
+                eff_app = eff_ctx.app
+            if eff_app is None:
+                return None
+            if self.form_limits:
+                _apply_router_form_limits(scope, self.form_limits)
+            if "router" not in scope:
+                scope["router"] = self
+            if flat_entry.form_limits_chain:
+                for lim in flat_entry.form_limits_chain:
+                    _apply_router_form_limits(scope, lim)
+            existing_params = scope["path_params"] if "path_params" in scope else None
+            mp_pp: dict[str, Any] = dict(existing_params) if existing_params else {}
+            for seg_idx, p_name, _p_conv in mp_param_specs:
+                mp_pp[p_name] = mp_segs[seg_idx]
+            scope["endpoint"] = eff_ctx.endpoint
+            scope["path_params"] = mp_pp
+            scope["route"] = orig_route
+            if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+                _route_selected(
+                    scope=scope,
+                    path=getattr(eff_ctx.starlette_route, "path_format", None)
+                    or eff_ctx.path_format,
+                    mount=False,
+                )
+            mp_fastapi_scope: Any = (
+                scope[_FASTAPI_SCOPE_KEY]
+                if _FASTAPI_SCOPE_KEY in scope
+                else _SCOPE_MISSING
+            )
+            if type(mp_fastapi_scope) is dict:
+                mp_fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = flat_entry.owner_router
+                mp_fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = eff_ctx
+            elif mp_fastapi_scope is _SCOPE_MISSING:
+                scope[_FASTAPI_SCOPE_KEY] = {
+                    _FASTAPI_INCLUDED_ROUTER_KEY: flat_entry.owner_router,
+                    _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: eff_ctx,
+                }
+            else:
+                fastapi_scope = _get_fastapi_scope(scope)
+                fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = flat_entry.owner_router
+                fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = eff_ctx
+            return eff_app
+        top_route = mp_target
+        top_methods = top_route.methods
+        if not (
+            mp_is_api
+            and type(top_route) is APIRoute
+            and routing.Route.handle is _DEFAULT_STARLETTE_ROUTE_HANDLE
+            and "matches" not in top_route.__dict__
+            and "handle" not in top_route.__dict__
+            and top_route.path_regex is mp_built_regex
+            and top_methods
+            and method in top_methods
+            and type(p_convs := top_route.param_convertors) is dict
+        ):
+            return None
+        for _seg_idx, p_name, p_conv in mp_param_specs:
+            try:
+                cur_conv = p_convs[p_name]
+            except KeyError:
+                return None
+            if cur_conv is not p_conv or "convert" in p_conv.__dict__:
+                return None
+        if "router" not in scope:
+            scope["router"] = self
+        top_app = top_route.app
+        if self.form_limits:
+            _apply_router_form_limits(scope, self.form_limits)
+        existing_params = scope["path_params"] if "path_params" in scope else None
+        mp_pp = dict(existing_params) if existing_params else {}
+        for seg_idx, p_name, _p_conv in mp_param_specs:
+            mp_pp[p_name] = mp_segs[seg_idx]
+        scope["endpoint"] = top_route.endpoint
+        scope["path_params"] = mp_pp
+        scope["route"] = top_route
+        if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+            _route_selected(
+                scope=scope,
+                path=getattr(top_route, "path_format", None),
+                mount=False,
+            )
+        return top_app
 
     async def app(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope["type"]
@@ -16640,200 +17323,430 @@ class APIRouter(routing.Router):
         await self._app_after_direct_miss(scope, receive, send)
 
     async def _app_after_direct_miss(
-        self, scope: Scope, receive: Receive, send: Send
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        manage_mw_astack: bool = False,
+        mw_context_name: str = "fastapi_middleware_astack",
+        started_box: list[bool] | None = None,
+        trusted_from_fastapi: bool = False,
+        exc_handlers_tuple: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
     ) -> None:
         scope_type = scope["type"]
         assert scope_type in ("http", "websocket", "lifespan")
 
-        if self.form_limits and scope_type == "http":
-            _apply_router_form_limits(scope, self.form_limits)
-        if "router" not in scope:
-            scope["router"] = self
-
-        if scope_type == "lifespan":
-            await self.lifespan(scope, receive, send)
-            return
-
-        routes = (
-            self._routes
-            if type(self) is APIRouter
-            and APIRouter.routes is _DEFAULT_API_ROUTER_ROUTES
-            else self.routes
+        mw_stack: AsyncExitStack | None = None
+        previous_mw_astack: Any = (
+            scope.get(mw_context_name, _SCOPE_MISSING)
+            if manage_mw_astack
+            else _SCOPE_MISSING
         )
-        fastapi_scope_val = scope.get(_FASTAPI_SCOPE_KEY)
-        has_eff_ctx = (
-            isinstance(fastapi_scope_val, dict)
-            and fastapi_scope_val.get(_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY) is not None
-        )
-        use_fast_api_route = APIRoute.matches is _DEFAULT_API_ROUTE_MATCHES
-        use_fast_starlette_route = (
-            routing.Route.matches is _DEFAULT_STARLETTE_ROUTE_MATCHES
-        )
-        use_fast_router = APIRouter.matches is _DEFAULT_API_ROUTER_MATCHES
-        use_fast_router_handle = APIRouter.handle is _DEFAULT_API_ROUTER_HANDLE
-        use_fast_ws_route = (
-            APIWebSocketRoute.matches is _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES
-            and routing.WebSocketRoute.matches
-            is _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
-        )
-        if use_fast_api_route and use_fast_starlette_route and not has_eff_ctx:
-            cached_state = self._app_dispatch_state
-            if (
-                cached_state is not None
-                and cached_state.routes_obj is routes
-                and cached_state.version == self._routes_version
-                and cached_state.mutation_version == _route_mutation_version
-                and (
-                    not cached_state.has_flattened_included
-                    or cached_state.global_version == _global_routes_version
-                )
-            ):
-                guards = cached_state.starlette_route_guards
-                if not guards:
-                    state: _AppDispatchState | None = cached_state
-                else:
-                    for sr, built_rx in guards:
-                        if sr.path_regex is not built_rx or "matches" in sr.__dict__:
-                            state = self._get_app_dispatch_state(routes)
-                            break
-                    else:
-                        state = cached_state
-            else:
-                state = self._get_app_dispatch_state(routes)
-        else:
-            state = None
-        if (
-            state is not None
-            and state.has_flattened_included
-            and not (use_fast_router and use_fast_router_handle and use_fast_ws_route)
-        ):
-            state = None
-
-        match_plan_installed = False
-        previous_match_plan: Any = _SCOPE_MISSING
-        partial: tuple[BaseRoute, Scope] | None = None
-        selected: tuple[BaseRoute, Scope] | None = None
-        selected_is_full = False
-        selected_flat: tuple[_FlattenedIncludedEntry, Scope | None, bool] | None = None
-        fallback_to_linear = False
+        tracked_send: Send = send
+        inner_exc_raised = False
         try:
-            if state is not None and scope_type == "http":
-                if "path" in scope and "method" in scope:
+            try:
+                if self.form_limits and scope_type == "http":
+                    _apply_router_form_limits(scope, self.form_limits)
+                if "router" not in scope:
+                    scope["router"] = self
+
+                if scope_type == "lifespan":
+                    if manage_mw_astack and mw_stack is None:
+                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope[mw_context_name] = mw_stack
+                        if started_box is not None:
+                            tracked_send = _FusedTrackedSend(send, started_box)
+                    await self.lifespan(scope, receive, tracked_send)
+                    return
+
+                routes = (
+                    self._routes
+                    if type(self) is APIRouter
+                    and APIRouter.routes is _DEFAULT_API_ROUTER_ROUTES
+                    else self.routes
+                )
+                fastapi_scope_val = scope.get(_FASTAPI_SCOPE_KEY)
+                has_eff_ctx = (
+                    isinstance(fastapi_scope_val, dict)
+                    and fastapi_scope_val.get(_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY)
+                    is not None
+                )
+                use_fast_api_route = APIRoute.matches is _DEFAULT_API_ROUTE_MATCHES
+                use_fast_starlette_route = (
+                    routing.Route.matches is _DEFAULT_STARLETTE_ROUTE_MATCHES
+                )
+                use_fast_router = APIRouter.matches is _DEFAULT_API_ROUTER_MATCHES
+                use_fast_router_handle = APIRouter.handle is _DEFAULT_API_ROUTER_HANDLE
+                use_fast_ws_route = (
+                    APIWebSocketRoute.matches is _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES
+                    and routing.WebSocketRoute.matches
+                    is _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
+                )
+                if use_fast_api_route and use_fast_starlette_route and not has_eff_ctx:
+                    cached_state = self._app_dispatch_state
                     if (
-                        _CAN_FAST_GET_ROUTE_PATH
-                        and get_route_path is _DEFAULT_GET_ROUTE_PATH
-                        and not ("root_path" in scope and scope["root_path"])
+                        cached_state is not None
+                        and cached_state.routes_obj is routes
+                        and cached_state.version == self._routes_version
+                        and cached_state.mutation_version == _route_mutation_version
+                        and (
+                            not cached_state.has_flattened_included
+                            or cached_state.global_version == _global_routes_version
+                        )
                     ):
-                        route_path: str = scope["path"]
+                        guards = cached_state.starlette_route_guards
+                        if not guards:
+                            state: _AppDispatchState | None = cached_state
+                        else:
+                            for sr, built_rx in guards:
+                                if (
+                                    sr.path_regex is not built_rx
+                                    or "matches" in sr.__dict__
+                                ):
+                                    state = self._get_app_dispatch_state(routes)
+                                    break
+                            else:
+                                state = cached_state
                     else:
-                        route_path = get_route_path(scope)
-                    method: str = scope["method"]
-                    if "\n" not in route_path:
-                        best_full_idx: int | None = None
-                        best_full_route: routing.Route | None = None
-                        best_full_flat: _FlattenedIncludedEntry | None = None
-                        best_full_is_api = False
-                        best_partial_idx: int | None = None
-                        best_partial_route: routing.Route | None = None
-                        best_partial_flat: _FlattenedIncludedEntry | None = None
-                        best_partial_is_api = False
+                        state = self._get_app_dispatch_state(routes)
+                else:
+                    state = None
+                if (
+                    state is not None
+                    and state.has_flattened_included
+                    and not (
+                        use_fast_router and use_fast_router_handle and use_fast_ws_route
+                    )
+                ):
+                    state = None
 
-                        static_entries = state.static_http_routes.get(route_path)
-                        if static_entries is not None:
-                            for (
-                                static_idx,
-                                static_target,
-                                is_api_route,
-                                built_regex,
-                            ) in static_entries:
-                                if isinstance(static_target, _FlattenedIncludedEntry):
-                                    if (
-                                        "matches"
-                                        in static_target.original_route.__dict__
-                                    ):
-                                        fallback_to_linear = True
-                                        break
-                                    flat_methods = (
-                                        static_target.effective_context.methods
-                                    )
-                                    if not flat_methods or method in flat_methods:
-                                        best_full_idx = static_idx
-                                        best_full_flat = static_target
-                                        break
-                                    if best_partial_idx is None:
-                                        best_partial_idx = static_idx
-                                        best_partial_flat = static_target
-                                    continue
-                                if (
-                                    "matches" in static_target.__dict__
-                                    or static_target.path_regex is not built_regex
-                                ):
-                                    fallback_to_linear = True
-                                    break
-                                methods = static_target.methods
-                                if not methods or method in methods:
-                                    best_full_idx = static_idx
-                                    best_full_route = static_target
-                                    best_full_is_api = is_api_route
-                                    break
-                                if best_partial_idx is None:
-                                    best_partial_idx = static_idx
-                                    best_partial_route = static_target
-                                    best_partial_is_api = is_api_route
+                match_plan_installed = False
+                previous_match_plan: Any = _SCOPE_MISSING
+                partial: tuple[BaseRoute, Scope] | None = None
+                selected: tuple[BaseRoute, Scope] | None = None
+                selected_is_full = False
+                selected_flat: (
+                    tuple[_FlattenedIncludedEntry, Scope | None, bool] | None
+                ) = None
+                fallback_to_linear = False
+                route_path_cached: str | None = None
+                try:
+                    if state is not None and scope_type == "http":
+                        if "path" in scope and "method" in scope:
+                            if (
+                                _CAN_FAST_GET_ROUTE_PATH
+                                and get_route_path is _DEFAULT_GET_ROUTE_PATH
+                                and not ("root_path" in scope and scope["root_path"])
+                            ):
+                                route_path: str = scope["path"]
+                            else:
+                                route_path = get_route_path(scope)
+                            route_path_cached = route_path
+                            method: str = scope["method"]
+                            if "\n" not in route_path:
+                                best_full_idx: int | None = None
+                                best_full_route: routing.Route | None = None
+                                best_full_flat: _FlattenedIncludedEntry | None = None
+                                best_full_is_api = False
+                                best_partial_idx: int | None = None
+                                best_partial_route: routing.Route | None = None
+                                best_partial_flat: _FlattenedIncludedEntry | None = None
+                                best_partial_is_api = False
 
-                        if not fallback_to_linear:
-                            dyn_partial: (
-                                tuple[
-                                    int,
-                                    Any,
-                                    Scope,
-                                    bool,
-                                ]
-                                | None
-                            ) = None
-                            for (
-                                dyn_idx,
-                                dyn_route,
-                                kind,
-                                dyn_prefix,
-                                is_api_route,
-                                built_dyn_regex,
-                            ) in state.dynamic_candidates:
-                                if (
-                                    best_full_idx is not None
-                                    and dyn_idx > best_full_idx
-                                ):
-                                    break
-                                if kind == _TOP_LEVEL_FLATTENED_PREFIX_GROUP:
-                                    if not route_path.startswith(dyn_prefix):
-                                        continue
-                                    for sub_idx, flat_dyn, sub_prefix in dyn_route:
-                                        if (
-                                            best_full_idx is not None
-                                            and sub_idx > best_full_idx
+                                static_entries = state.static_http_routes.get(
+                                    route_path
+                                )
+                                if static_entries is not None:
+                                    for (
+                                        static_idx,
+                                        static_target,
+                                        is_api_route,
+                                        built_regex,
+                                    ) in static_entries:
+                                        if isinstance(
+                                            static_target, _FlattenedIncludedEntry
                                         ):
-                                            break
+                                            if (
+                                                "matches"
+                                                in static_target.original_route.__dict__
+                                            ):
+                                                fallback_to_linear = True
+                                                break
+                                            flat_methods = (
+                                                static_target.effective_context.methods
+                                            )
+                                            if (
+                                                not flat_methods
+                                                or method in flat_methods
+                                            ):
+                                                best_full_idx = static_idx
+                                                best_full_flat = static_target
+                                                break
+                                            if best_partial_idx is None:
+                                                best_partial_idx = static_idx
+                                                best_partial_flat = static_target
+                                            continue
                                         if (
-                                            "matches"
-                                            in flat_dyn.original_route.__dict__
+                                            "matches" in static_target.__dict__
+                                            or static_target.path_regex
+                                            is not built_regex
                                         ):
                                             fallback_to_linear = True
                                             break
-                                        if sub_prefix and not route_path.startswith(
-                                            sub_prefix
+                                        methods = static_target.methods
+                                        if not methods or method in methods:
+                                            best_full_idx = static_idx
+                                            best_full_route = static_target
+                                            best_full_is_api = is_api_route
+                                            break
+                                        if best_partial_idx is None:
+                                            best_partial_idx = static_idx
+                                            best_partial_route = static_target
+                                            best_partial_is_api = is_api_route
+
+                                if not fallback_to_linear:
+                                    dyn_partial: (
+                                        tuple[
+                                            int,
+                                            Any,
+                                            Scope,
+                                            bool,
+                                        ]
+                                        | None
+                                    ) = None
+                                    by_first_seg = state.dynamic_by_first_seg
+                                    if (
+                                        by_first_seg is not None
+                                        and route_path.startswith("/")
+                                    ):
+                                        for r_dict in state.bucketed_route_dicts:
+                                            if "matches" in r_dict:
+                                                fallback_to_linear = True
+                                                break
+                                        if fallback_to_linear:
+                                            dyn_iter: tuple[
+                                                _TopLevelDynamicEntry, ...
+                                            ] = ()
+                                        else:
+                                            s2 = route_path.find("/", 1)
+                                            first_seg = (
+                                                route_path[1:s2]
+                                                if s2 != -1
+                                                else route_path[1:]
+                                            )
+                                            dyn_iter = by_first_seg.get(
+                                                first_seg, state.dynamic_wildcard
+                                            )
+                                    else:
+                                        dyn_iter = state.dynamic_candidates
+                                    for (
+                                        dyn_idx,
+                                        dyn_route,
+                                        kind,
+                                        dyn_prefix,
+                                        is_api_route,
+                                        built_dyn_regex,
+                                    ) in dyn_iter:
+                                        if (
+                                            best_full_idx is not None
+                                            and dyn_idx > best_full_idx
                                         ):
-                                            continue
-                                        match, child_scope = _match_http_route(
-                                            flat_dyn.effective_context,
-                                            route_path,
-                                            method,
-                                            scope,
-                                        )
-                                        if match == Match.FULL:
-                                            selected_flat = (
+                                            break
+                                        if kind == _TOP_LEVEL_FLATTENED_PREFIX_GROUP:
+                                            if not route_path.startswith(dyn_prefix):
+                                                continue
+                                            for (
+                                                sub_idx,
                                                 flat_dyn,
-                                                child_scope,
-                                                True,
+                                                sub_prefix,
+                                            ) in dyn_route:
+                                                if (
+                                                    best_full_idx is not None
+                                                    and sub_idx > best_full_idx
+                                                ):
+                                                    break
+                                                if (
+                                                    "matches"
+                                                    in flat_dyn.original_route.__dict__
+                                                ):
+                                                    fallback_to_linear = True
+                                                    break
+                                                if (
+                                                    sub_prefix
+                                                    and not route_path.startswith(
+                                                        sub_prefix
+                                                    )
+                                                ):
+                                                    continue
+                                                match, child_scope = _match_http_route(
+                                                    flat_dyn.effective_context,
+                                                    route_path,
+                                                    method,
+                                                    scope,
+                                                )
+                                                if match == Match.FULL:
+                                                    selected_flat = (
+                                                        flat_dyn,
+                                                        child_scope,
+                                                        True,
+                                                    )
+                                                    break
+                                                if (
+                                                    match == Match.PARTIAL
+                                                    and dyn_partial is None
+                                                ):
+                                                    dyn_partial = (
+                                                        sub_idx,
+                                                        flat_dyn,
+                                                        child_scope,
+                                                        True,
+                                                    )
+                                            if (
+                                                selected_flat is not None
+                                                or fallback_to_linear
+                                            ):
+                                                break
+                                            continue
+                                        if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
+                                            flat_dyn = dyn_route
+                                            if (
+                                                "matches"
+                                                in flat_dyn.original_route.__dict__
+                                            ):
+                                                fallback_to_linear = True
+                                                break
+                                            if dyn_prefix and not route_path.startswith(
+                                                dyn_prefix
+                                            ):
+                                                continue
+                                            match, child_scope = _match_http_route(
+                                                flat_dyn.effective_context,
+                                                route_path,
+                                                method,
+                                                scope,
+                                            )
+                                            if match == Match.FULL:
+                                                selected_flat = (
+                                                    flat_dyn,
+                                                    child_scope,
+                                                    True,
+                                                )
+                                                break
+                                            if (
+                                                match == Match.PARTIAL
+                                                and dyn_partial is None
+                                            ):
+                                                dyn_partial = (
+                                                    dyn_idx,
+                                                    flat_dyn,
+                                                    child_scope,
+                                                    True,
+                                                )
+                                            continue
+                                        if kind == _TOP_LEVEL_DYNAMIC_HTTP:
+                                            if "matches" in dyn_route.__dict__:
+                                                if (
+                                                    manage_mw_astack
+                                                    and mw_stack is None
+                                                ):
+                                                    mw_stack = (
+                                                        _DEFAULT_ASYNC_EXIT_STACK()
+                                                    )
+                                                    scope[mw_context_name] = mw_stack
+                                                    if started_box is not None:
+                                                        tracked_send = (
+                                                            _FusedTrackedSend(
+                                                                send, started_box
+                                                            )
+                                                        )
+                                                match, child_scope = dyn_route.matches(
+                                                    scope
+                                                )
+                                            else:
+                                                if (
+                                                    dyn_prefix
+                                                    and dyn_route.path_regex
+                                                    is built_dyn_regex
+                                                    and not route_path.startswith(
+                                                        dyn_prefix
+                                                    )
+                                                ):
+                                                    continue
+                                                match, child_scope = (
+                                                    _match_top_level_http_route(
+                                                        dyn_route,
+                                                        route_path,
+                                                        method,
+                                                        scope,
+                                                        is_api_route,
+                                                    )
+                                                )
+                                        elif kind == _TOP_LEVEL_INCLUDED_ROUTER:
+                                            if manage_mw_astack and mw_stack is None:
+                                                mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                                scope[mw_context_name] = mw_stack
+                                                if started_box is not None:
+                                                    tracked_send = _FusedTrackedSend(
+                                                        send, started_box
+                                                    )
+                                            if (
+                                                use_fast_router
+                                                and "matches" not in dyn_route.__dict__
+                                            ):
+                                                child_prefix = (
+                                                    dyn_route._get_static_prefix()
+                                                )
+                                                if (
+                                                    child_prefix is not None
+                                                    and not route_path.startswith(
+                                                        child_prefix
+                                                    )
+                                                ):
+                                                    continue
+                                            if not match_plan_installed:
+                                                fastapi_scope = _get_fastapi_scope(
+                                                    scope
+                                                )
+                                                previous_match_plan = fastapi_scope.get(
+                                                    _FASTAPI_MATCH_PLAN_KEY,
+                                                    _SCOPE_MISSING,
+                                                )
+                                                fastapi_scope[
+                                                    _FASTAPI_MATCH_PLAN_KEY
+                                                ] = {}
+                                                match_plan_installed = True
+                                            if (
+                                                use_fast_router
+                                                and "matches" not in dyn_route.__dict__
+                                                and type(dyn_route.original_router)
+                                                is APIRouter
+                                                and "matches"
+                                                not in dyn_route.original_router.__dict__
+                                            ):
+                                                match, _, _, _ = dyn_route._match(scope)
+                                                child_scope = {}
+                                            else:
+                                                match, child_scope = dyn_route.matches(
+                                                    scope
+                                                )
+                                        else:
+                                            if manage_mw_astack and mw_stack is None:
+                                                mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                                scope[mw_context_name] = mw_stack
+                                                if started_box is not None:
+                                                    tracked_send = _FusedTrackedSend(
+                                                        send, started_box
+                                                    )
+                                            match, child_scope = dyn_route.matches(
+                                                scope
+                                            )
+
+                                        if match == Match.FULL:
+                                            selected = (dyn_route, child_scope)
+                                            selected_is_full = (
+                                                kind == _TOP_LEVEL_DYNAMIC_HTTP
+                                                and "matches" not in dyn_route.__dict__
                                             )
                                             break
                                         if (
@@ -16841,368 +17754,584 @@ class APIRouter(routing.Router):
                                             and dyn_partial is None
                                         ):
                                             dyn_partial = (
-                                                sub_idx,
-                                                flat_dyn,
+                                                dyn_idx,
+                                                dyn_route,
                                                 child_scope,
-                                                True,
+                                                False,
                                             )
-                                    if selected_flat is not None or fallback_to_linear:
-                                        break
-                                    continue
-                                if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
-                                    flat_dyn = dyn_route
-                                    if "matches" in flat_dyn.original_route.__dict__:
-                                        fallback_to_linear = True
-                                        break
-                                    if dyn_prefix and not route_path.startswith(
-                                        dyn_prefix
+
+                                    if (
+                                        not fallback_to_linear
+                                        and selected is None
+                                        and selected_flat is None
+                                    ):
+                                        if best_full_flat is not None:
+                                            selected_flat = (best_full_flat, None, True)
+                                        elif best_full_route is not None:
+                                            selected = (
+                                                best_full_route,
+                                                _build_top_level_static_http_child_scope(
+                                                    best_full_route,
+                                                    scope,
+                                                    best_full_is_api,
+                                                ),
+                                            )
+                                            selected_is_full = True
+                                        elif dyn_partial is not None and (
+                                            best_partial_idx is None
+                                            or dyn_partial[0] < best_partial_idx
+                                        ):
+                                            if dyn_partial[3]:
+                                                selected_flat = (
+                                                    dyn_partial[1],
+                                                    dyn_partial[2],
+                                                    False,
+                                                )
+                                            else:
+                                                selected = (
+                                                    dyn_partial[1],
+                                                    dyn_partial[2],
+                                                )
+                                        elif best_partial_flat is not None:
+                                            selected_flat = (
+                                                best_partial_flat,
+                                                None,
+                                                False,
+                                            )
+                                        elif best_partial_route is not None:
+                                            selected = (
+                                                best_partial_route,
+                                                _build_top_level_static_http_child_scope(
+                                                    best_partial_route,
+                                                    scope,
+                                                    best_partial_is_api,
+                                                ),
+                                            )
+                            else:
+                                fallback_to_linear = True
+                        else:
+                            fallback_to_linear = True
+                    elif state is not None:
+                        if manage_mw_astack and mw_stack is None:
+                            mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                            scope[mw_context_name] = mw_stack
+                            if started_box is not None:
+                                tracked_send = _FusedTrackedSend(send, started_box)
+                        route_path = get_route_path(scope) if "path" in scope else ""
+                        for route in state.non_http_candidates:
+                            if isinstance(route, _IncludedRouter):
+                                if use_fast_router and "matches" not in route.__dict__:
+                                    child_prefix = route._get_static_prefix()
+                                    if (
+                                        child_prefix is not None
+                                        and not route_path.startswith(child_prefix)
                                     ):
                                         continue
-                                    match, child_scope = _match_http_route(
-                                        flat_dyn.effective_context,
-                                        route_path,
-                                        method,
-                                        scope,
+                                if not match_plan_installed:
+                                    fastapi_scope = _get_fastapi_scope(scope)
+                                    previous_match_plan = fastapi_scope.get(
+                                        _FASTAPI_MATCH_PLAN_KEY, _SCOPE_MISSING
                                     )
-                                    if match == Match.FULL:
-                                        selected_flat = (flat_dyn, child_scope, True)
-                                        break
-                                    if match == Match.PARTIAL and dyn_partial is None:
-                                        dyn_partial = (
-                                            dyn_idx,
-                                            flat_dyn,
-                                            child_scope,
-                                            True,
-                                        )
-                                    continue
-                                if kind == _TOP_LEVEL_DYNAMIC_HTTP:
-                                    if "matches" in dyn_route.__dict__:
-                                        match, child_scope = dyn_route.matches(scope)
-                                    else:
-                                        if (
-                                            dyn_prefix
-                                            and dyn_route.path_regex is built_dyn_regex
-                                            and not route_path.startswith(dyn_prefix)
-                                        ):
-                                            continue
-                                        match, child_scope = (
-                                            _match_top_level_http_route(
-                                                dyn_route,
-                                                route_path,
-                                                method,
-                                                scope,
-                                                is_api_route,
-                                            )
-                                        )
-                                elif kind == _TOP_LEVEL_INCLUDED_ROUTER:
-                                    if (
-                                        use_fast_router
-                                        and "matches" not in dyn_route.__dict__
-                                    ):
-                                        child_prefix = dyn_route._get_static_prefix()
-                                        if (
-                                            child_prefix is not None
-                                            and not route_path.startswith(child_prefix)
-                                        ):
-                                            continue
-                                    if not match_plan_installed:
-                                        fastapi_scope = _get_fastapi_scope(scope)
-                                        previous_match_plan = fastapi_scope.get(
-                                            _FASTAPI_MATCH_PLAN_KEY, _SCOPE_MISSING
-                                        )
-                                        fastapi_scope[_FASTAPI_MATCH_PLAN_KEY] = {}
-                                        match_plan_installed = True
-                                    if (
-                                        use_fast_router
-                                        and "matches" not in dyn_route.__dict__
-                                        and type(dyn_route.original_router) is APIRouter
-                                        and "matches"
-                                        not in dyn_route.original_router.__dict__
-                                    ):
-                                        match, _, _, _ = dyn_route._match(scope)
-                                        child_scope = {}
-                                    else:
-                                        match, child_scope = dyn_route.matches(scope)
-                                else:
-                                    match, child_scope = dyn_route.matches(scope)
-
-                                if match == Match.FULL:
-                                    selected = (dyn_route, child_scope)
-                                    selected_is_full = (
-                                        kind == _TOP_LEVEL_DYNAMIC_HTTP
-                                        and "matches" not in dyn_route.__dict__
-                                    )
-                                    break
-                                if match == Match.PARTIAL and dyn_partial is None:
-                                    dyn_partial = (
-                                        dyn_idx,
-                                        dyn_route,
-                                        child_scope,
-                                        False,
-                                    )
-
-                            if (
-                                not fallback_to_linear
-                                and selected is None
-                                and selected_flat is None
-                            ):
-                                if best_full_flat is not None:
-                                    selected_flat = (best_full_flat, None, True)
-                                elif best_full_route is not None:
-                                    selected = (
-                                        best_full_route,
-                                        _build_top_level_static_http_child_scope(
-                                            best_full_route,
-                                            scope,
-                                            best_full_is_api,
-                                        ),
-                                    )
-                                    selected_is_full = True
-                                elif dyn_partial is not None and (
-                                    best_partial_idx is None
-                                    or dyn_partial[0] < best_partial_idx
+                                    fastapi_scope[_FASTAPI_MATCH_PLAN_KEY] = {}
+                                    match_plan_installed = True
+                                if (
+                                    use_fast_router
+                                    and "matches" not in route.__dict__
+                                    and type(route.original_router) is APIRouter
+                                    and "matches" not in route.original_router.__dict__
                                 ):
-                                    if dyn_partial[3]:
-                                        selected_flat = (
-                                            dyn_partial[1],
-                                            dyn_partial[2],
-                                            False,
-                                        )
-                                    else:
-                                        selected = (
-                                            dyn_partial[1],
-                                            dyn_partial[2],
-                                        )
-                                elif best_partial_flat is not None:
-                                    selected_flat = (best_partial_flat, None, False)
-                                elif best_partial_route is not None:
-                                    selected = (
-                                        best_partial_route,
-                                        _build_top_level_static_http_child_scope(
-                                            best_partial_route,
-                                            scope,
-                                            best_partial_is_api,
-                                        ),
-                                    )
+                                    match, _, _, _ = route._match(scope)
+                                    child_scope = {}
+                                else:
+                                    match, child_scope = route.matches(scope)
+                            else:
+                                match, child_scope = route.matches(scope)
+                            if match == Match.FULL:
+                                selected = (route, child_scope)
+                                break
+                            if match == Match.PARTIAL and partial is None:
+                                partial = (route, child_scope)
+                        if selected is None and partial is not None:
+                            selected = partial
                     else:
                         fallback_to_linear = True
-                else:
-                    fallback_to_linear = True
-            elif state is not None:
-                route_path = get_route_path(scope) if "path" in scope else ""
-                for route in state.non_http_candidates:
-                    if isinstance(route, _IncludedRouter):
-                        if use_fast_router and "matches" not in route.__dict__:
-                            child_prefix = route._get_static_prefix()
-                            if child_prefix is not None and not route_path.startswith(
-                                child_prefix
+
+                    if fallback_to_linear:
+                        if manage_mw_astack and mw_stack is None:
+                            mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                            scope[mw_context_name] = mw_stack
+                            if started_box is not None:
+                                tracked_send = _FusedTrackedSend(send, started_box)
+                        for route in routes:
+                            if not match_plan_installed and isinstance(
+                                route, _IncludedRouter
                             ):
-                                continue
-                        if not match_plan_installed:
-                            fastapi_scope = _get_fastapi_scope(scope)
-                            previous_match_plan = fastapi_scope.get(
-                                _FASTAPI_MATCH_PLAN_KEY, _SCOPE_MISSING
-                            )
-                            fastapi_scope[_FASTAPI_MATCH_PLAN_KEY] = {}
-                            match_plan_installed = True
-                        if (
-                            use_fast_router
-                            and "matches" not in route.__dict__
-                            and type(route.original_router) is APIRouter
-                            and "matches" not in route.original_router.__dict__
-                        ):
-                            match, _, _, _ = route._match(scope)
-                            child_scope = {}
-                        else:
+                                fastapi_scope = _get_fastapi_scope(scope)
+                                previous_match_plan = fastapi_scope.get(
+                                    _FASTAPI_MATCH_PLAN_KEY, _SCOPE_MISSING
+                                )
+                                fastapi_scope[_FASTAPI_MATCH_PLAN_KEY] = {}
+                                match_plan_installed = True
                             match, child_scope = route.matches(scope)
+                            if match == Match.FULL:
+                                selected = (route, child_scope)
+                                break
+                            if match == Match.PARTIAL and partial is None:
+                                partial = (route, child_scope)
+                        if selected is None and partial is not None:
+                            selected = partial
+
+                    if selected_flat is not None:
+                        flat_entry, flat_child_scope, flat_is_full = selected_flat
+                        if match_plan_installed:
+                            _restore_fastapi_scope_key(
+                                scope, _FASTAPI_MATCH_PLAN_KEY, previous_match_plan
+                            )
+                            match_plan_installed = False
+                        if flat_entry.form_limits_chain:
+                            for lim in flat_entry.form_limits_chain:
+                                _apply_router_form_limits(scope, lim)
+                        eff_ctx = flat_entry.effective_context
+                        orig_route = flat_entry.original_route
+                        if flat_child_scope is None:
+                            existing_params = scope.get("path_params")
+                            scope["endpoint"] = eff_ctx.endpoint
+                            scope["path_params"] = (
+                                dict(existing_params) if existing_params else {}
+                            )
+                            scope["route"] = orig_route
+                        else:
+                            scope.update(flat_child_scope)
+                            scope["route"] = orig_route
+                        if scope.get("fastapi.telemetry") is not None:
+                            _route_selected(
+                                scope=scope,
+                                path=getattr(
+                                    eff_ctx.starlette_route, "path_format", None
+                                )
+                                or eff_ctx.path_format,
+                                mount=False,
+                            )
+                        cur_fastapi_scope = scope.get(
+                            _FASTAPI_SCOPE_KEY, _SCOPE_MISSING
+                        )
+                        if type(cur_fastapi_scope) is dict:
+                            cur_fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
+                                flat_entry.owner_router
+                            )
+                            cur_fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = (
+                                eff_ctx
+                            )
+                        elif cur_fastapi_scope is _SCOPE_MISSING:
+                            scope[_FASTAPI_SCOPE_KEY] = {
+                                _FASTAPI_INCLUDED_ROUTER_KEY: flat_entry.owner_router,
+                                _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: eff_ctx,
+                            }
+                        else:
+                            fastapi_scope = _get_fastapi_scope(scope)
+                            fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
+                                flat_entry.owner_router
+                            )
+                            fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = (
+                                eff_ctx
+                            )
+                        if (
+                            type(orig_route) is APIRoute
+                            and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
+                            and "handle" not in orig_route.__dict__
+                        ):
+                            if flat_is_full:
+                                eff_app = eff_ctx._app
+                                if eff_app is None:
+                                    eff_app = eff_ctx.app
+                                assert eff_app is not None
+                                if (
+                                    manage_mw_astack
+                                    and mw_stack is None
+                                    and type(eff_app) is types.MethodType
+                                    and eff_app.__func__ is _FUSED_API_ROUTE_APP_CALL
+                                    and type(fused_app := eff_app.__self__)
+                                    is _FusedAPIRouteApp
+                                ):
+                                    if fused_app.is_streaming_endpoint:
+                                        await fused_app._call_streaming_from_fastapi(
+                                            scope,
+                                            receive,
+                                            send,
+                                            True,
+                                            mw_context_name,
+                                            started_box,
+                                            trusted_from_fastapi,
+                                            exc_handlers_tuple,
+                                        )
+                                    else:
+                                        await fused_app._call_from_fastapi(
+                                            scope,
+                                            receive,
+                                            send,
+                                            True,
+                                            mw_context_name,
+                                            started_box,
+                                            trusted_from_fastapi,
+                                            exc_handlers_tuple,
+                                        )
+                                    return
+                                if manage_mw_astack and mw_stack is None:
+                                    mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                    scope[mw_context_name] = mw_stack
+                                    if started_box is not None:
+                                        tracked_send = _FusedTrackedSend(
+                                            send, started_box
+                                        )
+                                await eff_app(scope, receive, tracked_send)
+                                return
+                            if (
+                                HTTPException is _DEFAULT_STARLETTE_HTTP_EXCEPTION
+                                and "app" in scope
+                                and (flat_m := eff_ctx.methods)
+                                and scope["method"] not in flat_m
+                            ):
+                                raise _DEFAULT_STARLETTE_HTTP_EXCEPTION(
+                                    status_code=405,
+                                    headers={"Allow": ", ".join(flat_m)},
+                                )
+                        if manage_mw_astack and mw_stack is None:
+                            mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                            scope[mw_context_name] = mw_stack
+                            if started_box is not None:
+                                tracked_send = _FusedTrackedSend(send, started_box)
+                        await orig_route.handle(scope, receive, tracked_send)
+                        return
+
+                    if selected is not None:
+                        route, child_scope = selected
+                        if match_plan_installed and not isinstance(
+                            route, _IncludedRouter
+                        ):
+                            _restore_fastapi_scope_key(
+                                scope, _FASTAPI_MATCH_PLAN_KEY, previous_match_plan
+                            )
+                            match_plan_installed = False
+                        if child_scope:
+                            _update_scope(scope, child_scope)
+                        if scope.get("fastapi.telemetry") is not None:
+                            _route_selected(
+                                scope=scope,
+                                path=getattr(route, "path_format", None),
+                                mount=isinstance(route, routing.Mount),
+                            )
+                        if (
+                            not has_eff_ctx
+                            and type(route) is APIRoute
+                            and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
+                            and routing.Route.handle is _DEFAULT_STARLETTE_ROUTE_HANDLE
+                            and "handle" not in route.__dict__
+                            and "matches" not in route.__dict__
+                        ):
+                            if selected_is_full:
+                                top_app = route.app
+                                if (
+                                    manage_mw_astack
+                                    and mw_stack is None
+                                    and type(top_app) is types.MethodType
+                                    and top_app.__func__ is _FUSED_API_ROUTE_APP_CALL
+                                    and type(fused_app := top_app.__self__)
+                                    is _FusedAPIRouteApp
+                                ):
+                                    if fused_app.is_streaming_endpoint:
+                                        await fused_app._call_streaming_from_fastapi(
+                                            scope,
+                                            receive,
+                                            send,
+                                            True,
+                                            mw_context_name,
+                                            started_box,
+                                            trusted_from_fastapi,
+                                            exc_handlers_tuple,
+                                        )
+                                    else:
+                                        await fused_app._call_from_fastapi(
+                                            scope,
+                                            receive,
+                                            send,
+                                            True,
+                                            mw_context_name,
+                                            started_box,
+                                            trusted_from_fastapi,
+                                            exc_handlers_tuple,
+                                        )
+                                    return
+                                if manage_mw_astack and mw_stack is None:
+                                    mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                    scope[mw_context_name] = mw_stack
+                                    if started_box is not None:
+                                        tracked_send = _FusedTrackedSend(
+                                            send, started_box
+                                        )
+                                await top_app(scope, receive, tracked_send)
+                                return
+                            if (
+                                "app" in scope
+                                and (top_m := route.methods)
+                                and scope["method"] not in top_m
+                            ):
+                                try:
+                                    sr_exc_405 = _STARLETTE_ROUTING_NS["HTTPException"]
+                                except KeyError:
+                                    sr_exc_405 = None
+                                if sr_exc_405 is _DEFAULT_STARLETTE_HTTP_EXCEPTION:
+                                    raise _DEFAULT_STARLETTE_HTTP_EXCEPTION(
+                                        status_code=405,
+                                        headers={"Allow": ", ".join(top_m)},
+                                    )
+                        if manage_mw_astack and mw_stack is None:
+                            mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                            scope[mw_context_name] = mw_stack
+                            if started_box is not None:
+                                tracked_send = _FusedTrackedSend(send, started_box)
+                        await route.handle(scope, receive, tracked_send)
+                        return
+                finally:
+                    if match_plan_installed:
+                        _restore_fastapi_scope_key(
+                            scope, _FASTAPI_MATCH_PLAN_KEY, previous_match_plan
+                        )
+
+                route_path = (
+                    route_path_cached
+                    if route_path_cached is not None
+                    and get_route_path is _DEFAULT_GET_ROUTE_PATH
+                    and state is not None
+                    and not state.has_opaque_dynamic
+                    and not fallback_to_linear
+                    else get_route_path(scope)
+                )
+                if (
+                    scope["type"] == "http"
+                    and self.redirect_slashes
+                    and route_path != "/"
+                ):
+                    if route_path.endswith("/"):
+                        redirect_scope_path = scope["path"].rstrip("/")
                     else:
-                        match, child_scope = route.matches(scope)
-                    if match == Match.FULL:
-                        selected = (route, child_scope)
-                        break
-                    if match == Match.PARTIAL and partial is None:
-                        partial = (route, child_scope)
-                if selected is None and partial is not None:
-                    selected = partial
-            else:
-                fallback_to_linear = True
+                        redirect_scope_path = scope["path"] + "/"
 
-            if fallback_to_linear:
-                for route in routes:
-                    if not match_plan_installed and isinstance(route, _IncludedRouter):
-                        fastapi_scope = _get_fastapi_scope(scope)
-                        previous_match_plan = fastapi_scope.get(
-                            _FASTAPI_MATCH_PLAN_KEY, _SCOPE_MISSING
+                    redirect_matched = False
+                    redirect_scope: Scope | None = None
+                    use_indexed_redirect = (
+                        state is not None
+                        and not fallback_to_linear
+                        and get_route_path is _DEFAULT_GET_ROUTE_PATH
+                        and scope.get("fastapi.telemetry") is None
+                    )
+                    if use_indexed_redirect and state is not None:
+                        (
+                            use_indexed_redirect,
+                            redirect_matched,
+                            redirect_scope,
+                            mw_stack,
+                            tracked_send,
+                        ) = _check_indexed_redirect_slashes(
+                            state,
+                            scope,
+                            redirect_scope_path,
+                            manage_mw_astack,
+                            mw_context_name,
+                            mw_stack,
+                            send,
+                            started_box,
+                            tracked_send,
                         )
-                        fastapi_scope[_FASTAPI_MATCH_PLAN_KEY] = {}
-                        match_plan_installed = True
-                    match, child_scope = route.matches(scope)
-                    if match == Match.FULL:
-                        selected = (route, child_scope)
-                        break
-                    if match == Match.PARTIAL and partial is None:
-                        partial = (route, child_scope)
-                if selected is None and partial is not None:
-                    selected = partial
 
-            if selected_flat is not None:
-                flat_entry, flat_child_scope, flat_is_full = selected_flat
-                if match_plan_installed:
-                    _restore_fastapi_scope_key(
-                        scope, _FASTAPI_MATCH_PLAN_KEY, previous_match_plan
-                    )
-                    match_plan_installed = False
-                if flat_entry.form_limits_chain:
-                    for lim in flat_entry.form_limits_chain:
-                        _apply_router_form_limits(scope, lim)
-                eff_ctx = flat_entry.effective_context
-                orig_route = flat_entry.original_route
-                if flat_child_scope is None:
-                    existing_params = scope.get("path_params")
-                    scope["endpoint"] = eff_ctx.endpoint
-                    scope["path_params"] = (
-                        dict(existing_params) if existing_params else {}
-                    )
-                    scope["route"] = orig_route
-                else:
-                    scope.update(flat_child_scope)
-                    scope["route"] = orig_route
-                if scope.get("fastapi.telemetry") is not None:
-                    _route_selected(
-                        scope=scope,
-                        path=getattr(eff_ctx.starlette_route, "path_format", None)
-                        or eff_ctx.path_format,
-                        mount=False,
-                    )
-                cur_fastapi_scope = scope.get(_FASTAPI_SCOPE_KEY, _SCOPE_MISSING)
-                if type(cur_fastapi_scope) is dict:
-                    cur_fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
-                        flat_entry.owner_router
-                    )
-                    cur_fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = eff_ctx
-                elif cur_fastapi_scope is _SCOPE_MISSING:
-                    scope[_FASTAPI_SCOPE_KEY] = {
-                        _FASTAPI_INCLUDED_ROUTER_KEY: flat_entry.owner_router,
-                        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: eff_ctx,
-                    }
-                else:
-                    fastapi_scope = _get_fastapi_scope(scope)
-                    fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = (
-                        flat_entry.owner_router
-                    )
-                    fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = eff_ctx
-                if (
-                    flat_is_full
-                    and type(orig_route) is APIRoute
-                    and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
-                    and "handle" not in orig_route.__dict__
-                ):
-                    eff_app = eff_ctx._app
-                    if eff_app is None:
-                        eff_app = eff_ctx.app
-                    assert eff_app is not None
-                    await eff_app(scope, receive, send)
-                    return
-                await orig_route.handle(scope, receive, send)
-                return
+                    if use_indexed_redirect:
+                        if redirect_matched:
+                            if redirect_scope is None:
+                                redirect_scope = dict(scope)
+                                redirect_scope["path"] = redirect_scope_path
+                            if (
+                                manage_mw_astack
+                                and mw_stack is None
+                                and not (
+                                    URL is _DEFAULT_URL
+                                    and RedirectResponse is _DEFAULT_REDIRECT_RESPONSE
+                                    and _DEFAULT_REDIRECT_RESPONSE.__init__
+                                    is _DEFAULT_REDIRECT_RESPONSE_INIT
+                                    and _DEFAULT_REDIRECT_RESPONSE.__call__
+                                    is _DEFAULT_REDIRECT_RESPONSE_CALL
+                                )
+                            ):
+                                mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                scope[mw_context_name] = mw_stack
+                                redirect_scope[mw_context_name] = mw_stack
+                                if started_box is not None:
+                                    tracked_send = _FusedTrackedSend(send, started_box)
+                            redirect_url = URL(scope=redirect_scope)
+                            response = RedirectResponse(url=str(redirect_url))
+                            redir_send = (
+                                _FusedTrackedSend(send, started_box)
+                                if started_box is not None and tracked_send is send
+                                else tracked_send
+                            )
+                            await response(scope, receive, redir_send)
+                            return
+                    else:
+                        if redirect_scope is None:
+                            redirect_scope = dict(scope)
+                            redirect_scope["path"] = redirect_scope_path
+                        if manage_mw_astack and mw_stack is None:
+                            mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                            scope[mw_context_name] = mw_stack
+                            redirect_scope[mw_context_name] = mw_stack
+                            if started_box is not None:
+                                tracked_send = _FusedTrackedSend(send, started_box)
+                        for route in self.routes:
+                            match, _ = route.matches(redirect_scope)
+                            if match != Match.NONE:
+                                if scope.get("fastapi.telemetry") is not None:
+                                    telemetry_route: (
+                                        BaseRoute | _EffectiveRouteContext | None
+                                    ) = route
+                                    while isinstance(telemetry_route, _IncludedRouter):
+                                        _, _, matched_route, matched_context = (
+                                            telemetry_route._match(redirect_scope)
+                                        )
+                                        telemetry_route = (
+                                            matched_context.starlette_route
+                                            or matched_context
+                                            if matched_context is not None
+                                            else matched_route
+                                        )
+                                    _route_selected(
+                                        scope=scope,
+                                        path=getattr(
+                                            telemetry_route, "path_format", None
+                                        ),
+                                    )
+                                redirect_url = URL(scope=redirect_scope)
+                                response = RedirectResponse(url=str(redirect_url))
+                                await response(scope, receive, tracked_send)
+                                return
 
-            if selected is not None:
-                route, child_scope = selected
-                if match_plan_installed and not isinstance(route, _IncludedRouter):
-                    _restore_fastapi_scope_key(
-                        scope, _FASTAPI_MATCH_PLAN_KEY, previous_match_plan
-                    )
-                    match_plan_installed = False
-                if child_scope:
-                    _update_scope(scope, child_scope)
-                if scope.get("fastapi.telemetry") is not None:
-                    _route_selected(
-                        scope=scope,
-                        path=getattr(route, "path_format", None),
-                        mount=isinstance(route, routing.Mount),
-                    )
+                skip_low_priority = (
+                    state is not None
+                    and not state.has_low_priority_routes
+                    and type(self)._match_low_priority is _DEFAULT_MATCH_LOW_PRIORITY
+                    and type(self)._iter_low_priority_routes
+                    is _DEFAULT_ITER_LOW_PRIORITY_ROUTES
+                    and "_match_low_priority" not in self.__dict__
+                    and "_iter_low_priority_routes" not in self.__dict__
+                )
+                if not skip_low_priority:
+                    if manage_mw_astack and mw_stack is None:
+                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope[mw_context_name] = mw_stack
+                        if started_box is not None:
+                            tracked_send = _FusedTrackedSend(send, started_box)
+                    (
+                        low_priority_match,
+                        low_priority_scope,
+                        low_priority_route,
+                        low_priority_context,
+                    ) = self._match_low_priority(scope)
+                    if (
+                        low_priority_match != Match.NONE
+                        and low_priority_route is not None
+                    ):
+                        _update_scope(scope, low_priority_scope)
+                        if scope.get("fastapi.telemetry") is not None:
+                            _route_selected(
+                                scope=scope,
+                                path=getattr(
+                                    low_priority_context or low_priority_route,
+                                    "path_format",
+                                    None,
+                                ),
+                            )
+                        if low_priority_context is not None:
+                            _get_fastapi_scope(scope)[
+                                _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY
+                            ] = low_priority_context
+                            original_route = low_priority_context.original_route
+                            if isinstance(original_route, APIRoute):
+                                scope["route"] = original_route
+                                await original_route.handle(
+                                    scope, receive, tracked_send
+                                )
+                                return
+                            assert low_priority_context.app is not None
+                            await low_priority_context.app(scope, receive, tracked_send)
+                        else:
+                            await low_priority_route.handle(
+                                scope, receive, tracked_send
+                            )
+                        return
+
+                default_fn = self.default
                 if (
-                    selected_is_full
-                    and type(route) is APIRoute
-                    and APIRoute.handle is _DEFAULT_API_ROUTE_HANDLE
-                    and routing.Route.handle is _DEFAULT_STARLETTE_ROUTE_HANDLE
-                    and "handle" not in route.__dict__
-                    and "matches" not in route.__dict__
+                    scope["type"] == "http"
+                    and "app" in scope
+                    and type(default_fn) is types.MethodType
+                    and default_fn.__func__ is _DEFAULT_ROUTER_NOT_FOUND
+                    and default_fn.__self__ is self
                 ):
-                    await route.app(scope, receive, send)
-                    return
-                await route.handle(scope, receive, send)
-                return
+                    try:
+                        sr_exc_404 = _STARLETTE_ROUTING_NS["HTTPException"]
+                    except KeyError:
+                        sr_exc_404 = None
+                    if sr_exc_404 is _DEFAULT_STARLETTE_HTTP_EXCEPTION:
+                        raise _DEFAULT_STARLETTE_HTTP_EXCEPTION(status_code=404)
+                if manage_mw_astack and mw_stack is None:
+                    mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                    scope[mw_context_name] = mw_stack
+                    if started_box is not None:
+                        tracked_send = _FusedTrackedSend(send, started_box)
+                await default_fn(scope, receive, tracked_send)
+            except BaseException as inner_exc:
+                inner_exc_raised = True
+                if mw_stack is not None:
+                    try:
+                        mw_callbacks = mw_stack.__dict__["_exit_callbacks"]
+                    except KeyError:
+                        if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                            mw_stack,
+                            type(inner_exc),
+                            inner_exc,
+                            inner_exc.__traceback__,
+                        ):
+                            raise
+                    else:
+                        if mw_callbacks:
+                            if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                mw_stack,
+                                type(inner_exc),
+                                inner_exc,
+                                inner_exc.__traceback__,
+                            ):
+                                raise
+                        else:
+                            raise
+                else:
+                    raise
         finally:
-            if match_plan_installed:
-                _restore_fastapi_scope_key(
-                    scope, _FASTAPI_MATCH_PLAN_KEY, previous_match_plan
-                )
-
-        route_path = get_route_path(scope)
-        if scope["type"] == "http" and self.redirect_slashes and route_path != "/":
-            redirect_scope = dict(scope)
-            if route_path.endswith("/"):
-                redirect_scope["path"] = redirect_scope["path"].rstrip("/")
-            else:
-                redirect_scope["path"] = redirect_scope["path"] + "/"
-
-            for route in self.routes:
-                match, _ = route.matches(redirect_scope)
-                if match != Match.NONE:
-                    if scope.get("fastapi.telemetry") is not None:
-                        telemetry_route: BaseRoute | _EffectiveRouteContext | None = (
-                            route
+            try:
+                if mw_stack is not None and not inner_exc_raised:
+                    try:
+                        mw_callbacks = mw_stack.__dict__["_exit_callbacks"]
+                    except KeyError:
+                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                            mw_stack, None, None, None
                         )
-                        while isinstance(telemetry_route, _IncludedRouter):
-                            _, _, matched_route, matched_context = (
-                                telemetry_route._match(redirect_scope)
+                    else:
+                        if mw_callbacks:
+                            await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                mw_stack, None, None, None
                             )
-                            telemetry_route = (
-                                matched_context.starlette_route or matched_context
-                                if matched_context is not None
-                                else matched_route
-                            )
-                        _route_selected(
-                            scope=scope,
-                            path=getattr(telemetry_route, "path_format", None),
-                        )
-                    redirect_url = URL(scope=redirect_scope)
-                    response = RedirectResponse(url=str(redirect_url))
-                    await response(scope, receive, send)
-                    return
-
-        (
-            low_priority_match,
-            low_priority_scope,
-            low_priority_route,
-            low_priority_context,
-        ) = self._match_low_priority(scope)
-        if low_priority_match != Match.NONE and low_priority_route is not None:
-            _update_scope(scope, low_priority_scope)
-            if scope.get("fastapi.telemetry") is not None:
-                _route_selected(
-                    scope=scope,
-                    path=getattr(
-                        low_priority_context or low_priority_route, "path_format", None
-                    ),
-                )
-            if low_priority_context is not None:
-                _get_fastapi_scope(scope)[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = (
-                    low_priority_context
-                )
-                original_route = low_priority_context.original_route
-                if isinstance(original_route, APIRoute):
-                    scope["route"] = original_route
-                    await original_route.handle(scope, receive, send)
-                    return
-                assert low_priority_context.app is not None
-                await low_priority_context.app(scope, receive, send)
-            else:
-                await low_priority_route.handle(scope, receive, send)
-            return
-
-        await self.default(scope, receive, send)
+            finally:
+                if manage_mw_astack and mw_stack is not None:
+                    if previous_mw_astack is _SCOPE_MISSING:
+                        scope.pop(mw_context_name, None)
+                    else:
+                        scope[mw_context_name] = previous_mw_astack
 
     async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
         included_router = _get_scope_included_router(scope)
@@ -21149,3 +22278,5 @@ _DEFAULT_API_ROUTER_MATCHES = APIRouter.matches
 _DEFAULT_API_ROUTER_HANDLE = APIRouter.handle
 _DEFAULT_API_ROUTER_ROUTES = APIRouter.routes
 _DEFAULT_GET_ROUTES_VERSION = APIRouter._get_routes_version
+_DEFAULT_MATCH_LOW_PRIORITY = APIRouter._match_low_priority
+_DEFAULT_ITER_LOW_PRIORITY_ROUTES = APIRouter._iter_low_priority_routes

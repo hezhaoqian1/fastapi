@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import cProfile
+import gc
+import pstats
+import weakref
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -12,13 +16,23 @@ import starlette.routing as starlette_routing
 from fastapi import APIRouter, FastAPI, Form
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from starlette.convertors import Convertor, StringConvertor
+from starlette.convertors import (
+    Convertor,
+    IntegerConvertor,
+    StringConvertor,
+    register_url_convertor,
+)
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from starlette.routing import BaseRoute, Match, Mount, Route
 from starlette.testclient import TestClient
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 
 class _CustomDoubleIntConvertor(Convertor[int]):
@@ -750,3 +764,374 @@ def test_pr63_runtime_mutation_and_monkeypatch_parity(
     assert TestClient(app_inc_405).delete("/sub405/only-get").status_code == 405
     assert exc_init_calls == 1
     monkeypatch.undo()
+
+
+def test_pr63_cprofile_structural_zero_cellvars_and_lp_invalidation_lock() -> None:
+    # 1. Zero-cellvars structural invariant on all 5 hot dispatch functions
+    assert APIRouter._resolve_direct_http.__code__.co_cellvars == ()
+    assert APIRouter._resolve_direct_multi_param_http.__code__.co_cellvars == ()
+    assert APIRouter._app_after_direct_miss.__code__.co_cellvars == ()
+    assert fastapi_routing._check_indexed_redirect_slashes.__code__.co_cellvars == ()
+    assert FastAPI.__call__.__code__.co_cellvars == ()
+
+    # 2. Build 200-route / 60-router app to lock zero-scan cProfile invariants
+    app = FastAPI()
+    for i in range(60):
+        r = APIRouter(prefix=f"/svc{i % 10}")
+
+        @r.get(f"/static-{i}")
+        async def _st() -> dict[str, int]:
+            return {"ok": 1}
+
+        @r.get(f"/one-{i}/{{item_id}}")
+        async def _one(item_id: int) -> dict[str, int]:
+            return {"id": item_id}
+
+        @r.get(f"/two-{i}/{{org_id}}/items/{{item_id}}")
+        async def _two(org_id: str, item_id: int) -> dict[str, Any]:
+            return {"org": org_id, "id": item_id}
+
+        app.include_router(r)
+
+    api = APIRouter(prefix="/api/v1")
+
+    @api.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @api.get("/items/{item_id}/edit")
+    async def mid_param(item_id: int) -> dict[str, int]:
+        return {"edit": item_id}
+
+    @api.get("/orgs/{org_id}/items/{item_id}")
+    async def multi2(org_id: str, item_id: int) -> dict[str, Any]:
+        return {"org": org_id, "id": item_id}
+
+    @api.get("/orgs/{org_id}/projects/{proj_id}/tasks/{task_id}")
+    async def multi3(org_id: str, proj_id: int, task_id: int) -> dict[str, Any]:
+        return {"org": org_id, "proj": proj_id, "task": task_id}
+
+    @api.get("/typed/{item_id:int}")
+    async def typed_int(item_id: int) -> dict[str, int]:
+        return {"id": item_id}
+
+    app.include_router(api)
+
+    def _profile_calls(method: str, path: str, expected_status: int) -> dict[str, int]:
+        async def _run_batch(n: int) -> None:
+            for _ in range(n):
+                st, _, _ = await _raw_asgi_http(app, method, path)
+                assert st == expected_status
+
+        asyncio.run(_run_batch(5))
+        pr = cProfile.Profile()
+        pr.enable()
+        asyncio.run(_run_batch(20))
+        pr.disable()
+        ps: Any = pstats.Stats(pr)
+        counts: dict[str, int] = {}
+        for (filename, _lineno, funcname), stats_tuple in ps.stats.items():
+            key = f"{Path(filename).name}:{funcname}"
+            counts[key] = counts.get(key, 0) + int(stats_tuple[0])
+        return counts
+
+    # Multi-param & mid-param hit direct_multi_param_trie: 0 miss, 0 regex, 0 AsyncExitStack
+    for mp_path in (
+        "/api/v1/items/42/edit",
+        "/api/v1/orgs/acme/items/42",
+        "/api/v1/orgs/acme/projects/7/tasks/99",
+    ):
+        c_mp = _profile_calls("GET", mp_path, 200)
+        assert c_mp.get("routing.py:_resolve_direct_multi_param_http", 0) == 20
+        assert c_mp.get("routing.py:_app_after_direct_miss", 0) == 0
+        assert c_mp.get("routing.py:_match_http_route", 0) == 0
+        assert c_mp.get("contextlib.py:__init__", 0) == 0
+
+    # Dynamic typed_int miss fuses directly into _call_from_fastapi: 0 un-fused __call__, 0 AsyncExitStack
+    c_typed = _profile_calls("GET", "/api/v1/typed/42", 200)
+    assert c_typed.get("routing.py:_app_after_direct_miss", 0) == 20
+    assert c_typed.get("routing.py:_call_from_fastapi", 0) == 20
+    assert c_typed.get("contextlib.py:__init__", 0) == 0
+
+    # 404 misses: 0 _IncludedRouter.matches, 0 effective_low_priority_routes, 0 _get_routes_version, 0 AsyncExitStack
+    for nf_path in ("/api/v1/does-not-exist", "/unknown/does-not-exist"):
+        c_404 = _profile_calls("GET", nf_path, 404)
+        assert c_404.get("routing.py:effective_low_priority_routes", 0) == 0
+        assert c_404.get("routing.py:_get_routes_version", 0) == 0
+        assert c_404.get("routing.py:_match_low_priority", 0) == 0
+        assert c_404.get("routing.py:matches", 0) == 0
+        assert c_404.get("contextlib.py:__init__", 0) == 0
+
+    # 405 & 307 redirect_slashes: 0 AsyncExitStack, 0 _IncludedRouter.matches
+    c_405 = _profile_calls("POST", "/api/v1/health", 405)
+    assert c_405.get("routing.py:handle", 0) == 0
+    assert c_405.get("contextlib.py:__init__", 0) == 0
+
+    c_307 = _profile_calls("GET", "/api/v1/orgs/acme/items/42/", 307)
+    assert c_307.get("routing.py:matches", 0) == 0
+    assert c_307.get("contextlib.py:__init__", 0) == 0
+
+    # 3. Direct _low_priority_routes.append AND reassignment on nested included router invalidate immediately
+    app_lp = FastAPI()
+    sub_lp = APIRouter(prefix="/nested-lp")
+
+    @sub_lp.get("/ok")
+    async def lp_ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    app_lp.include_router(sub_lp)
+    c_lp = TestClient(app_lp)
+    assert c_lp.get("/nested-lp/direct-a").status_code == 404
+
+    async def _ep_a(request: Request) -> PlainTextResponse:
+        return PlainTextResponse("lp-a")
+
+    sub_lp._low_priority_routes.append(Route("/nested-lp/direct-a", _ep_a))
+    assert c_lp.get("/nested-lp/direct-a").text == "lp-a"
+
+    async def _ep_b(request: Request) -> PlainTextResponse:
+        return PlainTextResponse("lp-b")
+
+    sub_lp._low_priority_routes = [Route("/nested-lp/direct-b", _ep_b)]
+    assert c_lp.get("/nested-lp/direct-b").text == "lp-b"
+
+    # 4. redirect_slashes with opaque BaseRoute declared BEFORE static route still runs opaque matches()
+    app_op = FastAPI(redirect_slashes=True)
+    opaque_redir_calls: list[tuple[str, bool]] = []
+
+    class _SpyRedirectRoute(BaseRoute):
+        def matches(self, scope: Scope) -> tuple[Match, Scope]:
+            opaque_redir_calls.append(
+                (scope["path"], "fastapi_middleware_astack" in scope)
+            )
+            return Match.NONE, {}
+
+        async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+            raise AssertionError("should not handle")
+
+    app_op.routes.append(_SpyRedirectRoute())
+
+    @app_op.get("/after-opaque")
+    async def after_opaque() -> dict[str, bool]:
+        return {"ok": True}
+
+    r_op = TestClient(app_op).get("/after-opaque/", follow_redirects=False)
+    assert r_op.status_code == 307
+    assert ("/after-opaque/", True) in opaque_redir_calls
+    assert ("/after-opaque", True) in opaque_redir_calls
+
+    # 5. Dynamic FastAPI app GC check (zero strong-reference leaks in multi-param trie / dispatch state)
+    refs: list[weakref.ref[FastAPI]] = []
+    for _ in range(20):
+        dyn_app = FastAPI()
+        dyn_r = APIRouter(prefix="/d")
+
+        @dyn_r.get("/orgs/{org}/items/{item_id}")
+        async def _dyn_ep(org: str, item_id: int) -> dict[str, Any]:
+            return {"org": org, "item_id": item_id}
+
+        dyn_app.include_router(dyn_r)
+        st_dyn, _, _ = asyncio.run(_raw_asgi_http(dyn_app, "GET", "/d/orgs/a/items/1"))
+        assert st_dyn == 200
+        refs.append(weakref.ref(dyn_app))
+        del dyn_app, dyn_r, _dyn_ep
+    gc.collect()
+    assert sum(1 for ref in refs if ref() is not None) == 0
+
+
+def test_pr63_gate2_pass1_adversarial_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED->GREEN locks for all 6 Gate-2 Pass-1 findings."""
+    # --- Finding 1 [P0]: active effective_route_context must NOT use route.methods fast 405 ---
+    app1 = FastAPI()
+    sub1 = APIRouter()
+
+    @sub1.get("/eff-ctx-item")
+    async def eff_ctx_ep() -> dict[str, bool]:
+        return {"ok": True}
+
+    base_route = next(r for r in sub1.routes if isinstance(r, APIRoute))
+    eff_ctx = fastapi_routing._EffectiveRouteContext.from_api_route(
+        original_route=base_route,
+        include_context=fastapi_routing._RouterIncludeContext(included_router=sub1),
+    )
+    eff_ctx.methods = {"POST"}
+    app1.router.routes.append(base_route)
+
+    async def _run_with_eff_ctx() -> tuple[int, bytes]:
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/eff-ctx-item",
+            "raw_path": b"/eff-ctx-item",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+            "app": app1,
+            "fastapi": {"effective_route_context": eff_ctx},
+        }
+        status = 0
+        chunks: list[bytes] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg: Message) -> None:
+            nonlocal status
+            if msg["type"] == "http.response.start":
+                status = msg["status"]
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+
+        await app1(scope, receive, send)
+        return status, b"".join(chunks)
+
+    st1, body1 = asyncio.run(_run_with_eff_ctx())
+    assert st1 == 200
+    assert body1 == b'{"ok":true}'
+
+    # --- Finding 2 [P1]: redirect_slashes must run earlier dynamic convertor before later static ---
+    class _BoomRedirectConvertor(Convertor[str]):
+        regex = "[^/]+"
+
+        def convert(self, value: str) -> str:
+            raise ValueError("boom-redirect-convertor")
+
+        def to_string(self, value: str) -> str:
+            return value
+
+    register_url_convertor("pr63_boom_redir", _BoomRedirectConvertor())
+    app2 = FastAPI(redirect_slashes=True)
+
+    @app2.get("/f2/{item:pr63_boom_redir}")
+    async def f2_dyn(item: str) -> dict[str, str]:
+        return {"item": item}
+
+    @app2.get("/f2/fixed")
+    async def f2_static() -> dict[str, bool]:
+        return {"fixed": True}
+
+    with pytest.raises(ValueError, match="boom-redirect-convertor"):
+        TestClient(app2, raise_server_exceptions=True).get(
+            "/f2/fixed/", follow_redirects=False
+        )
+
+    # --- Finding 3 [P1]: APIRouter subclass overriding _match_low_priority must NOT be skipped ---
+    async def _custom_lp_ep(request: Request) -> PlainTextResponse:
+        return PlainTextResponse("from-subclass-lp")
+
+    lp_route = Route("/anything", _custom_lp_ep)
+
+    class _CustomLPRouter(APIRouter):
+        def _match_low_priority(self, scope: Scope) -> Any:
+            return Match.FULL, {}, lp_route, None
+
+    app3 = FastAPI()
+    app3.router = _CustomLPRouter()
+    r3 = TestClient(app3).get("/anything")
+    assert r3.status_code == 200
+    assert r3.text == "from-subclass-lp"
+
+    # --- Finding 4 [P1]: nested child APIRouter subclass with custom _get_routes_version ---
+    class _CustomVersionRouter(APIRouter):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.custom_ver = 1
+
+        def _get_routes_version(self, seen: set[int] | None = None) -> int:
+            return super()._get_routes_version(seen) + self.custom_ver
+
+    inner4 = _CustomVersionRouter(prefix="/inner4")
+    outer4 = APIRouter(prefix="/outer4")
+    outer4.include_router(inner4)
+    app4 = FastAPI()
+    app4.include_router(outer4)
+    inc_outer4 = next(
+        r for r in app4.router.routes if isinstance(r, fastapi_routing._IncludedRouter)
+    )
+    assert inc_outer4.effective_low_priority_routes() == []
+
+    async def _f4_ep(request: Request) -> PlainTextResponse:
+        return PlainTextResponse("f4-dynamic-lp")
+
+    # Bypass __setattr__ and bump only custom_ver so ONLY inner4._get_routes_version() changes
+    object.__setattr__(inner4, "_low_priority_routes", [Route("/inner4/lp", _f4_ep)])
+    inner4.custom_ver += 1
+    assert len(inc_outer4.effective_low_priority_routes()) == 1
+    assert TestClient(app4).get("/outer4/inner4/lp").text == "f4-dynamic-lp"
+
+    # --- Finding 5 [P2]: (a) opaque route mutating scope["path"] before redirect_slashes ---
+    app5a = FastAPI(redirect_slashes=True)
+
+    class _PathMutatingRoute(BaseRoute):
+        def matches(self, scope: Scope) -> tuple[Match, Scope]:
+            if scope["type"] == "http" and scope["path"] == "/alias-in":
+                scope["path"] = "/real-dest/"
+            return Match.NONE, {}
+
+        async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+            raise AssertionError("not handled")
+
+    app5a.routes.append(_PathMutatingRoute())
+
+    @app5a.get("/real-dest")
+    async def real_dest() -> dict[str, bool]:
+        return {"ok": True}
+
+    r5a = TestClient(app5a).get("/alias-in", follow_redirects=False)
+    assert r5a.status_code == 307
+    assert r5a.headers["location"].endswith("/real-dest")
+
+    # --- Finding 5 [P2]: (b) patched RedirectResponse sees fastapi_middleware_astack ---
+    app5b = FastAPI(redirect_slashes=True)
+
+    @app5b.get("/redir-target")
+    async def redir_target() -> dict[str, bool]:
+        return {"ok": True}
+
+    seen_redir_astack: list[bool] = []
+
+    class _SpyRedirectResponse(RedirectResponse):
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            seen_redir_astack.append("fastapi_middleware_astack" in scope)
+            await super().__call__(scope, receive, send)
+
+    monkeypatch.setattr(fastapi_routing, "RedirectResponse", _SpyRedirectResponse)
+    r5b = TestClient(app5b).get("/redir-target/", follow_redirects=False)
+    assert r5b.status_code == 307
+    assert seen_redir_astack == [True]
+    monkeypatch.undo()
+
+    # --- Finding 6 [P2]: mp_priors param_convertors mutation on earlier same-pattern route ---
+    app6 = FastAPI()
+
+    @app6.get("/mp6/{org}/items/{item_id}")
+    async def mp6_get(org: str, item_id: str) -> dict[str, str]:
+        return {"m": "GET", "org": org, "item_id": item_id}
+
+    @app6.post("/mp6/{org}/items/{item_id}")
+    async def mp6_post(org: str, item_id: str) -> dict[str, str]:
+        return {"m": "POST", "org": org, "item_id": item_id}
+
+    c6 = TestClient(app6, raise_server_exceptions=True)
+    assert c6.get("/mp6/acme/items/abc").status_code == 200
+    assert c6.post("/mp6/acme/items/abc").status_code == 200
+
+    mp6_route0 = next(
+        r
+        for r in app6.router.routes
+        if isinstance(r, APIRoute) and r.endpoint is mp6_get
+    )
+    orig_mp6_conv = mp6_route0.param_convertors["item_id"]
+    mp6_route0.param_convertors["item_id"] = IntegerConvertor()
+    try:
+        with pytest.raises(ValueError):
+            c6.post("/mp6/acme/items/not-an-int")
+    finally:
+        mp6_route0.param_convertors["item_id"] = orig_mp6_conv
