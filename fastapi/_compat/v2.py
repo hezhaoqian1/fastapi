@@ -86,7 +86,7 @@ _DEFINITIONS_REMAPPING_CLS: Any = getattr(
 
 
 def _json_schemas_equal(a: Any, b: Any) -> bool:
-    if a == b:
+    if a is b:
         return True
     ta = type(a)
     tb = type(b)
@@ -103,7 +103,11 @@ def _json_schemas_equal(a: Any, b: Any) -> bool:
         if len(a) != len(b):
             return False
         return all(_json_schemas_equal(x, y) for x, y in zip(a, b, strict=True))
-    return False
+    if ta is bool or tb is bool:
+        return ta is tb and bool(a == b)
+    if (ta is int and tb is float) or (ta is float and tb is int):
+        return False
+    return bool(a == b)
 
 
 _REMAPPING_MISSING: Any = object()
@@ -375,7 +379,7 @@ class GenerateJsonSchema(_GenerateJsonSchema):
             new_definitions_schema = remapping.remap_json_schema(
                 {"$defs": copied_definitions}
             )
-            if definitions_schema == new_definitions_schema:
+            if _json_schemas_equal(definitions_schema, new_definitions_schema):
                 return remapping
             definitions_schema = new_definitions_schema
 

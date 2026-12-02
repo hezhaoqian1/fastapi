@@ -564,6 +564,7 @@ def _classify_form_content_type(ct_bytes: bytes | None) -> int:
     if '"' in ct_str or "\\" in ct_str:
         return 2
     if ";" in ct_str:
+        # Match python_multipart.parse_options_header: only lowercases when ";" is absent.
         ct_prefix = ct_str.partition(";")[0].strip()
     else:
         ct_prefix = ct_str.strip().lower()
@@ -6609,17 +6610,23 @@ def get_request_handler(
                                 if not runner_task.done():
                                     closing = True
                                     channel.close_receive()
+                                    ext_cancel: asyncio.CancelledError | None = None
                                     with anyio.CancelScope(shield=True):
                                         if not runner_finishing:
                                             runner_task.cancel()
-                                        try:
-                                            await asyncio.shield(runner_task)
-                                        except asyncio.CancelledError:
-                                            if (
-                                                not runner_task.done()
-                                                or not runner_task.cancelled()
-                                            ):
-                                                raise
+                                        while not runner_task.done():
+                                            try:
+                                                await asyncio.shield(runner_task)
+                                            except asyncio.CancelledError as c_exc:
+                                                if (
+                                                    not runner_task.done()
+                                                    or not runner_task.cancelled()
+                                                ) and ext_cancel is None:
+                                                    ext_cancel = c_exc
+                                    if not runner_task.cancelled():
+                                        runner_task.exception()
+                                    if ext_cancel is not None:
+                                        raise ext_cancel
                                 elif not runner_task.cancelled():
                                     runner_task.exception()
 
@@ -9230,17 +9237,23 @@ async def _prepare_sse_fallback_stream_content(
                     if not runner_task.done():
                         closing = True
                         channel.close_receive()
+                        ext_cancel: asyncio.CancelledError | None = None
                         with anyio.CancelScope(shield=True):
                             if not runner_finishing:
                                 runner_task.cancel()
-                            try:
-                                await asyncio.shield(runner_task)
-                            except asyncio.CancelledError:
-                                if (
-                                    not runner_task.done()
-                                    or not runner_task.cancelled()
-                                ):
-                                    raise
+                            while not runner_task.done():
+                                try:
+                                    await asyncio.shield(runner_task)
+                                except asyncio.CancelledError as c_exc:
+                                    if (
+                                        not runner_task.done()
+                                        or not runner_task.cancelled()
+                                    ) and ext_cancel is None:
+                                        ext_cancel = c_exc
+                        if not runner_task.cancelled():
+                            runner_task.exception()
+                        if ext_cancel is not None:
+                            raise ext_cancel
                     elif not runner_task.cancelled():
                         runner_task.exception()
 
