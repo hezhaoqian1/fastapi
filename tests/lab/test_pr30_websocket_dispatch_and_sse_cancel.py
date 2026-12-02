@@ -48,12 +48,20 @@ def test_websocket_dispatch_skips_http_only_routes_and_routers() -> None:
         await websocket.send_text(f"room:{room_id}")
         await websocket.close()
 
+    @mixed_router.websocket("/orgs/{org}/ws/{room_id}")
+    async def ws_org_room(websocket: WebSocket, org: str, room_id: int) -> None:
+        await websocket.accept()
+        await websocket.send_text(f"{org}:{room_id}")
+        await websocket.close()
+
     app.include_router(mixed_router)
 
     with TestClient(app) as client:
         # Warmup
         with client.websocket_connect("/mixed/ws/7") as ws:
             assert ws.receive_text() == "room:7"
+        with client.websocket_connect("/mixed/orgs/acme/ws/7") as ws:
+            assert ws.receive_text() == "acme:7"
 
         pr = cProfile.Profile()
         pr.enable()
@@ -62,28 +70,47 @@ def test_websocket_dispatch_skips_http_only_routes_and_routers() -> None:
                 assert ws.receive_text() == f"room:{idx}"
         pr.disable()
 
-    ps: Any = pstats.Stats(pr)
-    match_via_scope_calls = 0
-    included_match_calls = 0
-    for (filename, _lineno, funcname), (
-        _cc,
-        nc,
-        _tt,
-        _ct,
-        _callers,
-    ) in ps.stats.items():
-        if filename.endswith("routing.py"):
-            if funcname == "_match_api_route_via_scope":
-                match_via_scope_calls += nc
-            elif funcname == "_match":
-                included_match_calls += nc
+        pr_multi = cProfile.Profile()
+        pr_multi.enable()
+        for idx in range(10):
+            with client.websocket_connect(f"/mixed/orgs/acme/ws/{idx}") as ws:
+                assert ws.receive_text() == f"acme:{idx}"
+        pr_multi.disable()
 
+    def _count_routing_calls(prof: cProfile.Profile) -> tuple[int, int]:
+        ps: Any = pstats.Stats(prof)
+        mvs = 0
+        inc_m = 0
+        for (filename, _lineno, funcname), (
+            _cc,
+            nc,
+            _tt,
+            _ct,
+            _callers,
+        ) in ps.stats.items():
+            if filename.endswith("routing.py"):
+                if funcname == "_match_api_route_via_scope":
+                    mvs += nc
+                elif funcname == "_match":
+                    inc_m += nc
+        return mvs, inc_m
+
+    match_via_scope_calls, included_match_calls = _count_routing_calls(pr)
     assert match_via_scope_calls == 0, (
         f"Expected 0 HTTP _match_api_route_via_scope calls on WS, got {match_via_scope_calls}"
     )
-    # Only the 1 mixed router should run _match per WS connect (10 total), not the 5 HTTP-only routers (60).
-    assert included_match_calls == 10, (
-        f"Expected 10 _IncludedRouter._match calls (1 per WS), got {included_match_calls}"
+    # Single-param WS hits PR #65 O(1) direct WS dispatch: 0 _IncludedRouter._match calls.
+    assert included_match_calls == 0, (
+        f"Expected 0 _IncludedRouter._match calls on O(1) direct WS, got {included_match_calls}"
+    )
+
+    multi_mvs, multi_inc = _count_routing_calls(pr_multi)
+    assert multi_mvs == 0, (
+        f"Expected 0 HTTP _match_api_route_via_scope calls on multi-param WS, got {multi_mvs}"
+    )
+    # Multi-param WS fallback still skips all 5 HTTP-only routers: only 10 _IncludedRouter._match calls.
+    assert multi_inc == 10, (
+        f"Expected 10 _IncludedRouter._match calls (1 per multi-param WS), got {multi_inc}"
     )
 
 

@@ -1,4 +1,8 @@
 import asyncio
+import cProfile
+import gc
+import pstats
+import weakref
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack
 from typing import Annotated, Any
@@ -834,3 +838,438 @@ def test_pr65_ws_user_middleware_concurrency_cancellation_and_monkeypatch_guards
     assert sent_late == [
         {"type": "websocket.close", "code": 4009, "reason": "late-handler"}
     ]
+
+
+def test_pr65_structural_zero_cellvars_cprofile_and_dynamic_app_gc_lock() -> None:
+    import contextlib
+
+    import fastapi.applications as fastapi_apps
+    import starlette.requests as starlette_requests
+    from fastapi.middleware.asyncexitstack import AsyncExitStackMiddleware
+
+    # 1. Bytecode zero-cellvars lock on all hot WS & dispatch functions
+    assert fastapi_apps.FastAPI.__call__.__code__.co_cellvars == ()
+    assert fastapi_apps._FastExceptionMiddleware.__call__.__code__.co_cellvars == ()
+    assert routing_mod.APIRouter._resolve_direct_ws.__code__.co_cellvars == ()
+    assert (
+        routing_mod._FusedAPIWebSocketApp._call_from_fastapi.__code__.co_cellvars == ()
+    )
+
+    # 2. Deterministic cProfile lock on 50-route multi-router app (no-mw & with CORSMiddleware)
+    def _make_app(*, with_cors: bool) -> FastAPI:
+        a = FastAPI()
+        if with_cors:
+            a.add_middleware(
+                CORSMiddleware,
+                allow_origins=["https://ws.example"],
+                allow_methods=["*"],
+            )
+        for r_i in range(5):
+            hr = APIRouter(prefix=f"/http{r_i}")
+            for j in range(10):
+
+                @hr.get(f"/item-{j}")
+                async def _http_ep(j: int = j) -> dict[str, int]:
+                    return {"j": j}
+
+            a.include_router(hr)
+
+        api_key = APIKeyHeader(name="x-api-key")
+
+        async def _auth(k: str = Security(api_key)) -> str:
+            return k
+
+        ws_r = APIRouter(prefix="/api/v1/ws")
+
+        @ws_r.websocket("/simple")
+        async def _ws_simple(websocket: WebSocket) -> None:
+            await websocket.accept()
+            await websocket.send_text("ok")
+            await websocket.close()
+
+        @ws_r.websocket("/auth")
+        async def _ws_auth(websocket: WebSocket, u: str = Depends(_auth)) -> None:
+            await websocket.accept()
+            await websocket.send_text(u)
+            await websocket.close()
+
+        @ws_r.websocket("/rooms/{room}")
+        async def _ws_room(websocket: WebSocket, room: str) -> None:
+            await websocket.accept()
+            await websocket.send_text(room)
+            await websocket.close()
+
+        a.include_router(ws_r)
+        return a
+
+    forbidden: dict[str, Any] = {
+        "APIRouter.app": routing_mod.APIRouter.app.__code__,
+        "APIRouter._app_after_direct_miss": routing_mod.APIRouter._app_after_direct_miss.__code__,
+        "_IncludedRouter._match": routing_mod._IncludedRouter._match.__code__,
+        "_IncludedRouter.handle": routing_mod._IncludedRouter.handle.__code__,
+        "wrap_app_handling_exceptions": starlette_exc_handler.wrap_app_handling_exceptions.__code__,
+        "WebSocket.__init__": starlette_ws_mod.WebSocket.__init__.__code__,
+        "HTTPConnection.__init__": starlette_requests.HTTPConnection.__init__.__code__,
+        "AsyncExitStack.__init__": contextlib.AsyncExitStack.__init__.__code__,
+        "ExceptionMiddleware.__call__": ExceptionMiddleware.__call__.__code__,
+        "AsyncExitStackMiddleware.__call__": AsyncExitStackMiddleware.__call__.__code__,
+    }
+    fused_code = routing_mod._FusedAPIWebSocketApp._call_from_fastapi.__code__
+    fused_key = (fused_code.co_filename, fused_code.co_firstlineno, fused_code.co_name)
+
+    for with_cors in (False, True):
+        app_prof = _make_app(with_cors=with_cors)
+
+        async def _run_prof(target_app: FastAPI) -> dict[tuple[str, int, str], int]:
+            hdrs = [(b"x-api-key", b"k1")]
+            for _ in range(3):
+                s1, _ = await _raw_asgi_ws(target_app, "/api/v1/ws/simple")
+                s2, _ = await _raw_asgi_ws(target_app, "/api/v1/ws/auth", headers=hdrs)
+                s3, _ = await _raw_asgi_ws(target_app, "/api/v1/ws/rooms/lobby")
+                assert any(m.get("text") == "ok" for m in s1)
+                assert any(m.get("text") == "k1" for m in s2)
+                assert any(m.get("text") == "lobby" for m in s3)
+
+            pr = cProfile.Profile()
+            pr.enable()
+            for _ in range(10):
+                await _raw_asgi_ws(target_app, "/api/v1/ws/simple")
+                await _raw_asgi_ws(target_app, "/api/v1/ws/auth", headers=hdrs)
+                await _raw_asgi_ws(target_app, "/api/v1/ws/rooms/lobby")
+            pr.disable()
+            ps: Any = pstats.Stats(pr)
+            return {k: v[0] for k, v in ps.stats.items()}
+
+        counts = asyncio.run(_run_prof(app_prof))
+        for label, code in forbidden.items():
+            key = (code.co_filename, code.co_firstlineno, code.co_name)
+            assert counts.get(key, 0) == 0, (
+                f"with_cors={with_cors}: unexpected call to {label}: {counts.get(key)}"
+            )
+        assert counts.get(fused_key, 0) == 30
+
+    # 3. Dynamic-app GC lock: 20 short-lived WS apps collect cleanly (0/20 alive)
+    app_refs: list[weakref.ref[FastAPI]] = []
+    fused_refs: list[weakref.ref[Any]] = []
+
+    async def _exercise_dynamic_ws_apps() -> None:
+        for idx in range(20):
+            dyn = FastAPI()
+            if idx % 2 == 0:
+                dyn.add_middleware(
+                    CORSMiddleware,
+                    allow_origins=["https://gc.example"],
+                    allow_methods=["*"],
+                )
+            sub = APIRouter(prefix=f"/dyn{idx}")
+
+            @sub.websocket("/ws/{tag}")
+            async def _dyn_ws(
+                websocket: WebSocket, tag: str, n: int = Query(1)
+            ) -> None:
+                await websocket.accept()
+                await websocket.send_text(f"{tag}:{n}")
+                await websocket.close()
+
+            dyn.include_router(sub)
+            s_ok, _ = await _raw_asgi_ws(dyn, f"/dyn{idx}/ws/ok")
+            assert any(m.get("text") == "ok:1" for m in s_ok)
+            s_err, _ = await _raw_asgi_ws(
+                dyn, f"/dyn{idx}/ws/bad", query_string=b"n=oops"
+            )
+            assert s_err[-1]["code"] == 1008
+
+            app_refs.append(weakref.ref(dyn))
+            inc_router = next(
+                r
+                for r in dyn.router.routes
+                if isinstance(r, routing_mod._IncludedRouter)
+            )
+            cand0: Any = inc_router._get_candidates_state().candidates[0]
+            eff_ws: Any = cand0.starlette_route
+            assert eff_ws is not None
+            fused_refs.append(weakref.ref(eff_ws))
+
+    asyncio.run(_exercise_dynamic_ws_apps())
+    gc.collect()
+    alive_apps = sum(1 for r in app_refs if r() is not None)
+    alive_fused = sum(1 for r in fused_refs if r() is not None)
+    assert alive_apps == 0, f"{alive_apps}/20 dynamic WS FastAPI apps leaked"
+    assert alive_fused == 0, f"{alive_fused}/20 _FusedAPIWebSocketApp instances leaked"
+
+
+def test_pr65_gate2_pass1_adversarial_regression_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    from starlette.convertors import StringConvertor
+    from starlette.routing import Match
+
+    # 1. [P0] Custom path_regex on an earlier WS route must shadow later static & single-param WS routes
+    app1 = FastAPI()
+
+    @app1.websocket("/ws/a")
+    async def ws_first(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.send_text("first")
+        await websocket.close()
+
+    @app1.websocket("/ws/b")
+    async def ws_second(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.send_text("second")
+        await websocket.close()
+
+    @app1.websocket("/ws/rooms/{room}")
+    async def ws_rooms(websocket: WebSocket, room: str) -> None:
+        await websocket.accept()
+        await websocket.send_text(f"room:{room}")
+        await websocket.close()
+
+    # Warm up caches
+    s0, _ = asyncio.run(_raw_asgi_ws(app1, "/ws/b"))
+    assert any(m.get("text") == "second" for m in s0)
+    s0r, _ = asyncio.run(_raw_asgi_ws(app1, "/ws/rooms/lobby"))
+    assert any(m.get("text") == "room:lobby" for m in s0r)
+
+    route0 = next(
+        r for r in app1.routes if isinstance(r, APIWebSocketRoute) and r.path == "/ws/a"
+    )
+    route0.path_regex = re.compile(r"^/ws/(?:b|rooms/lobby)$")
+    s1, _ = asyncio.run(_raw_asgi_ws(app1, "/ws/b"))
+    assert any(m.get("text") == "first" for m in s1)
+    s1r, _ = asyncio.run(_raw_asgi_ws(app1, "/ws/rooms/lobby"))
+    assert any(m.get("text") == "first" for m in s1r)
+
+    # 2. [P0] In-place param_convertors mutation & included eff_ws.path_regex mutation
+    class _UpperConvertor(StringConvertor):
+        def convert(self, value: str) -> str:
+            return value.upper()
+
+    app2 = FastAPI()
+
+    @app2.websocket("/top/{room}")
+    async def ws_top_room(websocket: WebSocket, room: str) -> None:
+        await websocket.accept()
+        await websocket.send_text(room)
+        await websocket.close()
+
+    sub2 = APIRouter(prefix="/sub")
+
+    @sub2.websocket("/rooms/{room}")
+    async def ws_sub_room(websocket: WebSocket, room: str) -> None:
+        await websocket.accept()
+        await websocket.send_text(room)
+        await websocket.close()
+
+    app2.include_router(sub2)
+    assert any(
+        m.get("text") == "lobby"
+        for m in asyncio.run(_raw_asgi_ws(app2, "/top/lobby"))[0]
+    )
+    assert any(
+        m.get("text") == "lobby"
+        for m in asyncio.run(_raw_asgi_ws(app2, "/sub/rooms/lobby"))[0]
+    )
+
+    top_r = next(
+        r
+        for r in app2.routes
+        if isinstance(r, APIWebSocketRoute) and r.path == "/top/{room}"
+    )
+    top_r.param_convertors["room"] = _UpperConvertor()
+    assert any(
+        m.get("text") == "LOBBY"
+        for m in asyncio.run(_raw_asgi_ws(app2, "/top/lobby"))[0]
+    )
+
+    inc2 = next(
+        r for r in app2.router.routes if isinstance(r, routing_mod._IncludedRouter)
+    )
+    cand2: Any = inc2._get_candidates_state().candidates[0]
+    eff_ws2: APIWebSocketRoute = cand2.starlette_route
+    eff_ws2.param_convertors["room"] = _UpperConvertor()
+    assert any(
+        m.get("text") == "LOBBY"
+        for m in asyncio.run(_raw_asgi_ws(app2, "/sub/rooms/lobby"))[0]
+    )
+
+    # 3. [P1] Included WS preserves existing scope["fastapi"] keys & rejects non-dict scope["fastapi"]=None
+    app3 = FastAPI()
+    seen_fl: dict[str, Any] = {}
+
+    class _PreFastAPIScopeMW:
+        def __init__(self, inner_app: ASGIApp) -> None:
+            self.app = inner_app
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "websocket":
+                if scope["path"] == "/sub3/ws":
+                    scope["fastapi"] = {"custom_mw_key": 123}
+                elif scope["path"] == "/sub3/bad-scope":
+                    scope["fastapi"] = None
+            await self.app(scope, receive, send)
+
+    app3.add_middleware(_PreFastAPIScopeMW)
+    sub3 = APIRouter(prefix="/sub3")
+
+    @sub3.websocket("/ws")
+    async def ws_sub_fl(websocket: WebSocket) -> None:
+        seen_fl["sub"] = dict(websocket.scope.get("fastapi", {}))
+        await websocket.accept()
+        await websocket.close()
+
+    @sub3.websocket("/bad-scope")
+    async def ws_sub_bad_scope(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    app3.include_router(sub3)
+    asyncio.run(_raw_asgi_ws(app3, "/sub3/ws"))
+    assert seen_fl["sub"]["custom_mw_key"] == 123
+    assert "included_router" in seen_fl["sub"]
+    assert "effective_route_context" in seen_fl["sub"]
+    with pytest.raises(AssertionError):
+        asyncio.run(_raw_asgi_ws(app3, "/sub3/bad-scope"))
+
+    # 4. [P1] Patching fastapi.routing.AsyncExitStack must NOT change fastapi_middleware_astack class
+    class _CustomRouteStack(AsyncExitStack):
+        pass
+
+    app4 = FastAPI()
+    seen_stacks: dict[str, type[Any]] = {}
+
+    @app4.websocket("/ws-stk")
+    async def ws_stk(websocket: WebSocket) -> None:
+        seen_stacks["mw"] = type(websocket.scope["fastapi_middleware_astack"])
+        seen_stacks["inner"] = type(websocket.scope["fastapi_inner_astack"])
+        await websocket.accept()
+        await websocket.close()
+
+    monkeypatch.setattr(routing_mod, "AsyncExitStack", _CustomRouteStack)
+    asyncio.run(_raw_asgi_ws(app4, "/ws-stk"))
+    monkeypatch.undo()
+    assert seen_stacks["mw"] is AsyncExitStack
+    assert seen_stacks["inner"] is _CustomRouteStack
+
+    # 5. [P1] Escaping handled exception AFTER http.response.start must raise RuntimeError (not double-handle)
+    class _ErrA(Exception):
+        pass
+
+    class _ErrB(Exception):
+        pass
+
+    for with_cors in (False, True):
+        app5 = FastAPI()
+        if with_cors:
+            app5.add_middleware(
+                CORSMiddleware,
+                allow_origins=["https://ws.example"],
+                allow_methods=["*"],
+            )
+        err_b_handled = 0
+
+        @app5.exception_handler(_ErrA)
+        async def _handle_a(ws: WebSocket, exc: _ErrA) -> Any:
+            async def _resp(scope: Scope, receive: Receive, send: Send) -> None:
+                await send(
+                    {"type": "http.response.start", "status": 400, "headers": []}
+                )
+                raise _ErrB("after-start")
+
+            return _resp
+
+        @app5.exception_handler(_ErrB)
+        async def _handle_b(ws: WebSocket, exc: _ErrB) -> None:
+            nonlocal err_b_handled
+            err_b_handled += 1
+
+        @app5.websocket("/ws-double")
+        async def ws_double(websocket: WebSocket) -> None:
+            raise _ErrA()
+
+        with pytest.raises(RuntimeError, match="response already started"):
+            asyncio.run(_raw_asgi_ws(app5, "/ws-double"))
+        assert err_b_handled == 0
+
+    # 6. [P2] Direct ws_route.app call with scope["starlette.exception_handlers"] = None raises TypeError
+    app6 = FastAPI()
+
+    @app6.websocket("/ws-none-eh")
+    async def ws_none_eh(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    ws6 = next(
+        r
+        for r in app6.routes
+        if isinstance(r, APIWebSocketRoute) and r.path == "/ws-none-eh"
+    )
+    bad_scope: dict[str, Any] = {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "scheme": "ws",
+        "path": "/ws-none-eh",
+        "raw_path": b"/ws-none-eh",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+        "subprotocols": [],
+        "starlette.exception_handlers": None,
+    }
+
+    async def _recv6() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def _send6(msg: Message) -> None:
+        pass
+
+    async def _call6() -> None:
+        await ws6.app(bad_scope, _recv6, _send6)
+
+    with pytest.raises(TypeError):
+        asyncio.run(_call6())
+
+    # 7. [P2] Direct __dict__["matches"] injection on an earlier route must bypass _resolve_direct_ws
+    app7 = FastAPI()
+
+    @app7.get("/early-http")
+    async def early_http() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app7.websocket("/ws-late")
+    async def ws_late_target(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.send_text("late")
+        await websocket.close()
+
+    # Warm up
+    assert any(
+        m.get("text") == "late" for m in asyncio.run(_raw_asgi_ws(app7, "/ws-late"))[0]
+    )
+    early_route = next(
+        r
+        for r in app7.routes
+        if isinstance(r, routing_mod.APIRoute) and r.path == "/early-http"
+    )
+    intercept_hits = 0
+
+    def _hijack_matches(scope: Scope) -> tuple[Match, Scope]:
+        nonlocal intercept_hits
+        if scope["type"] == "websocket":
+            intercept_hits += 1
+        return Match.NONE, {}
+
+    early_route.__dict__["matches"] = _hijack_matches
+    try:
+        assert any(
+            m.get("text") == "late"
+            for m in asyncio.run(_raw_asgi_ws(app7, "/ws-late"))[0]
+        )
+        assert intercept_hits == 1
+    finally:
+        early_route.__dict__.pop("matches", None)

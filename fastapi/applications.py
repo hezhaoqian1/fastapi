@@ -91,6 +91,7 @@ _DEFAULT_STARLETTE_REQUEST_INIT: Any = Request.__init__
 _DEFAULT_HTTP_CONNECTION = HTTPConnection
 _DEFAULT_HTTP_CONNECTION_INIT: Any = HTTPConnection.__init__
 _DEFAULT_STARLETTE_WEBSOCKET = WebSocket
+_DEFAULT_STARLETTE_WEBSOCKET_INIT: Any = WebSocket.__init__
 _CAN_MARK_COROUTINE_CALLABLE: bool = sys.version_info >= (3, 12)
 _DEFAULT_ROUTER_CALL: Any = Router.__call__
 _DEFAULT_API_ROUTER_APP: Any = routing._DEFAULT_API_ROUTER_APP
@@ -99,6 +100,8 @@ _ROUTING_NS: dict[str, Any] = routing.__dict__
 _DEFAULT_ASYNC_EXIT_STACK_INIT: Any = _DEFAULT_ASYNC_EXIT_STACK.__init__
 _FUSED_API_ROUTE_APP = routing._FusedAPIRouteApp
 _FUSED_API_ROUTE_APP_CALL: Any = routing._FusedAPIRouteApp.__call__
+_FUSED_API_WS_APP = routing._FusedAPIWebSocketApp
+_FUSED_API_WS_APP_CALL: Any = routing._FusedAPIWebSocketApp.__call__
 _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS: Any = wrap_app_handling_exceptions
 _STARLETTE_ERR_MW_NS: dict[str, Any] = (
     _DEFAULT_SERVER_ERROR_MW_CALL.__globals__
@@ -418,7 +421,7 @@ class _FastExceptionMiddleware(ExceptionMiddleware):
         astack_mw = self._fast_astack_mw
         router = self._fast_router
         if (
-            scope_type == "http"
+            (scope_type == "http" or scope_type == "websocket")
             and astack_mw is not None
             and router is not None
             and self.app is astack_mw
@@ -432,14 +435,27 @@ class _FastExceptionMiddleware(ExceptionMiddleware):
                 can_fast_ns = (
                     _STARLETTE_EXC_MW_NS["wrap_app_handling_exceptions"]
                     is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
-                    and _STARLETTE_EXC_MW_NS["Request"] is _DEFAULT_STARLETTE_REQUEST
-                    and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
-                    and _DEFAULT_STARLETTE_REQUEST.__init__
-                    is _DEFAULT_STARLETTE_REQUEST_INIT
                     and _DEFAULT_HTTP_CONNECTION.__new__ is object.__new__
                     and _DEFAULT_HTTP_CONNECTION.__init__
                     is _DEFAULT_HTTP_CONNECTION_INIT
                     and _ASTACK_MW_NS["AsyncExitStack"] is _DEFAULT_ASYNC_EXIT_STACK
+                    and (
+                        (
+                            _STARLETTE_EXC_MW_NS["Request"]
+                            is _DEFAULT_STARLETTE_REQUEST
+                            and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+                            and _DEFAULT_STARLETTE_REQUEST.__init__
+                            is _DEFAULT_STARLETTE_REQUEST_INIT
+                        )
+                        if scope_type == "http"
+                        else (
+                            _STARLETTE_EXC_MW_NS["WebSocket"]
+                            is _DEFAULT_STARLETTE_WEBSOCKET
+                            and _DEFAULT_STARLETTE_WEBSOCKET.__new__ is object.__new__
+                            and _DEFAULT_STARLETTE_WEBSOCKET.__init__
+                            is _DEFAULT_STARLETTE_WEBSOCKET_INIT
+                        )
+                    )
                 )
             except KeyError:
                 can_fast_ns = False
@@ -459,7 +475,8 @@ class _FastExceptionMiddleware(ExceptionMiddleware):
                 context_name = astack_mw.context_name
                 target: Any = None
                 if (
-                    _CAN_FAST_ROUTER_CALL
+                    scope_type == "http"
+                    and _CAN_FAST_ROUTER_CALL
                     and type(router) is routing.APIRouter
                     and routing.APIRouter.__call__ is _DEFAULT_ROUTER_CALL
                     and routing.APIRouter.app is _DEFAULT_API_ROUTER_APP
@@ -574,6 +591,76 @@ class _FastExceptionMiddleware(ExceptionMiddleware):
                                 status_handlers=exc_handlers_tuple[1],
                             )
                         return
+                    else:
+                        target = router._app_after_direct_miss
+                elif (
+                    scope_type == "websocket"
+                    and _CAN_FAST_ROUTER_CALL
+                    and type(router) is routing.APIRouter
+                    and routing.APIRouter.__call__ is _DEFAULT_ROUTER_CALL
+                    and routing.APIRouter.app is _DEFAULT_API_ROUTER_APP
+                    and "app" not in router.__dict__
+                    and type(router_mw_stack := router.middleware_stack)
+                    is types.MethodType
+                    and router_mw_stack.__func__ is _DEFAULT_API_ROUTER_APP
+                    and router_mw_stack.__self__ is router
+                ):
+                    try:
+                        direct_app = router._resolve_direct_ws(scope)
+                    except Exception as exc:
+                        await _handle_inner_exception(
+                            exc,
+                            scope=scope,
+                            scope_type=scope_type,
+                            receive=receive,
+                            response_send=send,
+                            started=False,
+                            exc_handlers=exc_handlers_tuple[0],
+                            status_handlers=exc_handlers_tuple[1],
+                        )
+                        return
+                    if direct_app is not None:
+                        if (
+                            type(direct_app) is types.MethodType
+                            and direct_app.__func__ is _FUSED_API_WS_APP_CALL
+                            and type(fused_app := direct_app.__self__)
+                            is _FUSED_API_WS_APP
+                            and context_name == "fastapi_middleware_astack"
+                            and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+                            and _DEFAULT_ASYNC_EXIT_STACK.__init__
+                            is _DEFAULT_ASYNC_EXIT_STACK_INIT
+                        ):
+                            started_box = [False]
+                            trusted_direct = (
+                                type(scope) is dict and "fastapi.telemetry" not in scope
+                            )
+                            direct_exc_tuple = (
+                                exc_handlers_tuple if trusted_direct else None
+                            )
+                            try:
+                                await fused_app._call_from_fastapi(
+                                    scope,
+                                    receive,
+                                    send,
+                                    True,
+                                    context_name,
+                                    started_box,
+                                    trusted_direct,
+                                    direct_exc_tuple,
+                                )
+                            except Exception as exc:
+                                await _handle_inner_exception(
+                                    exc,
+                                    scope=scope,
+                                    scope_type=scope_type,
+                                    receive=receive,
+                                    response_send=send,
+                                    started=started_box[0],
+                                    exc_handlers=exc_handlers_tuple[0],
+                                    status_handlers=exc_handlers_tuple[1],
+                                )
+                            return
+                        target = direct_app
                     else:
                         target = router._app_after_direct_miss
                 sender = _StartedSend(send)
@@ -2127,6 +2214,85 @@ class FastAPI(Starlette):
                                             server_error_mw=server_error_mw,
                                         )
                                     return
+                                else:
+                                    target = router._app_after_direct_miss
+                            elif (
+                                scope_type == "websocket"
+                                and _CAN_FAST_ROUTER_CALL
+                                and type(router) is routing.APIRouter
+                                and routing.APIRouter.__call__ is _DEFAULT_ROUTER_CALL
+                                and routing.APIRouter.app is _DEFAULT_API_ROUTER_APP
+                                and "app" not in router.__dict__
+                                and type(router_mw_stack := router.middleware_stack)
+                                is types.MethodType
+                                and router_mw_stack.__func__ is _DEFAULT_API_ROUTER_APP
+                                and router_mw_stack.__self__ is router
+                            ):
+                                try:
+                                    direct_app = router._resolve_direct_ws(scope)
+                                except Exception as exc:
+                                    await _handle_default_middleware_exception(
+                                        exc,
+                                        scope=scope,
+                                        scope_type=scope_type,
+                                        receive=receive,
+                                        send=send,
+                                        sender=_StartedSend(send),
+                                        exc_handlers=exc_handlers_tuple[0],
+                                        status_handlers=exc_handlers_tuple[1],
+                                        server_error_mw=server_error_mw,
+                                    )
+                                    return
+                                if direct_app is not None:
+                                    if (
+                                        type(direct_app) is types.MethodType
+                                        and direct_app.__func__
+                                        is _FUSED_API_WS_APP_CALL
+                                        and type(fused_app := direct_app.__self__)
+                                        is _FUSED_API_WS_APP
+                                        and context_name == "fastapi_middleware_astack"
+                                        and _DEFAULT_ASYNC_EXIT_STACK.__new__
+                                        is object.__new__
+                                        and _DEFAULT_ASYNC_EXIT_STACK.__init__
+                                        is _DEFAULT_ASYNC_EXIT_STACK_INIT
+                                    ):
+                                        started_box = [False]
+                                        trusted_direct = (
+                                            type(scope) is dict
+                                            and "fastapi.telemetry" not in scope
+                                        )
+                                        direct_exc_tuple = (
+                                            exc_handlers_tuple
+                                            if trusted_direct
+                                            else None
+                                        )
+                                        try:
+                                            await fused_app._call_from_fastapi(
+                                                scope,
+                                                receive,
+                                                send,
+                                                True,
+                                                context_name,
+                                                started_box,
+                                                trusted_direct,
+                                                direct_exc_tuple,
+                                            )
+                                        except Exception as exc:
+                                            exc_sender = _StartedSend(send)
+                                            exc_sender.started = started_box[0]
+                                            await _handle_default_middleware_exception(
+                                                exc,
+                                                scope=scope,
+                                                scope_type=scope_type,
+                                                receive=receive,
+                                                send=send,
+                                                sender=exc_sender,
+                                                exc_handlers=exc_handlers_tuple[0],
+                                                status_handlers=exc_handlers_tuple[1],
+                                                server_error_mw=server_error_mw,
+                                            )
+                                        return
+                                    target = direct_app
                                 else:
                                     target = router._app_after_direct_miss
                             sender = _StartedSend(send)

@@ -14,6 +14,7 @@ import os
 import pathlib
 import re
 import stat
+import sys
 import threading
 import types
 import uuid
@@ -272,6 +273,57 @@ def _probe_fast_create_request() -> bool:
 
 
 _CAN_FAST_CREATE_REQUEST: bool = _probe_fast_create_request()
+_DEFAULT_STARLETTE_WEBSOCKET = WebSocket
+_DEFAULT_STARLETTE_WEBSOCKET_INIT: Any = WebSocket.__init__
+_CAN_MARK_CORO_SEND: bool = sys.version_info >= (3, 12)
+
+
+def _probe_fast_create_websocket() -> bool:
+    if (
+        WebSocket.__new__ is not object.__new__
+        or not isinstance(_DEFAULT_STARLETTE_WEBSOCKET_INIT, types.FunctionType)
+        or _DEFAULT_STARLETTE_WEBSOCKET_INIT.__module__ != "starlette.websockets"
+        or _DEFAULT_STARLETTE_WEBSOCKET_INIT.__qualname__ != "WebSocket.__init__"
+        or hasattr(_DEFAULT_STARLETTE_WEBSOCKET_INIT, "__wrapped__")
+        or not isinstance(_DEFAULT_HTTP_CONNECTION_INIT, types.FunctionType)
+        or _DEFAULT_HTTP_CONNECTION_INIT.__module__ != "starlette.requests"
+        or _DEFAULT_HTTP_CONNECTION_INIT.__qualname__ != "HTTPConnection.__init__"
+        or hasattr(_DEFAULT_HTTP_CONNECTION_INIT, "__wrapped__")
+    ):
+        return False
+
+    async def _dummy_recv() -> Message:
+        return {"type": "websocket.disconnect"}
+
+    async def _dummy_send(msg: Message) -> None:
+        return None
+
+    sample = WebSocket({"type": "websocket"}, receive=_dummy_recv, send=_dummy_send)
+    return set(sample.__dict__.keys()) == {
+        "scope",
+        "_receive",
+        "_send",
+        "client_state",
+        "application_state",
+    }
+
+
+def _probe_fast_create_astack() -> bool:
+    if (
+        not _CAN_FAST_EXIT_EMPTY_ASTACK
+        or _DEFAULT_ASYNC_EXIT_STACK.__new__ is not object.__new__
+        or not isinstance(_DEFAULT_ASYNC_EXIT_STACK_INIT, types.FunctionType)
+        or _DEFAULT_ASYNC_EXIT_STACK_INIT.__module__ != "contextlib"
+        or _DEFAULT_ASYNC_EXIT_STACK_INIT.__qualname__ != "_BaseExitStack.__init__"
+        or hasattr(_DEFAULT_ASYNC_EXIT_STACK_INIT, "__wrapped__")
+    ):
+        return False
+    sample = _DEFAULT_ASYNC_EXIT_STACK()
+    return set(sample.__dict__.keys()) == {"_exit_callbacks"}
+
+
+_CAN_FAST_CREATE_WEBSOCKET: bool = _probe_fast_create_websocket()
+_CAN_FAST_CREATE_ASTACK: bool = _probe_fast_create_astack()
 _DEFAULT_STARLETTE_REQUEST_JSON: Any = Request.json
 _DEFAULT_STARLETTE_REQUEST_BODY: Any = Request.body
 _DEFAULT_STARLETTE_REQUEST_STREAM: Any = Request.stream
@@ -3725,6 +3777,41 @@ def request_response(
     return app
 
 
+class _TrackedWebSocketSend:
+    __slots__ = ("_scope", "_send", "_started_box", "started")
+
+    def __init__(
+        self,
+        scope: Scope,
+        send: Send,
+        started_box: list[bool] | None = None,
+    ) -> None:
+        self._scope = scope
+        self._send = send
+        self._started_box = started_box
+        self.started = False
+
+    def __call__(self, message: Message) -> Awaitable[None]:
+        msg_type = message["type"]
+        if msg_type != "websocket.send":
+            if msg_type == "websocket.accept":
+                self._scope["_fastapi_ws_state"] = WebSocketState.CONNECTED
+            elif msg_type == "websocket.close":
+                self._scope["_fastapi_ws_state"] = WebSocketState.DISCONNECTED
+            elif msg_type == "websocket.http.response.start":
+                self._scope["_fastapi_ws_state"] = WebSocketState.RESPONSE
+            elif msg_type == "http.response.start":
+                self.started = True
+                if self._started_box is not None:
+                    self._started_box[0] = True
+        return self._send(message)
+
+
+if _CAN_MARK_CORO_SEND:
+    inspect.markcoroutinefunction(_TrackedWebSocketSend)
+    inspect.markcoroutinefunction(_TrackedWebSocketSend.__call__)
+
+
 # Copy of starlette.routing.websocket_session modified to include the
 # dependencies' AsyncExitStack
 def websocket_session(
@@ -3736,15 +3823,22 @@ def websocket_session(
     # assert asyncio.iscoroutinefunction(func), "WebSocket endpoints must be async"
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        async def tracked_send(message: Message) -> None:
-            msg_type = message["type"]
-            if msg_type == "websocket.accept":
-                scope["_fastapi_ws_state"] = WebSocketState.CONNECTED
-            elif msg_type == "websocket.close":
-                scope["_fastapi_ws_state"] = WebSocketState.DISCONNECTED
-            elif msg_type == "websocket.http.response.start":
-                scope["_fastapi_ws_state"] = WebSocketState.RESPONSE
-            await send(message)
+        if _CAN_MARK_CORO_SEND:
+            tracked_send: Send = _TrackedWebSocketSend(scope, send)
+        else:
+
+            async def _legacy_tracked_send(message: Message) -> None:
+                msg_type = message["type"]
+                if msg_type != "websocket.send":
+                    if msg_type == "websocket.accept":
+                        scope["_fastapi_ws_state"] = WebSocketState.CONNECTED
+                    elif msg_type == "websocket.close":
+                        scope["_fastapi_ws_state"] = WebSocketState.DISCONNECTED
+                    elif msg_type == "websocket.http.response.start":
+                        scope["_fastapi_ws_state"] = WebSocketState.RESPONSE
+                await send(message)
+
+            tracked_send = _legacy_tracked_send
 
         session = WebSocket(scope, receive=receive, send=tracked_send)
 
@@ -3857,6 +3951,9 @@ def websocket_session(
         await wrap_app_handling_exceptions(app, session)(scope, receive, tracked_send)
 
     return app
+
+
+_DEFAULT_WEBSOCKET_SESSION = websocket_session
 
 
 _T = TypeVar("_T")
@@ -7474,6 +7571,623 @@ def get_websocket_app(
     return app
 
 
+_DEFAULT_GET_WEBSOCKET_APP = get_websocket_app
+_WS_ROUTE_DISPATCH_MUTATION_ATTRS = frozenset(
+    {"path_regex", "matches", "path", "param_convertors", "handle", "app"}
+)
+
+
+async def _handle_ws_exception_inline(
+    exc: Exception,
+    *,
+    scope: Scope,
+    receive: Receive,
+    tracked_send: _TrackedWebSocketSend,
+    session: WebSocket,
+    exc_handlers: dict[Any, Any],
+    status_handlers: dict[Any, Any],
+) -> None:
+    handler: Any = None
+    try:
+        http_exc_cls = _STARLETTE_EXC_HANDLER_NS["HTTPException"]
+    except KeyError:
+        raise NameError("name 'HTTPException' is not defined") from None
+    if isinstance(exc, http_exc_cls):
+        handler = status_handlers.get(exc.status_code)
+    if handler is None:
+        try:
+            lookup_fn = _STARLETTE_EXC_HANDLER_NS["_lookup_exception_handler"]
+        except KeyError:
+            raise NameError("name '_lookup_exception_handler' is not defined") from None
+        handler = lookup_fn(exc_handlers, exc)
+    if handler is None:
+        raise exc
+    if tracked_send.started:
+        raise RuntimeError(
+            "Caught handled exception, but response already started."
+        ) from exc
+    try:
+        is_async_fn = _STARLETTE_EXC_HANDLER_NS["is_async_callable"]
+    except KeyError:
+        raise NameError("name 'is_async_callable' is not defined") from None
+    if is_async_fn(handler):
+        response = await handler(session, exc)
+    else:
+        try:
+            run_in_tp = _STARLETTE_EXC_HANDLER_NS["run_in_threadpool"]
+        except KeyError:
+            raise NameError("name 'run_in_threadpool' is not defined") from None
+        response = await run_in_tp(handler, session, exc)
+    if response is not None:
+        await response(scope, receive, tracked_send)
+    exc.__traceback__ = None
+
+
+class _FusedAPIWebSocketApp:
+    __slots__ = (
+        "dependant",
+        "dependency_overrides_provider",
+        "embed_body_fields",
+        "_fallback_app",
+    )
+
+    def __init__(
+        self,
+        *,
+        dependant: Dependant,
+        dependency_overrides_provider: Any | None = None,
+        embed_body_fields: bool = False,
+    ) -> None:
+        self.dependant = dependant
+        self.dependency_overrides_provider = dependency_overrides_provider
+        self.embed_body_fields = embed_body_fields
+        self._fallback_app: ASGIApp | None = None
+
+    def _get_fallback_app(self) -> ASGIApp:
+        fb = self._fallback_app
+        if fb is None:
+            fb = _DEFAULT_WEBSOCKET_SESSION(
+                _DEFAULT_GET_WEBSOCKET_APP(
+                    dependant=self.dependant,
+                    dependency_overrides_provider=self.dependency_overrides_provider,
+                    embed_body_fields=self.embed_body_fields,
+                )
+            )
+            self._fallback_app = fb
+        return fb
+
+    async def _call_fallback(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        manage_mw_astack: bool,
+        mw_context_name: str,
+        started_box: list[bool] | None = None,
+    ) -> None:
+        fb = self._get_fallback_app()
+        fb_send: Send = (
+            _FusedTrackedSend(send, started_box) if started_box is not None else send
+        )
+        if not manage_mw_astack:
+            await fb(scope, receive, fb_send)
+            return
+        previous_mw_astack = scope.get(mw_context_name, _SCOPE_MISSING)
+        mw_stack_cls: Any = _astack_mw_mod.__dict__["AsyncExitStack"]
+        try:
+            async with mw_stack_cls() as mw_stack:
+                scope[mw_context_name] = mw_stack
+                await fb(scope, receive, fb_send)
+        finally:
+            if previous_mw_astack is _SCOPE_MISSING:
+                scope.pop(mw_context_name, None)
+            else:
+                scope[mw_context_name] = previous_mw_astack
+
+    async def _call_from_fastapi(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        manage_mw_astack: bool = False,
+        mw_context_name: str = "fastapi_middleware_astack",
+        started_box: list[bool] | None = None,
+        trusted_from_fastapi: bool = False,
+        exc_handlers_tuple: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
+    ) -> None:
+        if not (
+            _CAN_FAST_REQUEST_RESPONSE
+            and _CAN_FAST_CREATE_WEBSOCKET
+            and _CAN_FAST_CREATE_ASTACK
+            and _CAN_MARK_CORO_SEND
+            and scope["type"] == "websocket"
+            and not _telemetry_api._active_telemetry_count
+            and (trusted_from_fastapi or "fastapi.telemetry" not in scope)
+            and wrap_app_handling_exceptions is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
+            and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+            and _DEFAULT_ASYNC_EXIT_STACK.__new__ is object.__new__
+            and _DEFAULT_ASYNC_EXIT_STACK.__init__ is _DEFAULT_ASYNC_EXIT_STACK_INIT
+            and _DEFAULT_ASYNC_EXIT_STACK.__aenter__ is _DEFAULT_ASYNC_EXIT_STACK_AENTER
+            and _DEFAULT_ASYNC_EXIT_STACK.__aexit__ is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+            and WebSocket is _DEFAULT_STARLETTE_WEBSOCKET
+            and _DEFAULT_STARLETTE_WEBSOCKET.__new__ is object.__new__
+            and _DEFAULT_STARLETTE_WEBSOCKET.__init__
+            is _DEFAULT_STARLETTE_WEBSOCKET_INIT
+            and _DEFAULT_HTTP_CONNECTION.__new__ is object.__new__
+            and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
+            and solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+        ):
+            await self._call_fallback(
+                scope, receive, send, manage_mw_astack, mw_context_name, started_box
+            )
+            return
+
+        if exc_handlers_tuple is not None:
+            exc_handlers, status_handlers = exc_handlers_tuple
+        else:
+            raw_exc = scope.get("starlette.exception_handlers", _SCOPE_MISSING)
+            if raw_exc is _SCOPE_MISSING:
+                exc_handlers, status_handlers = {}, {}
+            elif isinstance(raw_exc, tuple) and len(raw_exc) == 2:
+                exc_handlers, status_handlers = raw_exc
+            else:
+                await self._call_fallback(
+                    scope, receive, send, manage_mw_astack, mw_context_name, started_box
+                )
+                return
+
+        mw_stack: AsyncExitStack | None = None
+        previous_mw_astack: Any = _SCOPE_MISSING
+        if manage_mw_astack:
+            previous_mw_astack = scope.get(mw_context_name, _SCOPE_MISSING)
+            mw_stack = _DEFAULT_ASYNC_EXIT_STACK.__new__(_DEFAULT_ASYNC_EXIT_STACK)
+            mw_stack.__dict__["_exit_callbacks"] = deque()
+            scope[mw_context_name] = mw_stack
+
+        mw_exc_raised = False
+        try:
+            try:
+                tracked_send = _TrackedWebSocketSend(scope, send, started_box)
+                session = _DEFAULT_STARLETTE_WEBSOCKET.__new__(
+                    _DEFAULT_STARLETTE_WEBSOCKET
+                )
+                session.scope = scope
+                session._receive = receive
+                session._send = tracked_send
+                session.client_state = WebSocketState.CONNECTING
+                session.application_state = WebSocketState.CONNECTING
+
+                dependant = self.dependant
+                dep_overrides_provider = self.dependency_overrides_provider
+                embed_body_fields = self.embed_body_fields
+
+                previous_inner_astack = scope.get(
+                    "fastapi_inner_astack", _SCOPE_MISSING
+                )
+                try:
+                    request_stack = _DEFAULT_ASYNC_EXIT_STACK.__new__(
+                        _DEFAULT_ASYNC_EXIT_STACK
+                    )
+                    request_stack.__dict__["_exit_callbacks"] = deque()
+                    scope["fastapi_inner_astack"] = request_stack
+                    try:
+                        previous_function_astack = scope.get(
+                            "fastapi_function_astack", _SCOPE_MISSING
+                        )
+                        try:
+                            function_stack = _DEFAULT_ASYNC_EXIT_STACK.__new__(
+                                _DEFAULT_ASYNC_EXIT_STACK
+                            )
+                            function_stack.__dict__["_exit_callbacks"] = deque()
+                            scope["fastapi_function_astack"] = function_stack
+                            try:
+                                root_rt = dependant._runtime_cache
+                                cached_plan: _CompiledSolvePlan | None = None
+                                if (
+                                    root_rt is not None
+                                    and type(plan_obj := root_rt.solve_plan)
+                                    is _CompiledSolvePlan
+                                    and plan_obj.plan_version
+                                    == _dep_models._DEPENDANT_PLAN_VERSION
+                                    and (
+                                        not plan_obj.untracked_lists
+                                        or _plan_is_valid(plan_obj)
+                                    )
+                                ):
+                                    cached_plan = plan_obj
+
+                                r_pos = (
+                                    cached_plan.root.pos_plan
+                                    if cached_plan is not None
+                                    else None
+                                )
+                                if (
+                                    cached_plan is not None
+                                    and not cached_plan.steps
+                                    and r_pos is not None
+                                    and r_pos.arity == 1
+                                    and r_pos.ws_pos == 0
+                                    and r_pos.call_fn is dependant.call
+                                    and r_pos.call_fn.__code__ is r_pos.expected_code
+                                ):
+                                    await r_pos.call_fn(session)
+                                else:
+                                    ws_values: dict[str, Any] = {}
+                                    ws_errors: list[Any] = []
+                                    ws_bg: Any = None
+                                    pos_args: Any = None
+                                    solved_result: SolvedDependency | None = None
+                                    pos_or_solved: Any = None
+                                    root_pos_call_fn = (
+                                        r_pos.call_fn
+                                        if (
+                                            r_pos is not None
+                                            and r_pos.call_fn is dependant.call
+                                            and r_pos.call_fn.__code__
+                                            is r_pos.expected_code
+                                        )
+                                        else None
+                                    )
+                                    if cached_plan is not None:
+                                        if not cached_plan.is_empty:
+                                            overrides = (
+                                                dep_overrides_provider.dependency_overrides
+                                                if dep_overrides_provider
+                                                and cached_plan.steps
+                                                else None
+                                            )
+                                            if overrides is None or (
+                                                type(overrides) is dict
+                                                and not overrides
+                                            ):
+                                                if cached_plan.is_sync_only:
+                                                    if root_pos_call_fn is not None:
+                                                        pos_or_solved = (
+                                                            _execute_compiled_plan_sync(
+                                                                cached_plan,
+                                                                session,
+                                                                Undefined,
+                                                                None,
+                                                                None,
+                                                                overrides,
+                                                                dep_overrides_provider,
+                                                                embed_body_fields,
+                                                                False,
+                                                                True,
+                                                            )
+                                                        )
+                                                    else:
+                                                        solved_result = (
+                                                            _execute_compiled_plan_sync(
+                                                                cached_plan,
+                                                                session,
+                                                                Undefined,
+                                                                None,
+                                                                None,
+                                                                overrides,
+                                                                dep_overrides_provider,
+                                                                embed_body_fields,
+                                                                False,
+                                                            )
+                                                        )
+                                                    if (
+                                                        solved_result is None
+                                                        and pos_or_solved is None
+                                                    ):
+                                                        overrides = (
+                                                            dep_overrides_provider.dependency_overrides
+                                                            if dep_overrides_provider
+                                                            and cached_plan.steps
+                                                            else None
+                                                        )
+                                                        if (
+                                                            (
+                                                                overrides is None
+                                                                or (
+                                                                    type(overrides)
+                                                                    is dict
+                                                                    and not overrides
+                                                                )
+                                                            )
+                                                            and cached_plan.plan_version
+                                                            == _dep_models._DEPENDANT_PLAN_VERSION
+                                                            and (
+                                                                not cached_plan.untracked_lists
+                                                                or _plan_is_valid(
+                                                                    cached_plan
+                                                                )
+                                                            )
+                                                        ):
+                                                            if (
+                                                                root_pos_call_fn
+                                                                is not None
+                                                            ):
+                                                                pos_or_solved = await _execute_compiled_plan(
+                                                                    cached_plan,
+                                                                    dependant,
+                                                                    session,
+                                                                    Undefined,
+                                                                    None,
+                                                                    None,
+                                                                    overrides,
+                                                                    dep_overrides_provider,
+                                                                    request_stack,
+                                                                    function_stack,
+                                                                    embed_body_fields,
+                                                                    None,
+                                                                    False,
+                                                                    True,
+                                                                )
+                                                            else:
+                                                                solved_result = await _execute_compiled_plan(
+                                                                    cached_plan,
+                                                                    dependant,
+                                                                    session,
+                                                                    Undefined,
+                                                                    None,
+                                                                    None,
+                                                                    overrides,
+                                                                    dep_overrides_provider,
+                                                                    request_stack,
+                                                                    function_stack,
+                                                                    embed_body_fields,
+                                                                    None,
+                                                                    False,
+                                                                )
+                                                        else:
+                                                            solved_result = await solve_dependencies(
+                                                                request=session,
+                                                                dependant=dependant,
+                                                                dependency_overrides_provider=dep_overrides_provider,
+                                                                async_exit_stack=request_stack,
+                                                                embed_body_fields=embed_body_fields,
+                                                            )
+                                                elif root_pos_call_fn is not None:
+                                                    pos_or_solved = (
+                                                        await _execute_compiled_plan(
+                                                            cached_plan,
+                                                            dependant,
+                                                            session,
+                                                            Undefined,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            request_stack,
+                                                            function_stack,
+                                                            embed_body_fields,
+                                                            None,
+                                                            False,
+                                                            True,
+                                                        )
+                                                    )
+                                                else:
+                                                    solved_result = (
+                                                        await _execute_compiled_plan(
+                                                            cached_plan,
+                                                            dependant,
+                                                            session,
+                                                            Undefined,
+                                                            None,
+                                                            None,
+                                                            overrides,
+                                                            dep_overrides_provider,
+                                                            request_stack,
+                                                            function_stack,
+                                                            embed_body_fields,
+                                                            None,
+                                                            False,
+                                                        )
+                                                    )
+                                            else:
+                                                solved_result = await solve_dependencies(
+                                                    request=session,
+                                                    dependant=dependant,
+                                                    dependency_overrides_provider=dep_overrides_provider,
+                                                    async_exit_stack=request_stack,
+                                                    embed_body_fields=embed_body_fields,
+                                                )
+                                    else:
+                                        solved_result = await solve_dependencies(
+                                            request=session,
+                                            dependant=dependant,
+                                            dependency_overrides_provider=dep_overrides_provider,
+                                            async_exit_stack=request_stack,
+                                            embed_body_fields=embed_body_fields,
+                                        )
+
+                                    if pos_or_solved is not None:
+                                        if isinstance(pos_or_solved, tuple):
+                                            pos_args, _, ws_bg, _ = pos_or_solved
+                                        else:
+                                            solved_result = pos_or_solved
+                                    if solved_result is not None:
+                                        ws_values = solved_result.values
+                                        ws_errors = solved_result.errors
+                                        ws_bg = solved_result.background_tasks
+
+                                    if ws_errors:
+                                        validation_error = WebSocketRequestValidationError(
+                                            ws_errors,
+                                            endpoint_ctx=_get_websocket_endpoint_context(
+                                                dependant, session
+                                            ),
+                                        )
+                                        _validation_failed(validation_error)
+                                        raise validation_error
+
+                                    assert dependant.call is not None, (
+                                        "dependant.call must be a function"
+                                    )
+                                    if (
+                                        pos_args is not None
+                                        and root_pos_call_fn is not None
+                                        and r_pos is not None
+                                        and root_pos_call_fn is dependant.call
+                                        and root_pos_call_fn.__code__
+                                        is r_pos.expected_code
+                                        and not _telemetry_api._active_telemetry_count
+                                    ):
+                                        n_args = len(pos_args)
+                                        if n_args == 1:
+                                            await root_pos_call_fn(pos_args[0])
+                                        elif n_args == 2:
+                                            await root_pos_call_fn(
+                                                pos_args[0], pos_args[1]
+                                            )
+                                        elif n_args == 3:
+                                            await root_pos_call_fn(
+                                                pos_args[0], pos_args[1], pos_args[2]
+                                            )
+                                        elif n_args == 4:
+                                            await root_pos_call_fn(
+                                                pos_args[0],
+                                                pos_args[1],
+                                                pos_args[2],
+                                                pos_args[3],
+                                            )
+                                        else:
+                                            await root_pos_call_fn(*pos_args)
+                                    else:
+                                        if pos_args is not None and r_pos is not None:
+                                            ws_values = dict(
+                                                zip(
+                                                    r_pos.expected_code.co_varnames[
+                                                        : len(pos_args)
+                                                    ],
+                                                    pos_args,
+                                                    strict=True,
+                                                )
+                                            )
+                                        if _telemetry_api._active_telemetry_count:
+                                            with _operation(
+                                                name="endpoint",
+                                                function=dependant.call,
+                                            ):
+                                                await dependant.call(**ws_values)
+                                        else:
+                                            await dependant.call(**ws_values)
+
+                                    if ws_bg is not None:
+                                        cur_fn_stack = scope.get(
+                                            "fastapi_function_astack"
+                                        )
+                                        if isinstance(cur_fn_stack, AsyncExitStack):
+                                            await cur_fn_stack.aclose()
+                                        if ws_bg.tasks:
+                                            await ws_bg()
+                            except BaseException as fn_exc:
+                                try:
+                                    fn_cbs = function_stack.__dict__["_exit_callbacks"]
+                                except KeyError:
+                                    fn_cbs = True
+                                if fn_cbs:
+                                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                        function_stack,
+                                        type(fn_exc),
+                                        fn_exc,
+                                        fn_exc.__traceback__,
+                                    ):
+                                        raise
+                                else:
+                                    raise
+                            else:
+                                try:
+                                    fn_cbs = function_stack.__dict__["_exit_callbacks"]
+                                except KeyError:
+                                    fn_cbs = True
+                                if fn_cbs:
+                                    await _exit_astack_normal_nonempty(
+                                        function_stack, fn_cbs
+                                    )
+                        finally:
+                            if previous_function_astack is _SCOPE_MISSING:
+                                scope.pop("fastapi_function_astack", None)
+                            else:
+                                scope["fastapi_function_astack"] = (
+                                    previous_function_astack
+                                )
+                    except BaseException as req_exc:
+                        try:
+                            req_cbs = request_stack.__dict__["_exit_callbacks"]
+                        except KeyError:
+                            req_cbs = True
+                        if req_cbs:
+                            if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                request_stack,
+                                type(req_exc),
+                                req_exc,
+                                req_exc.__traceback__,
+                            ):
+                                raise
+                        else:
+                            raise
+                    else:
+                        try:
+                            req_cbs = request_stack.__dict__["_exit_callbacks"]
+                        except KeyError:
+                            req_cbs = True
+                        if req_cbs:
+                            await _exit_astack_normal_nonempty(request_stack, req_cbs)
+                finally:
+                    if previous_inner_astack is _SCOPE_MISSING:
+                        scope.pop("fastapi_inner_astack", None)
+                    else:
+                        scope["fastapi_inner_astack"] = previous_inner_astack
+            except Exception as ws_exc:
+                await _handle_ws_exception_inline(
+                    ws_exc,
+                    scope=scope,
+                    receive=receive,
+                    tracked_send=tracked_send,
+                    session=session,
+                    exc_handlers=exc_handlers,
+                    status_handlers=status_handlers,
+                )
+        except BaseException as mw_exc:
+            mw_exc_raised = True
+            if mw_stack is not None:
+                try:
+                    mw_cbs = mw_stack.__dict__["_exit_callbacks"]
+                except KeyError:
+                    mw_cbs = True
+                if mw_cbs:
+                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                        mw_stack,
+                        type(mw_exc),
+                        mw_exc,
+                        mw_exc.__traceback__,
+                    ):
+                        raise
+                else:
+                    raise
+            else:
+                raise
+        finally:
+            try:
+                if not mw_exc_raised and mw_stack is not None:
+                    try:
+                        mw_cbs = mw_stack.__dict__["_exit_callbacks"]
+                    except KeyError:
+                        mw_cbs = True
+                    if mw_cbs:
+                        await _exit_astack_normal_nonempty(mw_stack, mw_cbs)
+            finally:
+                if manage_mw_astack:
+                    if previous_mw_astack is _SCOPE_MISSING:
+                        scope.pop(mw_context_name, None)
+                    else:
+                        scope[mw_context_name] = previous_mw_astack
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self._call_from_fastapi(
+            scope, receive, send, False, "fastapi_middleware_astack", None, False, None
+        )
+
+
+_FUSED_API_WS_APP_CALL: Any = _FusedAPIWebSocketApp.__call__
+
+
 class APIWebSocketRoute(routing.WebSocketRoute):
     def __init__(
         self,
@@ -7498,13 +8212,25 @@ class APIWebSocketRoute(routing.WebSocketRoute):
             call=self.endpoint,
             dependencies=self.dependencies,
         )
-        self.app = websocket_session(
-            get_websocket_app(
+        if (
+            type(self) is APIWebSocketRoute
+            and websocket_session is _DEFAULT_WEBSOCKET_SESSION
+            and get_websocket_app is _DEFAULT_GET_WEBSOCKET_APP
+        ):
+            self.app = _FusedAPIWebSocketApp(
                 dependant=self.dependant,
                 dependency_overrides_provider=dependency_overrides_provider,
                 embed_body_fields=self._embed_body_fields,
+            ).__call__
+        else:
+            self.app = websocket_session(
+                get_websocket_app(
+                    dependant=self.dependant,
+                    dependency_overrides_provider=dependency_overrides_provider,
+                    embed_body_fields=self._embed_body_fields,
+                )
             )
-        )
+        self._ws_route_initialized = True
 
     def matches(self, scope: Scope) -> tuple[Match, Scope]:
         match, child_scope = super().matches(scope)
@@ -7514,17 +8240,24 @@ class APIWebSocketRoute(routing.WebSocketRoute):
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
-        if name == "matches":
+        if (
+            name in _WS_ROUTE_DISPATCH_MUTATION_ATTRS
+            and "_ws_route_initialized" in self.__dict__
+        ):
             _mark_route_mutated()
 
     def __delattr__(self, name: str) -> None:
         super().__delattr__(name)
-        if name == "matches":
+        if (
+            name in _WS_ROUTE_DISPATCH_MUTATION_ATTRS
+            and "_ws_route_initialized" in self.__dict__
+        ):
             _mark_route_mutated()
 
 
 _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES = APIWebSocketRoute.matches
 _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES = routing.WebSocketRoute.matches
+_DEFAULT_STARLETTE_WS_ROUTE_HANDLE = routing.WebSocketRoute.handle
 
 
 _FASTAPI_SCOPE_KEY = "fastapi"
@@ -15293,6 +16026,29 @@ def _freeze_multi_param_trie(node: list[Any]) -> _MultiParamTrieNode:
 
 
 @dataclass(frozen=True, slots=True)
+class _FlattenedIncludedWsEntry:
+    owner_router: _IncludedRouter
+    effective_context: _EffectiveRouteContext
+    original_route: APIWebSocketRoute
+    effective_route: APIWebSocketRoute
+    form_limits_chain: tuple[_FormLimits, ...]
+
+
+_DirectStaticWsEntry = tuple[
+    routing.WebSocketRoute | _FlattenedIncludedWsEntry,
+    bool,
+    re.Pattern[str] | None,
+]
+_DirectSingleParamWsEntry = tuple[
+    routing.WebSocketRoute | _FlattenedIncludedWsEntry,
+    bool,
+    re.Pattern[str] | None,
+    str,
+    Any,
+]
+
+
+@dataclass(frozen=True, slots=True)
 class _AppDispatchState:
     routes_obj: _TrackedRouteList
     version: int
@@ -15305,12 +16061,18 @@ class _AppDispatchState:
     direct_static_http: dict[tuple[str, str], _DirectStaticEntry]
     direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry]
     direct_multi_param_trie: dict[int, _MultiParamTrieNode]
+    direct_static_ws: dict[str, _DirectStaticWsEntry]
+    direct_single_param_ws: dict[str, _DirectSingleParamWsEntry]
     dynamic_candidates: tuple[_TopLevelDynamicEntry, ...]
     dynamic_by_first_seg: dict[str, tuple[_TopLevelDynamicEntry, ...]] | None
     dynamic_wildcard: tuple[_TopLevelDynamicEntry, ...]
     bucketed_route_dicts: tuple[dict[str, Any], ...]
     non_http_candidates: tuple[BaseRoute, ...]
     starlette_route_guards: tuple[tuple[routing.Route, re.Pattern[str]], ...]
+    starlette_ws_route_guards: tuple[
+        tuple[routing.WebSocketRoute, re.Pattern[str]], ...
+    ]
+    ws_prior_route_dicts: tuple[dict[str, Any], ...]
 
 
 def _try_flatten_included_router_http(
@@ -15318,6 +16080,8 @@ def _try_flatten_included_router_http(
     parent_form_limits: tuple[_FormLimits, ...],
     seen_router_ids: set[int],
     flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]],
+    flat_ws_items: list[tuple[bool, str, _FlattenedIncludedWsEntry | None]],
+    flat_route_dicts: list[dict[str, Any]],
 ) -> tuple[bool, bool, bool]:
     if (
         type(inc) is not _IncludedRouter
@@ -15344,6 +16108,8 @@ def _try_flatten_included_router_http(
     if orig_id in seen_router_ids:
         return False, False, True
     seen_router_ids.add(orig_id)
+    flat_route_dicts.append(inc.__dict__)
+    flat_route_dicts.append(orig_router.__dict__)
     try:
         cand_state = inc._get_candidates_state()
         inc_limits = inc.include_context.form_limits
@@ -15357,11 +16123,17 @@ def _try_flatten_included_router_http(
             or orig_lp._router_ref() is not orig_router
         )
         has_ws = False
+        inc_has_body_limit = inc.include_context.max_body_size is not None
         for cand in cand_state.candidates:
             if isinstance(cand, _IncludedRouter):
                 child_ok, child_has_ws, child_has_lp = (
                     _try_flatten_included_router_http(
-                        cand, chain_limits, seen_router_ids, flat_items
+                        cand,
+                        chain_limits,
+                        seen_router_ids,
+                        flat_items,
+                        flat_ws_items,
+                        flat_route_dicts,
                     )
                 )
                 if not child_ok:
@@ -15375,9 +16147,59 @@ def _try_flatten_included_router_http(
             orig_type = type(orig_route)
             if orig_type is APIWebSocketRoute and "matches" not in orig_route.__dict__:
                 has_ws = True
+                eff_ws = cand.starlette_route
+                if (
+                    not inc_has_body_limit
+                    and "handle" not in orig_route.__dict__
+                    and type(eff_ws) is APIWebSocketRoute
+                    and "matches" not in eff_ws.__dict__
+                    and "handle" not in eff_ws.__dict__
+                ):
+                    flat_route_dicts.append(orig_route.__dict__)
+                    flat_route_dicts.append(eff_ws.__dict__)
+                    ws_path = eff_ws.path
+                    ws_regex = eff_ws.path_regex
+                    ws_entry = _FlattenedIncludedWsEntry(
+                        owner_router=inc,
+                        effective_context=cand,
+                        original_route=cast(APIWebSocketRoute, orig_route),
+                        effective_route=eff_ws,
+                        form_limits_chain=chain_limits,
+                    )
+                    if (
+                        not eff_ws.param_convertors
+                        and ws_path.startswith("/")
+                        and ws_regex.pattern == f"^{re.escape(ws_path)}$"
+                        and ws_regex.flags == re.UNICODE
+                    ):
+                        flat_ws_items.append((True, ws_path, ws_entry))
+                    else:
+                        ws_dyn_prefix = ""
+                        if ws_path.startswith("/"):
+                            expected_ws_rx: re.Pattern[str] | None = None
+                            expected_ws_convs: dict[str, Any] | None = None
+                            try:
+                                expected_ws_rx, _, expected_ws_convs = compile_path(
+                                    ws_path
+                                )
+                            except (AssertionError, ValueError):
+                                pass
+                            if (
+                                expected_ws_rx is not None
+                                and ws_regex == expected_ws_rx
+                                and eff_ws.param_convertors == expected_ws_convs
+                            ):
+                                brace_idx = ws_path.find("{")
+                                ws_dyn_prefix = (
+                                    ws_path if brace_idx == -1 else ws_path[:brace_idx]
+                                )
+                        flat_ws_items.append((False, ws_dyn_prefix, ws_entry))
+                else:
+                    flat_ws_items.append((False, "", None))
                 continue
             if orig_type is not APIRoute or "matches" in orig_route.__dict__:
                 return False, False, True
+            flat_route_dicts.append(orig_route.__dict__)
             route_path = cand.path
             path_regex = cand.path_regex
             entry = _FlattenedIncludedEntry(
@@ -15563,6 +16385,13 @@ def _build_app_dispatch_state(
     dynamic_candidates: list[_TopLevelDynamicEntry] = []
     non_http_candidates: list[BaseRoute] = []
     starlette_route_guards: list[tuple[routing.Route, re.Pattern[str]]] = []
+    starlette_ws_route_guards: list[tuple[routing.WebSocketRoute, re.Pattern[str]]] = []
+    direct_static_ws: dict[str, _DirectStaticWsEntry] = {}
+    direct_single_param_ws: dict[str, _DirectSingleParamWsEntry] = {}
+    ws_prior_dynamic: list[tuple[re.Pattern[str], str]] = []
+    ws_seen_route_dicts: list[dict[str, Any]] = []
+    ws_last_indexed_dict_count = 0
+    ws_opaque_barrier = False
     has_flattened_included = False
     has_low_priority_routes = (
         bool(low_priority_routes_obj)
@@ -15580,11 +16409,13 @@ def _build_app_dispatch_state(
             http_route = cast(routing.Route, route)
             if "matches" in http_route.__dict__:
                 has_opaque_dynamic = True
+                ws_opaque_barrier = True
                 dynamic_candidates.append(
                     (idx, route, _TOP_LEVEL_OTHER, "", False, None)
                 )
                 non_http_candidates.append(route)
                 continue
+            ws_seen_route_dicts.append(http_route.__dict__)
             is_api_route = route_type is APIRoute
             route_path = http_route.path
             path_regex = http_route.path_regex
@@ -15635,15 +16466,103 @@ def _build_app_dispatch_state(
 
         if isinstance(route, _IncludedRouter):
             flat_items: list[tuple[bool, str, _FlattenedIncludedEntry]] = []
+            flat_ws_items: list[tuple[bool, str, _FlattenedIncludedWsEntry | None]] = []
+            flat_route_dicts: list[dict[str, Any]] = []
             flattened_ok, flattened_has_ws, flattened_has_lp = (
-                _try_flatten_included_router_http(route, (), set(), flat_items)
+                _try_flatten_included_router_http(
+                    route, (), set(), flat_items, flat_ws_items, flat_route_dicts
+                )
             )
             if flattened_ok:
                 has_flattened_included = True
+                ws_seen_route_dicts.extend(flat_route_dicts)
                 if flattened_has_lp:
                     has_low_priority_routes = True
                 if flattened_has_ws:
                     non_http_candidates.append(route)
+                    for ws_is_static, ws_path_or_pref, ws_flat in flat_ws_items:
+                        if ws_flat is None:
+                            ws_opaque_barrier = True
+                            continue
+                        eff_ws = ws_flat.effective_route
+                        eff_ws_path = eff_ws.path
+                        eff_ws_regex = eff_ws.path_regex
+                        if ws_is_static:
+                            if (
+                                not ws_opaque_barrier
+                                and "\n" not in eff_ws_path
+                                and eff_ws_path not in direct_static_ws
+                            ):
+                                ws_shadowed = False
+                                for prior_rx, prior_pref in ws_prior_dynamic:
+                                    if prior_pref and not eff_ws_path.startswith(
+                                        prior_pref
+                                    ):
+                                        continue
+                                    if prior_rx.match(eff_ws_path):
+                                        ws_shadowed = True
+                                        break
+                                if not ws_shadowed:
+                                    direct_static_ws[eff_ws_path] = (
+                                        ws_flat,
+                                        True,
+                                        eff_ws_regex,
+                                    )
+                                    ws_last_indexed_dict_count = len(
+                                        ws_seen_route_dicts
+                                    )
+                        else:
+                            if (
+                                not ws_opaque_barrier
+                                and len(eff_ws.param_convertors) == 1
+                            ):
+                                parsed_ws = _parse_fixed_segment_pattern(
+                                    eff_ws_path, eff_ws_regex, eff_ws.param_convertors
+                                )
+                                if parsed_ws is not None:
+                                    ws_struct, ws_pspecs = parsed_ws
+                                    if len(ws_pspecs) == 1 and ws_pspecs[0][0] == len(
+                                        ws_struct
+                                    ):
+                                        sp_seg_i, sp_pname, sp_conv = ws_pspecs[0]
+                                        sp_prefix = (
+                                            ""
+                                            if len(ws_struct) == 1
+                                            else "/"
+                                            + "/".join(
+                                                cast(str, s) for s in ws_struct[:-1]
+                                            )
+                                        )
+                                        if sp_prefix not in direct_single_param_ws:
+                                            sp_check_pref = sp_prefix + "/"
+                                            sp_shadowed = False
+                                            for (
+                                                _prior_rx,
+                                                prior_pref,
+                                            ) in ws_prior_dynamic:
+                                                if (
+                                                    not prior_pref
+                                                    or prior_pref.startswith(
+                                                        sp_check_pref
+                                                    )
+                                                    or sp_check_pref.startswith(
+                                                        prior_pref
+                                                    )
+                                                ):
+                                                    sp_shadowed = True
+                                                    break
+                                            if not sp_shadowed:
+                                                direct_single_param_ws[sp_prefix] = (
+                                                    ws_flat,
+                                                    True,
+                                                    eff_ws_regex,
+                                                    sp_pname,
+                                                    sp_conv,
+                                                )
+                                                ws_last_indexed_dict_count = len(
+                                                    ws_seen_route_dicts
+                                                )
+                            ws_prior_dynamic.append((eff_ws_regex, ws_path_or_pref))
                 for is_static, path_or_prefix, flat_entry in flat_items:
                     idx = next_idx
                     next_idx += 1
@@ -15665,6 +16584,7 @@ def _build_app_dispatch_state(
                 continue
             has_low_priority_routes = True
             has_opaque_dynamic = True
+            ws_opaque_barrier = True
             non_http_candidates.append(route)
             idx = next_idx
             next_idx += 1
@@ -15672,6 +16592,109 @@ def _build_app_dispatch_state(
                 (idx, route, _TOP_LEVEL_INCLUDED_ROUTER, "", False, None)
             )
         else:
+            if route_type is APIWebSocketRoute or route_type is routing.WebSocketRoute:
+                ws_route = cast(routing.WebSocketRoute, route)
+                if "matches" in ws_route.__dict__ or "handle" in ws_route.__dict__:
+                    ws_opaque_barrier = True
+                else:
+                    ws_seen_route_dicts.append(ws_route.__dict__)
+                    is_api_ws = route_type is APIWebSocketRoute
+                    ws_path = ws_route.path
+                    ws_regex = ws_route.path_regex
+                    if not is_api_ws:
+                        starlette_ws_route_guards.append((ws_route, ws_regex))
+                    if (
+                        not ws_route.param_convertors
+                        and ws_path.startswith("/")
+                        and ws_regex.pattern == f"^{re.escape(ws_path)}$"
+                        and ws_regex.flags == re.UNICODE
+                    ):
+                        if (
+                            not ws_opaque_barrier
+                            and "\n" not in ws_path
+                            and ws_path not in direct_static_ws
+                        ):
+                            ws_shadowed = False
+                            for prior_rx, prior_pref in ws_prior_dynamic:
+                                if prior_pref and not ws_path.startswith(prior_pref):
+                                    continue
+                                if prior_rx.match(ws_path):
+                                    ws_shadowed = True
+                                    break
+                            if not ws_shadowed:
+                                direct_static_ws[ws_path] = (
+                                    ws_route,
+                                    is_api_ws,
+                                    ws_regex,
+                                )
+                                ws_last_indexed_dict_count = len(ws_seen_route_dicts)
+                    else:
+                        ws_dyn_prefix = ""
+                        if ws_path.startswith("/"):
+                            expected_ws_rx2: re.Pattern[str] | None = None
+                            expected_ws_convs2: dict[str, Any] | None = None
+                            try:
+                                expected_ws_rx2, _, expected_ws_convs2 = compile_path(
+                                    ws_path
+                                )
+                            except (AssertionError, ValueError):
+                                pass
+                            if (
+                                expected_ws_rx2 is not None
+                                and ws_regex == expected_ws_rx2
+                                and ws_route.param_convertors == expected_ws_convs2
+                            ):
+                                brace_idx = ws_path.find("{")
+                                ws_dyn_prefix = (
+                                    ws_path if brace_idx == -1 else ws_path[:brace_idx]
+                                )
+                        if (
+                            not ws_opaque_barrier
+                            and len(ws_route.param_convertors) == 1
+                        ):
+                            parsed_ws = _parse_fixed_segment_pattern(
+                                ws_path, ws_regex, ws_route.param_convertors
+                            )
+                            if parsed_ws is not None:
+                                ws_struct, ws_pspecs = parsed_ws
+                                if len(ws_pspecs) == 1 and ws_pspecs[0][0] == len(
+                                    ws_struct
+                                ):
+                                    _sp_i, sp_pname, sp_conv = ws_pspecs[0]
+                                    sp_prefix = (
+                                        ""
+                                        if len(ws_struct) == 1
+                                        else "/"
+                                        + "/".join(cast(str, s) for s in ws_struct[:-1])
+                                    )
+                                    if sp_prefix not in direct_single_param_ws:
+                                        sp_check_pref = sp_prefix + "/"
+                                        sp_shadowed = False
+                                        for (
+                                            _prior_rx,
+                                            prior_pref,
+                                        ) in ws_prior_dynamic:
+                                            if (
+                                                not prior_pref
+                                                or prior_pref.startswith(sp_check_pref)
+                                                or sp_check_pref.startswith(prior_pref)
+                                            ):
+                                                sp_shadowed = True
+                                                break
+                                        if not sp_shadowed:
+                                            direct_single_param_ws[sp_prefix] = (
+                                                ws_route,
+                                                is_api_ws,
+                                                ws_regex,
+                                                sp_pname,
+                                                sp_conv,
+                                            )
+                                            ws_last_indexed_dict_count = len(
+                                                ws_seen_route_dicts
+                                            )
+                        ws_prior_dynamic.append((ws_regex, ws_dyn_prefix))
+            else:
+                ws_opaque_barrier = True
             has_opaque_dynamic = True
             non_http_candidates.append(route)
             idx = next_idx
@@ -16013,12 +17036,18 @@ def _build_app_dispatch_state(
         direct_static_http=direct_static_http,
         direct_single_param_http=direct_single_param_http,
         direct_multi_param_trie=direct_multi_param_trie,
+        direct_static_ws=direct_static_ws,
+        direct_single_param_ws=direct_single_param_ws,
         dynamic_candidates=compacted_dynamic,
         dynamic_by_first_seg=dynamic_by_first_seg,
         dynamic_wildcard=dynamic_wildcard,
         bucketed_route_dicts=bucketed_route_dicts,
         non_http_candidates=tuple(non_http_candidates),
         starlette_route_guards=tuple(starlette_route_guards),
+        starlette_ws_route_guards=tuple(starlette_ws_route_guards),
+        ws_prior_route_dicts=tuple(ws_seen_route_dicts[:ws_last_indexed_dict_count])
+        if ws_last_indexed_dict_count
+        else (),
     )
 
 
@@ -17310,12 +18339,217 @@ class APIRouter(routing.Router):
             )
         return top_app
 
+    def _resolve_direct_ws(self, scope: Scope) -> ASGIApp | None:
+        if (
+            type(self) is not APIRouter
+            or APIRouter.routes is not _DEFAULT_API_ROUTER_ROUTES
+            or APIRoute.matches is not _DEFAULT_API_ROUTE_MATCHES
+            or routing.Route.matches is not _DEFAULT_STARLETTE_ROUTE_MATCHES
+            or APIWebSocketRoute.matches is not _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES
+            or routing.WebSocketRoute.matches
+            is not _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
+            or routing.WebSocketRoute.handle is not _DEFAULT_STARLETTE_WS_ROUTE_HANDLE
+            or APIWebSocketRoute.handle is not _DEFAULT_STARLETTE_WS_ROUTE_HANDLE
+            or get_route_path is not _DEFAULT_GET_ROUTE_PATH
+        ):
+            return None
+        fastapi_scope_val = scope.get(_FASTAPI_SCOPE_KEY)
+        if (
+            isinstance(fastapi_scope_val, dict)
+            and fastapi_scope_val.get(_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY) is not None
+        ):
+            return None
+        routes = self._routes
+        cached_state = self._app_dispatch_state
+        if (
+            cached_state is not None
+            and cached_state.routes_obj is routes
+            and cached_state.version == self._routes_version
+            and cached_state.mutation_version == _route_mutation_version
+            and (
+                not cached_state.has_flattened_included
+                or cached_state.global_version == _global_routes_version
+            )
+        ):
+            state: _AppDispatchState | None = cached_state
+            guards = cached_state.starlette_route_guards
+            if guards:
+                for sr, built_rx in guards:
+                    if sr.path_regex is not built_rx or "matches" in sr.__dict__:
+                        state = self._get_app_dispatch_state(routes)
+                        break
+            if state is cached_state:
+                ws_guards = cached_state.starlette_ws_route_guards
+                if ws_guards:
+                    for wr, built_rx in ws_guards:
+                        if (
+                            wr.path_regex is not built_rx
+                            or "matches" in wr.__dict__
+                            or "handle" in wr.__dict__
+                        ):
+                            state = self._get_app_dispatch_state(routes)
+                            break
+        else:
+            state = self._get_app_dispatch_state(routes)
+        if state is None:
+            return None
+        if not state.direct_static_ws and not state.direct_single_param_ws:
+            return None
+        if state.has_flattened_included and not (
+            APIRouter.matches is _DEFAULT_API_ROUTER_MATCHES
+            and APIRouter.handle is _DEFAULT_API_ROUTER_HANDLE
+            and wrap_app_with_body_limit is _DEFAULT_WRAP_APP_WITH_BODY_LIMIT
+        ):
+            return None
+        if "path" not in scope:
+            return None
+        if (
+            _CAN_FAST_GET_ROUTE_PATH
+            and get_route_path is _DEFAULT_GET_ROUTE_PATH
+            and not ("root_path" in scope and scope["root_path"])
+        ):
+            route_path: str = scope["path"]
+        else:
+            if "router" not in scope:
+                scope["router"] = self
+            route_path = get_route_path(scope)
+
+        ws_target: routing.WebSocketRoute | _FlattenedIncludedWsEntry | None = None
+        ws_is_api = False
+        ws_built_regex: re.Pattern[str] | None = None
+        matched_param_name: str | None = None
+        matched_param_val: str | None = None
+        sp_conv: Any = None
+
+        direct_ws = state.direct_static_ws.get(route_path)
+        if direct_ws is not None:
+            ws_target, ws_is_api, ws_built_regex = direct_ws
+        elif (
+            state.direct_single_param_ws
+            and route_path.startswith("/")
+            and "\n" not in route_path
+            and _CAN_FAST_STRING_CONVERTOR
+            and _DEFAULT_STRING_CONVERTOR.convert is _DEFAULT_STRING_CONVERTOR_CONVERT
+        ):
+            sp_prefix, sp_sep, sp_seg = route_path.rpartition("/")
+            if sp_sep and sp_seg:
+                sp_ws = state.direct_single_param_ws.get(sp_prefix)
+                if sp_ws is not None:
+                    (
+                        ws_target,
+                        ws_is_api,
+                        ws_built_regex,
+                        matched_param_name,
+                        sp_conv,
+                    ) = sp_ws
+                    if "convert" in sp_conv.__dict__:
+                        return None
+                    matched_param_val = sp_seg
+
+        if ws_target is None:
+            return None
+
+        for r_d in state.ws_prior_route_dicts:
+            if "matches" in r_d:
+                return None
+
+        if isinstance(ws_target, _FlattenedIncludedWsEntry):
+            orig_ws = ws_target.original_route
+            eff_ws = ws_target.effective_route
+            if (
+                type(orig_ws) is not APIWebSocketRoute
+                or type(eff_ws) is not APIWebSocketRoute
+                or "matches" in orig_ws.__dict__
+                or "handle" in orig_ws.__dict__
+                or "matches" in eff_ws.__dict__
+                or "handle" in eff_ws.__dict__
+                or eff_ws.path_regex is not ws_built_regex
+            ):
+                return None
+            if matched_param_name is not None:
+                eff_convs = eff_ws.param_convertors
+                if (
+                    type(eff_convs) is not dict
+                    or eff_convs.get(matched_param_name) is not sp_conv
+                ):
+                    return None
+            if "router" not in scope:
+                scope["router"] = self
+            if ws_target.form_limits_chain:
+                for lim in ws_target.form_limits_chain:
+                    _apply_router_form_limits(scope, lim)
+            existing_params = scope.get("path_params")
+            pp: dict[str, Any] = dict(existing_params) if existing_params else {}
+            if matched_param_name is not None:
+                pp[matched_param_name] = matched_param_val
+            scope["endpoint"] = eff_ws.endpoint
+            scope["path_params"] = pp
+            scope["route"] = eff_ws
+            if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+                _route_selected(
+                    scope=scope,
+                    path=getattr(eff_ws, "path_format", None),
+                    mount=False,
+                )
+            cur_fastapi_scope = scope.get(_FASTAPI_SCOPE_KEY, _SCOPE_MISSING)
+            if cur_fastapi_scope is _SCOPE_MISSING:
+                scope[_FASTAPI_SCOPE_KEY] = {
+                    _FASTAPI_INCLUDED_ROUTER_KEY: ws_target.owner_router,
+                    _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: ws_target.effective_context,
+                }
+            elif isinstance(cur_fastapi_scope, dict):
+                cur_fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = ws_target.owner_router
+                cur_fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = (
+                    ws_target.effective_context
+                )
+            else:
+                fs = _get_fastapi_scope(scope)
+                fs[_FASTAPI_INCLUDED_ROUTER_KEY] = ws_target.owner_router
+                fs[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = ws_target.effective_context
+            return eff_ws.app
+
+        if (
+            "matches" in ws_target.__dict__
+            or "handle" in ws_target.__dict__
+            or ws_target.path_regex is not ws_built_regex
+        ):
+            return None
+        if matched_param_name is not None:
+            top_convs = ws_target.param_convertors
+            if (
+                type(top_convs) is not dict
+                or top_convs.get(matched_param_name) is not sp_conv
+            ):
+                return None
+        if "router" not in scope:
+            scope["router"] = self
+        existing_params = scope.get("path_params")
+        pp = dict(existing_params) if existing_params else {}
+        if matched_param_name is not None:
+            pp[matched_param_name] = matched_param_val
+        scope["endpoint"] = ws_target.endpoint
+        scope["path_params"] = pp
+        if ws_is_api:
+            scope["route"] = ws_target
+        if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+            _route_selected(
+                scope=scope,
+                path=getattr(ws_target, "path_format", None),
+                mount=False,
+            )
+        return ws_target.app
+
     async def app(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope["type"]
         assert scope_type in ("http", "websocket", "lifespan")
 
         if scope_type == "http":
             direct_app = self._resolve_direct_http(scope)
+            if direct_app is not None:
+                await direct_app(scope, receive, send)
+                return
+        elif scope_type == "websocket":
+            direct_app = self._resolve_direct_ws(scope)
             if direct_app is not None:
                 await direct_app(scope, receive, send)
                 return
@@ -17817,40 +19051,51 @@ class APIRouter(routing.Router):
                             scope[mw_context_name] = mw_stack
                             if started_box is not None:
                                 tracked_send = _FusedTrackedSend(send, started_box)
-                        route_path = get_route_path(scope) if "path" in scope else ""
-                        for route in state.non_http_candidates:
-                            if isinstance(route, _IncludedRouter):
-                                if use_fast_router and "matches" not in route.__dict__:
-                                    child_prefix = route._get_static_prefix()
+                        for r_d in state.ws_prior_route_dicts:
+                            if "matches" in r_d:
+                                fallback_to_linear = True
+                                break
+                        if not fallback_to_linear:
+                            route_path = (
+                                get_route_path(scope) if "path" in scope else ""
+                            )
+                            for route in state.non_http_candidates:
+                                if isinstance(route, _IncludedRouter):
                                     if (
-                                        child_prefix is not None
-                                        and not route_path.startswith(child_prefix)
+                                        use_fast_router
+                                        and "matches" not in route.__dict__
                                     ):
-                                        continue
-                                if not match_plan_installed:
-                                    fastapi_scope = _get_fastapi_scope(scope)
-                                    previous_match_plan = fastapi_scope.get(
-                                        _FASTAPI_MATCH_PLAN_KEY, _SCOPE_MISSING
-                                    )
-                                    fastapi_scope[_FASTAPI_MATCH_PLAN_KEY] = {}
-                                    match_plan_installed = True
-                                if (
-                                    use_fast_router
-                                    and "matches" not in route.__dict__
-                                    and type(route.original_router) is APIRouter
-                                    and "matches" not in route.original_router.__dict__
-                                ):
-                                    match, _, _, _ = route._match(scope)
-                                    child_scope = {}
+                                        child_prefix = route._get_static_prefix()
+                                        if (
+                                            child_prefix is not None
+                                            and not route_path.startswith(child_prefix)
+                                        ):
+                                            continue
+                                    if not match_plan_installed:
+                                        fastapi_scope = _get_fastapi_scope(scope)
+                                        previous_match_plan = fastapi_scope.get(
+                                            _FASTAPI_MATCH_PLAN_KEY, _SCOPE_MISSING
+                                        )
+                                        fastapi_scope[_FASTAPI_MATCH_PLAN_KEY] = {}
+                                        match_plan_installed = True
+                                    if (
+                                        use_fast_router
+                                        and "matches" not in route.__dict__
+                                        and type(route.original_router) is APIRouter
+                                        and "matches"
+                                        not in route.original_router.__dict__
+                                    ):
+                                        match, _, _, _ = route._match(scope)
+                                        child_scope = {}
+                                    else:
+                                        match, child_scope = route.matches(scope)
                                 else:
                                     match, child_scope = route.matches(scope)
-                            else:
-                                match, child_scope = route.matches(scope)
-                            if match == Match.FULL:
-                                selected = (route, child_scope)
-                                break
-                            if match == Match.PARTIAL and partial is None:
-                                partial = (route, child_scope)
+                                if match == Match.FULL:
+                                    selected = (route, child_scope)
+                                    break
+                                if match == Match.PARTIAL and partial is None:
+                                    partial = (route, child_scope)
                         if selected is None and partial is not None:
                             selected = partial
                     else:
