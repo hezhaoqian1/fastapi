@@ -1,4 +1,8 @@
 import asyncio
+import cProfile
+import gc
+import pstats
+import weakref
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
 from uuid import UUID
@@ -438,3 +442,137 @@ def test_pr68_ws_trie_mutation_and_monkeypatch_guards(
         with TestClient(app, root_path="/prefix") as rp_client:
             with rp_client.websocket_connect("/prefix/ws/orgs/r/rooms/q") as ws:
                 assert ws.receive_text() == "top:r:q"
+
+
+def test_pr68_structural_ws_trie_zero_cellvars_and_gc() -> None:
+    import fastapi.routing as fr
+
+    # 1. Zero cellvars / freevars on WS direct dispatch helpers
+    for fn in (
+        fr.APIRouter._resolve_direct_ws,
+        fr.APIRouter._resolve_direct_multi_param_ws,
+    ):
+        assert fn.__code__.co_cellvars == ()
+        assert fn.__code__.co_freevars == ()
+
+    # 2. HTTP-only app keeps empty direct_multi_param_ws_trie (0 overhead)
+    http_only = FastAPI()
+
+    @http_only.get("/ping")
+    async def _ping() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    with TestClient(http_only) as hc:
+        assert hc.get("/ping").status_code == 200
+    assert http_only.router._app_dispatch_state is not None
+    assert http_only.router._app_dispatch_state.direct_multi_param_ws_trie == {}
+
+    # 3. Structural cProfile bypass locks on 200-route nested multi-param & non-trailing WS
+    app = FastAPI()
+    for r_idx in range(10):
+        hr = APIRouter(prefix=f"/h{r_idx}")
+        for i in range(10):
+
+            @hr.get(f"/x{i}")
+            async def _h(i: int = i) -> dict[str, int]:
+                return {"i": i}
+
+        app.include_router(hr)
+
+    outer = APIRouter(prefix="/api")
+    inner = APIRouter(prefix="/v1")
+
+    @inner.websocket("/orgs/{org}/rooms/{room}")
+    async def _ws_m2(websocket: WebSocket, org: str, room: int) -> None:
+        await websocket.accept()
+        await websocket.send_text(f"{org}:{room}")
+        await websocket.close()
+
+    @inner.websocket("/rooms/{room}/events")
+    async def _ws_mid(websocket: WebSocket, room: str) -> None:
+        await websocket.accept()
+        await websocket.send_text(f"ev:{room}")
+        await websocket.close()
+
+    outer.include_router(inner)
+    app.include_router(outer)
+
+    async def _ws_connect(path: str) -> str:
+        scope: dict[str, Any] = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        step = 0
+        out = ""
+
+        async def receive() -> dict[str, Any]:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return {"type": "websocket.connect"}
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def send(msg: Any) -> None:
+            nonlocal out
+            if msg["type"] == "websocket.send":
+                out = msg.get("text", "")
+
+        await app(scope, receive, send)
+        return out
+
+    async def _profile_ws(path: str, expected: str, iters: int = 30) -> dict[str, int]:
+        for _ in range(5):
+            assert await _ws_connect(path) == expected
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(iters):
+            assert await _ws_connect(path) == expected
+        pr.disable()
+        st: Any = pstats.Stats(pr)
+        counts: dict[str, int] = {}
+        for (_fn, _ln, name), (_cc, nc, _tt, _ct, _cl) in st.stats.items():
+            counts[name] = counts.get(name, 0) + int(nc)
+        return counts
+
+    for path, expected in (
+        ("/api/v1/orgs/acme/rooms/42", "acme:42"),
+        ("/api/v1/rooms/gen/events", "ev:gen"),
+    ):
+        counts = asyncio.run(_profile_ws(path, expected))
+        assert counts.get("_resolve_direct_multi_param_ws", 0) == 30
+        assert counts.get("_app_after_direct_miss", 0) == 0
+        assert counts.get("_match", 0) == 0
+        assert counts.get("matches", 0) == 0
+        assert counts.get("handle", 0) == 0
+        assert counts.get("app", 0) == 0
+
+    # 4. Dynamic App GC: 20 ephemeral WS trie apps -> 0 surviving weakrefs
+    def _run_one_ephemeral() -> weakref.ref[FastAPI]:
+        dyn = FastAPI()
+        sub = APIRouter(prefix="/s")
+
+        @sub.websocket("/orgs/{org}/rooms/{room}")
+        async def _dyn_ws(websocket: WebSocket, org: str, room: str) -> None:
+            await websocket.accept()
+            await websocket.send_text(f"{org}:{room}")
+            await websocket.close()
+
+        dyn.include_router(sub)
+        with TestClient(dyn) as dc:
+            with dc.websocket_connect("/s/orgs/a/rooms/b") as ws:
+                assert ws.receive_text() == "a:b"
+        return weakref.ref(dyn)
+
+    app_refs: list[weakref.ref[FastAPI]] = [_run_one_ephemeral() for _ in range(20)]
+    gc.collect()
+    gc.collect()
+    assert sum(1 for r in app_refs if r() is not None) == 0

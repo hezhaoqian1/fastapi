@@ -16392,6 +16392,80 @@ _DirectSingleParamWsEntry = tuple[
     str,
     Any,
 ]
+_DirectMultiParamWsEntry = tuple[
+    routing.WebSocketRoute | _FlattenedIncludedWsEntry,
+    bool,
+    re.Pattern[str] | None,
+    tuple[tuple[int, str, Any], ...],
+]
+_MultiParamWsTrieNode = tuple[
+    dict[str, Any] | None,
+    Any | None,
+    _DirectMultiParamWsEntry | None,
+]
+
+
+def _freeze_multi_param_ws_trie(node: list[Any]) -> _MultiParamWsTrieNode:
+    lit_mut = node[0]
+    lit_frozen = (
+        {k: _freeze_multi_param_ws_trie(v) for k, v in lit_mut.items()}
+        if lit_mut
+        else None
+    )
+    param_frozen = _freeze_multi_param_ws_trie(node[1]) if node[1] is not None else None
+    return (lit_frozen, param_frozen, node[2])
+
+
+def _try_insert_ws_multi_param_trie(
+    ws_mp_trie_roots_mut: dict[int, list[Any]],
+    ws_prior_opaque: list[str],
+    ws_mp_prior_fixed: dict[int, list[tuple[str | None, ...]]],
+    ws_struct: tuple[str | None, ...],
+    ws_dyn_pref: str,
+    leaf: _DirectMultiParamWsEntry,
+) -> bool:
+    for q_pref in ws_prior_opaque:
+        if (
+            not q_pref
+            or not ws_dyn_pref
+            or ws_dyn_pref.startswith(q_pref)
+            or q_pref.startswith(ws_dyn_pref)
+        ):
+            return False
+    seg_count = len(ws_struct)
+    prior_same_len = ws_mp_prior_fixed.get(seg_count)
+    if prior_same_len is not None:
+        for q_struct in prior_same_len:
+            is_disjoint = False
+            for a_seg, b_seg in zip(q_struct, ws_struct, strict=True):
+                if a_seg is not None and b_seg is not None and a_seg != b_seg:
+                    is_disjoint = True
+                    break
+            if not is_disjoint:
+                return False
+    root_mut: list[Any] | None = ws_mp_trie_roots_mut.get(seg_count)
+    if root_mut is None:
+        root_mut = [{}, None, None]
+        ws_mp_trie_roots_mut[seg_count] = root_mut
+    cur_node: list[Any] = root_mut
+    for seg_tok in ws_struct:
+        if seg_tok is not None:
+            lit_map: dict[str, list[Any]] = cur_node[0]
+            nxt_node: list[Any] | None = lit_map.get(seg_tok)
+            if nxt_node is None:
+                nxt_node = [{}, None, None]
+                lit_map[seg_tok] = nxt_node
+            cur_node = nxt_node
+        else:
+            nxt_param: list[Any] | None = cur_node[1]
+            if nxt_param is None:
+                nxt_param = [{}, None, None]
+                cur_node[1] = nxt_param
+            cur_node = nxt_param
+    if cur_node[2] is not None:
+        return False
+    cur_node[2] = leaf
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -16409,6 +16483,7 @@ class _AppDispatchState:
     direct_multi_param_trie: dict[int, _MultiParamTrieNode]
     direct_static_ws: dict[str, _DirectStaticWsEntry]
     direct_single_param_ws: dict[str, _DirectSingleParamWsEntry]
+    direct_multi_param_ws_trie: dict[int, _MultiParamWsTrieNode]
     dynamic_candidates: tuple[_TopLevelDynamicEntry, ...]
     dynamic_by_first_seg: dict[str, tuple[_TopLevelDynamicEntry, ...]] | None
     dynamic_wildcard: tuple[_TopLevelDynamicEntry, ...]
@@ -16734,7 +16809,10 @@ def _build_app_dispatch_state(
     starlette_ws_route_guards: list[tuple[routing.WebSocketRoute, re.Pattern[str]]] = []
     direct_static_ws: dict[str, _DirectStaticWsEntry] = {}
     direct_single_param_ws: dict[str, _DirectSingleParamWsEntry] = {}
+    ws_mp_trie_roots_mut: dict[int, list[Any]] = {}
     ws_prior_dynamic: list[tuple[re.Pattern[str], str]] = []
+    ws_prior_opaque: list[str] = []
+    ws_mp_prior_fixed: dict[int, list[tuple[str | None, ...]]] = {}
     ws_seen_route_dicts: list[dict[str, Any]] = []
     ws_last_indexed_dict_count = 0
     ws_opaque_barrier = False
@@ -16858,56 +16936,68 @@ def _build_app_dispatch_state(
                                         ws_seen_route_dicts
                                     )
                         else:
-                            if (
-                                not ws_opaque_barrier
-                                and len(eff_ws.param_convertors) == 1
-                            ):
-                                parsed_ws = _parse_fixed_segment_pattern(
-                                    eff_ws_path, eff_ws_regex, eff_ws.param_convertors
-                                )
-                                if parsed_ws is not None:
-                                    ws_struct, ws_pspecs = parsed_ws
-                                    if len(ws_pspecs) == 1 and ws_pspecs[0][0] == len(
-                                        ws_struct
-                                    ):
-                                        sp_seg_i, sp_pname, sp_conv = ws_pspecs[0]
-                                        sp_prefix = (
-                                            ""
-                                            if len(ws_struct) == 1
-                                            else "/"
-                                            + "/".join(
-                                                cast(str, s) for s in ws_struct[:-1]
+                            parsed_ws = _parse_fixed_segment_pattern(
+                                eff_ws_path, eff_ws_regex, eff_ws.param_convertors
+                            )
+                            if parsed_ws is None:
+                                ws_prior_opaque.append(ws_path_or_pref)
+                            else:
+                                ws_struct, ws_pspecs = parsed_ws
+                                ws_seg_count = len(ws_struct)
+                                indexed_as_single = False
+                                if (
+                                    not ws_opaque_barrier
+                                    and len(ws_pspecs) == 1
+                                    and ws_pspecs[0][0] == ws_seg_count
+                                ):
+                                    sp_seg_i, sp_pname, sp_conv = ws_pspecs[0]
+                                    sp_prefix = (
+                                        ""
+                                        if ws_seg_count == 1
+                                        else "/"
+                                        + "/".join(cast(str, s) for s in ws_struct[:-1])
+                                    )
+                                    if sp_prefix not in direct_single_param_ws:
+                                        sp_check_pref = sp_prefix + "/"
+                                        sp_shadowed = False
+                                        for (
+                                            _prior_rx,
+                                            prior_pref,
+                                        ) in ws_prior_dynamic:
+                                            if (
+                                                not prior_pref
+                                                or prior_pref.startswith(sp_check_pref)
+                                                or sp_check_pref.startswith(prior_pref)
+                                            ):
+                                                sp_shadowed = True
+                                                break
+                                        if not sp_shadowed:
+                                            direct_single_param_ws[sp_prefix] = (
+                                                ws_flat,
+                                                True,
+                                                eff_ws_regex,
+                                                sp_pname,
+                                                sp_conv,
                                             )
+                                            ws_last_indexed_dict_count = len(
+                                                ws_seen_route_dicts
+                                            )
+                                            indexed_as_single = True
+                                if not ws_opaque_barrier and not indexed_as_single:
+                                    if _try_insert_ws_multi_param_trie(
+                                        ws_mp_trie_roots_mut,
+                                        ws_prior_opaque,
+                                        ws_mp_prior_fixed,
+                                        ws_struct,
+                                        ws_path_or_pref,
+                                        (ws_flat, True, eff_ws_regex, ws_pspecs),
+                                    ):
+                                        ws_last_indexed_dict_count = len(
+                                            ws_seen_route_dicts
                                         )
-                                        if sp_prefix not in direct_single_param_ws:
-                                            sp_check_pref = sp_prefix + "/"
-                                            sp_shadowed = False
-                                            for (
-                                                _prior_rx,
-                                                prior_pref,
-                                            ) in ws_prior_dynamic:
-                                                if (
-                                                    not prior_pref
-                                                    or prior_pref.startswith(
-                                                        sp_check_pref
-                                                    )
-                                                    or sp_check_pref.startswith(
-                                                        prior_pref
-                                                    )
-                                                ):
-                                                    sp_shadowed = True
-                                                    break
-                                            if not sp_shadowed:
-                                                direct_single_param_ws[sp_prefix] = (
-                                                    ws_flat,
-                                                    True,
-                                                    eff_ws_regex,
-                                                    sp_pname,
-                                                    sp_conv,
-                                                )
-                                                ws_last_indexed_dict_count = len(
-                                                    ws_seen_route_dicts
-                                                )
+                                ws_mp_prior_fixed.setdefault(ws_seg_count, []).append(
+                                    ws_struct
+                                )
                             ws_prior_dynamic.append((eff_ws_regex, ws_path_or_pref))
                 for is_static, path_or_prefix, flat_entry in flat_items:
                     idx = next_idx
@@ -16994,50 +17084,68 @@ def _build_app_dispatch_state(
                                 ws_dyn_prefix = (
                                     ws_path if brace_idx == -1 else ws_path[:brace_idx]
                                 )
-                        if (
-                            not ws_opaque_barrier
-                            and len(ws_route.param_convertors) == 1
-                        ):
-                            parsed_ws = _parse_fixed_segment_pattern(
-                                ws_path, ws_regex, ws_route.param_convertors
-                            )
-                            if parsed_ws is not None:
-                                ws_struct, ws_pspecs = parsed_ws
-                                if len(ws_pspecs) == 1 and ws_pspecs[0][0] == len(
-                                    ws_struct
+                        parsed_ws = _parse_fixed_segment_pattern(
+                            ws_path, ws_regex, ws_route.param_convertors
+                        )
+                        if parsed_ws is None:
+                            ws_prior_opaque.append(ws_dyn_prefix)
+                        else:
+                            ws_struct, ws_pspecs = parsed_ws
+                            ws_seg_count = len(ws_struct)
+                            indexed_as_single = False
+                            if (
+                                not ws_opaque_barrier
+                                and len(ws_pspecs) == 1
+                                and ws_pspecs[0][0] == ws_seg_count
+                            ):
+                                _sp_i, sp_pname, sp_conv = ws_pspecs[0]
+                                sp_prefix = (
+                                    ""
+                                    if ws_seg_count == 1
+                                    else "/"
+                                    + "/".join(cast(str, s) for s in ws_struct[:-1])
+                                )
+                                if sp_prefix not in direct_single_param_ws:
+                                    sp_check_pref = sp_prefix + "/"
+                                    sp_shadowed = False
+                                    for (
+                                        _prior_rx,
+                                        prior_pref,
+                                    ) in ws_prior_dynamic:
+                                        if (
+                                            not prior_pref
+                                            or prior_pref.startswith(sp_check_pref)
+                                            or sp_check_pref.startswith(prior_pref)
+                                        ):
+                                            sp_shadowed = True
+                                            break
+                                    if not sp_shadowed:
+                                        direct_single_param_ws[sp_prefix] = (
+                                            ws_route,
+                                            is_api_ws,
+                                            ws_regex,
+                                            sp_pname,
+                                            sp_conv,
+                                        )
+                                        ws_last_indexed_dict_count = len(
+                                            ws_seen_route_dicts
+                                        )
+                                        indexed_as_single = True
+                            if not ws_opaque_barrier and not indexed_as_single:
+                                if _try_insert_ws_multi_param_trie(
+                                    ws_mp_trie_roots_mut,
+                                    ws_prior_opaque,
+                                    ws_mp_prior_fixed,
+                                    ws_struct,
+                                    ws_dyn_prefix,
+                                    (ws_route, is_api_ws, ws_regex, ws_pspecs),
                                 ):
-                                    _sp_i, sp_pname, sp_conv = ws_pspecs[0]
-                                    sp_prefix = (
-                                        ""
-                                        if len(ws_struct) == 1
-                                        else "/"
-                                        + "/".join(cast(str, s) for s in ws_struct[:-1])
+                                    ws_last_indexed_dict_count = len(
+                                        ws_seen_route_dicts
                                     )
-                                    if sp_prefix not in direct_single_param_ws:
-                                        sp_check_pref = sp_prefix + "/"
-                                        sp_shadowed = False
-                                        for (
-                                            _prior_rx,
-                                            prior_pref,
-                                        ) in ws_prior_dynamic:
-                                            if (
-                                                not prior_pref
-                                                or prior_pref.startswith(sp_check_pref)
-                                                or sp_check_pref.startswith(prior_pref)
-                                            ):
-                                                sp_shadowed = True
-                                                break
-                                        if not sp_shadowed:
-                                            direct_single_param_ws[sp_prefix] = (
-                                                ws_route,
-                                                is_api_ws,
-                                                ws_regex,
-                                                sp_pname,
-                                                sp_conv,
-                                            )
-                                            ws_last_indexed_dict_count = len(
-                                                ws_seen_route_dicts
-                                            )
+                            ws_mp_prior_fixed.setdefault(ws_seg_count, []).append(
+                                ws_struct
+                            )
                         ws_prior_dynamic.append((ws_regex, ws_dyn_prefix))
             else:
                 ws_opaque_barrier = True
@@ -17370,6 +17478,15 @@ def _build_app_dispatch_state(
         dynamic_wildcard = compacted_dynamic
         bucketed_route_dicts = ()
 
+    direct_multi_param_ws_trie: dict[int, _MultiParamWsTrieNode] = (
+        {
+            sc: _freeze_multi_param_ws_trie(root_mut)
+            for sc, root_mut in ws_mp_trie_roots_mut.items()
+        }
+        if ws_mp_trie_roots_mut
+        else {}
+    )
+
     return _AppDispatchState(
         routes_obj=routes_obj,
         version=version,
@@ -17384,6 +17501,7 @@ def _build_app_dispatch_state(
         direct_multi_param_trie=direct_multi_param_trie,
         direct_static_ws=direct_static_ws,
         direct_single_param_ws=direct_single_param_ws,
+        direct_multi_param_ws_trie=direct_multi_param_ws_trie,
         dynamic_candidates=compacted_dynamic,
         dynamic_by_first_seg=dynamic_by_first_seg,
         dynamic_wildcard=dynamic_wildcard,
@@ -18739,7 +18857,11 @@ class APIRouter(routing.Router):
             state = self._get_app_dispatch_state(routes)
         if state is None:
             return None
-        if not state.direct_static_ws and not state.direct_single_param_ws:
+        if (
+            not state.direct_static_ws
+            and not state.direct_single_param_ws
+            and not state.direct_multi_param_ws_trie
+        ):
             return None
         if state.has_flattened_included and not (
             APIRouter.matches is _DEFAULT_API_ROUTER_MATCHES
@@ -18793,6 +18915,15 @@ class APIRouter(routing.Router):
                     matched_param_val = sp_seg
 
         if ws_target is None:
+            if (
+                state.direct_multi_param_ws_trie
+                and route_path.startswith("/")
+                and "\n" not in route_path
+                and _CAN_FAST_STRING_CONVERTOR
+                and _DEFAULT_STRING_CONVERTOR.convert
+                is _DEFAULT_STRING_CONVERTOR_CONVERT
+            ):
+                return self._resolve_direct_multi_param_ws(state, scope, route_path)
             return None
 
         for r_d in state.ws_prior_route_dicts:
@@ -18873,6 +19004,123 @@ class APIRouter(routing.Router):
         pp = dict(existing_params) if existing_params else {}
         if matched_param_name is not None:
             pp[matched_param_name] = matched_param_val
+        scope["endpoint"] = ws_target.endpoint
+        scope["path_params"] = pp
+        if ws_is_api:
+            scope["route"] = ws_target
+        if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+            _route_selected(
+                scope=scope,
+                path=getattr(ws_target, "path_format", None),
+                mount=False,
+            )
+        return ws_target.app
+
+    def _resolve_direct_multi_param_ws(
+        self,
+        state: _AppDispatchState,
+        scope: Scope,
+        route_path: str,
+    ) -> ASGIApp | None:
+        mp_segs = route_path.split("/")
+        seg_count = len(mp_segs) - 1
+        mp_trie = state.direct_multi_param_ws_trie
+        if seg_count not in mp_trie:
+            return None
+        mp_node: _MultiParamWsTrieNode = mp_trie[seg_count]
+        for seg_i in range(1, len(mp_segs)):
+            seg_val = mp_segs[seg_i]
+            lit_map = mp_node[0]
+            if lit_map is not None and seg_val in lit_map:
+                mp_node = lit_map[seg_val]
+            else:
+                nxt_mp = mp_node[1]
+                if nxt_mp is None or not seg_val:
+                    return None
+                mp_node = nxt_mp
+        mp_leaf = mp_node[2]
+        if mp_leaf is None:
+            return None
+        ws_target, ws_is_api, ws_built_regex, mp_param_specs = mp_leaf
+        for r_d in state.ws_prior_route_dicts:
+            if "matches" in r_d:
+                return None
+        if isinstance(ws_target, _FlattenedIncludedWsEntry):
+            orig_ws = ws_target.original_route
+            eff_ws = ws_target.effective_route
+            if (
+                type(orig_ws) is not APIWebSocketRoute
+                or type(eff_ws) is not APIWebSocketRoute
+                or "matches" in orig_ws.__dict__
+                or "handle" in orig_ws.__dict__
+                or "matches" in eff_ws.__dict__
+                or "handle" in eff_ws.__dict__
+                or eff_ws.path_regex is not ws_built_regex
+                or type(eff_convs := eff_ws.param_convertors) is not dict
+            ):
+                return None
+            for _seg_idx, p_name, p_conv in mp_param_specs:
+                try:
+                    cur_conv = eff_convs[p_name]
+                except KeyError:
+                    return None
+                if cur_conv is not p_conv or "convert" in p_conv.__dict__:
+                    return None
+            if "router" not in scope:
+                scope["router"] = self
+            if ws_target.form_limits_chain:
+                for lim in ws_target.form_limits_chain:
+                    _apply_router_form_limits(scope, lim)
+            existing_params = scope.get("path_params")
+            pp: dict[str, Any] = dict(existing_params) if existing_params else {}
+            for seg_idx, p_name, _p_conv in mp_param_specs:
+                pp[p_name] = mp_segs[seg_idx]
+            scope["endpoint"] = eff_ws.endpoint
+            scope["path_params"] = pp
+            scope["route"] = eff_ws
+            if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+                _route_selected(
+                    scope=scope,
+                    path=getattr(eff_ws, "path_format", None),
+                    mount=False,
+                )
+            cur_fastapi_scope = scope.get(_FASTAPI_SCOPE_KEY, _SCOPE_MISSING)
+            if cur_fastapi_scope is _SCOPE_MISSING:
+                scope[_FASTAPI_SCOPE_KEY] = {
+                    _FASTAPI_INCLUDED_ROUTER_KEY: ws_target.owner_router,
+                    _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY: ws_target.effective_context,
+                }
+            elif isinstance(cur_fastapi_scope, dict):
+                cur_fastapi_scope[_FASTAPI_INCLUDED_ROUTER_KEY] = ws_target.owner_router
+                cur_fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = (
+                    ws_target.effective_context
+                )
+            else:
+                fs = _get_fastapi_scope(scope)
+                fs[_FASTAPI_INCLUDED_ROUTER_KEY] = ws_target.owner_router
+                fs[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = ws_target.effective_context
+            return eff_ws.app
+
+        if (
+            "matches" in ws_target.__dict__
+            or "handle" in ws_target.__dict__
+            or ws_target.path_regex is not ws_built_regex
+            or type(top_convs := ws_target.param_convertors) is not dict
+        ):
+            return None
+        for _seg_idx, p_name, p_conv in mp_param_specs:
+            try:
+                cur_conv = top_convs[p_name]
+            except KeyError:
+                return None
+            if cur_conv is not p_conv or "convert" in p_conv.__dict__:
+                return None
+        if "router" not in scope:
+            scope["router"] = self
+        existing_params = scope.get("path_params")
+        pp = dict(existing_params) if existing_params else {}
+        for seg_idx, p_name, _p_conv in mp_param_specs:
+            pp[p_name] = mp_segs[seg_idx]
         scope["endpoint"] = ws_target.endpoint
         scope["path_params"] = pp
         if ws_is_api:

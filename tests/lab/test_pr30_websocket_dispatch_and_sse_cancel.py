@@ -54,6 +54,12 @@ def test_websocket_dispatch_skips_http_only_routes_and_routers() -> None:
         await websocket.send_text(f"{org}:{room_id}")
         await websocket.close()
 
+    @mixed_router.websocket("/files/{tail:path}")
+    async def ws_files(websocket: WebSocket, tail: str) -> None:
+        await websocket.accept()
+        await websocket.send_text(f"file:{tail}")
+        await websocket.close()
+
     app.include_router(mixed_router)
 
     with TestClient(app) as client:
@@ -62,6 +68,8 @@ def test_websocket_dispatch_skips_http_only_routes_and_routers() -> None:
             assert ws.receive_text() == "room:7"
         with client.websocket_connect("/mixed/orgs/acme/ws/7") as ws:
             assert ws.receive_text() == "acme:7"
+        with client.websocket_connect("/mixed/files/a/b") as ws:
+            assert ws.receive_text() == "file:a/b"
 
         pr = cProfile.Profile()
         pr.enable()
@@ -76,6 +84,13 @@ def test_websocket_dispatch_skips_http_only_routes_and_routers() -> None:
             with client.websocket_connect(f"/mixed/orgs/acme/ws/{idx}") as ws:
                 assert ws.receive_text() == f"acme:{idx}"
         pr_multi.disable()
+
+        pr_path_fb = cProfile.Profile()
+        pr_path_fb.enable()
+        for idx in range(10):
+            with client.websocket_connect(f"/mixed/files/a/{idx}") as ws:
+                assert ws.receive_text() == f"file:a/{idx}"
+        pr_path_fb.disable()
 
     def _count_routing_calls(prof: cProfile.Profile) -> tuple[int, int]:
         ps: Any = pstats.Stats(prof)
@@ -108,9 +123,18 @@ def test_websocket_dispatch_skips_http_only_routes_and_routers() -> None:
     assert multi_mvs == 0, (
         f"Expected 0 HTTP _match_api_route_via_scope calls on multi-param WS, got {multi_mvs}"
     )
-    # Multi-param WS fallback still skips all 5 HTTP-only routers: only 10 _IncludedRouter._match calls.
-    assert multi_inc == 10, (
-        f"Expected 10 _IncludedRouter._match calls (1 per multi-param WS), got {multi_inc}"
+    # Multi-param WS hits PR #68 O(depth) WS trie dispatch: 0 _IncludedRouter._match calls.
+    assert multi_inc == 0, (
+        f"Expected 0 _IncludedRouter._match calls on O(depth) WS trie, got {multi_inc}"
+    )
+
+    fb_mvs, fb_inc = _count_routing_calls(pr_path_fb)
+    assert fb_mvs == 0, (
+        f"Expected 0 HTTP _match_api_route_via_scope calls on WS path fallback, got {fb_mvs}"
+    )
+    # Path-convertor WS fallback still skips all 5 HTTP-only routers: only 10 _IncludedRouter._match calls.
+    assert fb_inc == 10, (
+        f"Expected 10 _IncludedRouter._match calls (1 per path-fallback WS), got {fb_inc}"
     )
 
 
