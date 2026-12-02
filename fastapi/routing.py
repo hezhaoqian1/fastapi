@@ -189,7 +189,7 @@ from starlette import routing
 from starlette._exception_handler import wrap_app_handling_exceptions
 from starlette._utils import get_route_path, is_async_callable
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
-from starlette.convertors import StringConvertor
+from starlette.convertors import PathConvertor, StringConvertor
 from starlette.datastructures import URL, FormData, Headers, MutableHeaders, URLPath
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
@@ -223,6 +223,10 @@ _CAN_FAST_GET_ROUTE_PATH: bool = (
     and _DEFAULT_GET_ROUTE_PATH.__module__ == "starlette._utils"
     and _DEFAULT_GET_ROUTE_PATH.__qualname__ == "get_route_path"
     and not hasattr(_DEFAULT_GET_ROUTE_PATH, "__wrapped__")
+    and _DEFAULT_GET_ROUTE_PATH({"path": "/a/b", "root_path": "/a"}) == "/b"
+    and _DEFAULT_GET_ROUTE_PATH({"path": "/a", "root_path": "/a"}) == ""
+    and _DEFAULT_GET_ROUTE_PATH({"path": "/ab", "root_path": "/a"}) == "/ab"
+    and _DEFAULT_GET_ROUTE_PATH({"path": "/a/b", "root_path": "/a/"}) == "/a/b"
 )
 _DEFAULT_IS_ASYNC_CALLABLE: Any = is_async_callable
 _CAN_FAST_IS_ASYNC_CALLABLE: bool = (
@@ -239,6 +243,30 @@ _CAN_FAST_STRING_CONVERTOR: bool = (
     and _DEFAULT_STRING_CONVERTOR_CONVERT.__module__ == "starlette.convertors"
     and _DEFAULT_STRING_CONVERTOR_CONVERT.__qualname__ == "StringConvertor.convert"
     and not hasattr(_DEFAULT_STRING_CONVERTOR_CONVERT, "__wrapped__")
+)
+_DEFAULT_PATH_CONVERTOR = PathConvertor
+_DEFAULT_PATH_CONVERTOR_CONVERT: Any = PathConvertor.convert
+_CAN_FAST_PATH_CONVERTOR: bool = (
+    PathConvertor.__module__ == "starlette.convertors"
+    and isinstance(_DEFAULT_PATH_CONVERTOR_CONVERT, types.FunctionType)
+    and _DEFAULT_PATH_CONVERTOR_CONVERT.__module__ == "starlette.convertors"
+    and _DEFAULT_PATH_CONVERTOR_CONVERT.__qualname__ == "PathConvertor.convert"
+    and not hasattr(_DEFAULT_PATH_CONVERTOR_CONVERT, "__wrapped__")
+)
+_DEFAULT_STARLETTE_MOUNT_MATCHES: Any = routing.Mount.matches
+_DEFAULT_STARLETTE_MOUNT_HANDLE: Any = routing.Mount.handle
+_CAN_FAST_STATIC_MOUNT: bool = (
+    _CAN_FAST_PATH_CONVERTOR
+    and _CAN_FAST_GET_ROUTE_PATH
+    and routing.Mount.__module__ == "starlette.routing"
+    and isinstance(_DEFAULT_STARLETTE_MOUNT_MATCHES, types.FunctionType)
+    and _DEFAULT_STARLETTE_MOUNT_MATCHES.__module__ == "starlette.routing"
+    and _DEFAULT_STARLETTE_MOUNT_MATCHES.__qualname__ == "Mount.matches"
+    and not hasattr(_DEFAULT_STARLETTE_MOUNT_MATCHES, "__wrapped__")
+    and isinstance(_DEFAULT_STARLETTE_MOUNT_HANDLE, types.FunctionType)
+    and _DEFAULT_STARLETTE_MOUNT_HANDLE.__module__ == "starlette.routing"
+    and _DEFAULT_STARLETTE_MOUNT_HANDLE.__qualname__ == "Mount.handle"
+    and not hasattr(_DEFAULT_STARLETTE_MOUNT_HANDLE, "__wrapped__")
 )
 _DEFAULT_ROUTER_NOT_FOUND: Any = routing.Router.not_found
 _STARLETTE_ROUTING_NS: dict[str, Any] = routing.__dict__
@@ -16631,6 +16659,7 @@ _TOP_LEVEL_INCLUDED_ROUTER = 1
 _TOP_LEVEL_OTHER = 2
 _TOP_LEVEL_FLATTENED_API_ROUTE = 3
 _TOP_LEVEL_FLATTENED_PREFIX_GROUP = 4
+_TOP_LEVEL_STATIC_MOUNT = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -16685,6 +16714,13 @@ _MultiParamTrieNode = tuple[
     dict[str, Any] | None,
     Any,
     dict[str, _DirectMultiParamEntry] | None,
+]
+_DirectMountEntry = tuple[
+    routing.Mount,
+    str,
+    str,
+    re.Pattern[str],
+    Any,
 ]
 
 
@@ -16881,10 +16917,12 @@ class _AppDispatchState:
     has_flattened_included: bool
     has_low_priority_routes: bool
     has_opaque_dynamic: bool
+    has_static_mounts: bool
     static_http_routes: dict[str, tuple[_TopLevelStaticEntry, ...]]
     direct_static_http: dict[tuple[str, str], _DirectStaticEntry]
     direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry]
     direct_multi_param_trie: dict[int, _MultiParamTrieNode]
+    direct_static_mounts: dict[str, tuple[_DirectMountEntry, ...]]
     direct_static_ws: dict[str, _DirectStaticWsEntry]
     direct_single_param_ws: dict[str, _DirectSingleParamWsEntry]
     direct_multi_param_ws_trie: dict[int, _MultiParamWsTrieNode]
@@ -16893,7 +16931,9 @@ class _AppDispatchState:
     dynamic_wildcard: tuple[_TopLevelDynamicEntry, ...]
     bucketed_route_dicts: tuple[dict[str, Any], ...]
     non_http_candidates: tuple[BaseRoute, ...]
-    starlette_route_guards: tuple[tuple[routing.Route, re.Pattern[str]], ...]
+    starlette_route_guards: tuple[
+        tuple[routing.Route | routing.Mount, re.Pattern[str]], ...
+    ]
     starlette_ws_route_guards: tuple[
         tuple[routing.WebSocketRoute, re.Pattern[str]], ...
     ]
@@ -17209,7 +17249,9 @@ def _build_app_dispatch_state(
     static_buckets: dict[str, list[_TopLevelStaticEntry]] = {}
     dynamic_candidates: list[_TopLevelDynamicEntry] = []
     non_http_candidates: list[BaseRoute] = []
-    starlette_route_guards: list[tuple[routing.Route, re.Pattern[str]]] = []
+    starlette_route_guards: list[
+        tuple[routing.Route | routing.Mount, re.Pattern[str]]
+    ] = []
     starlette_ws_route_guards: list[tuple[routing.WebSocketRoute, re.Pattern[str]]] = []
     direct_static_ws: dict[str, _DirectStaticWsEntry] = {}
     direct_single_param_ws: dict[str, _DirectSingleParamWsEntry] = {}
@@ -17227,6 +17269,7 @@ def _build_app_dispatch_state(
         or low_priority_routes_obj._router_ref() is not router_self
     )
     has_opaque_dynamic = False
+    has_static_mounts = False
     next_idx = 0
 
     for route in routes_snapshot:
@@ -17551,6 +17594,52 @@ def _build_app_dispatch_state(
                                 ws_struct
                             )
                         ws_prior_dynamic.append((ws_regex, ws_dyn_prefix))
+            elif _CAN_FAST_STATIC_MOUNT and route_type is routing.Mount:
+                mount_route = cast(routing.Mount, route)
+                m_path = mount_route.path
+                m_regex = mount_route.path_regex
+                m_convs = mount_route.param_convertors
+                if (
+                    "matches" not in mount_route.__dict__
+                    and "handle" not in mount_route.__dict__
+                    and type(m_path) is str
+                    and len(m_path) > 1
+                    and m_path.startswith("/")
+                    and m_path[1] != "/"
+                    and not m_path.endswith("/")
+                    and "\n" not in m_path
+                    and "{" not in m_path
+                    and "}" not in m_path
+                    and isinstance(m_regex, re.Pattern)
+                    and m_regex.pattern == f"^{re.escape(m_path)}/(?P<path>.*)$"
+                    and m_regex.flags == re.UNICODE
+                    and type(m_convs) is dict
+                    and len(m_convs) == 1
+                    and type(m_path_conv := m_convs.get("path"))
+                    is _DEFAULT_PATH_CONVERTOR
+                    and "convert" not in m_path_conv.__dict__
+                ):
+                    m_prefix = f"{m_path}/"
+                    has_static_mounts = True
+                    starlette_route_guards.append((mount_route, m_regex))
+                    ws_seen_route_dicts.append(mount_route.__dict__)
+                    ws_prior_dynamic.append((m_regex, m_prefix))
+                    ws_prior_opaque.append(m_prefix)
+                    non_http_candidates.append(route)
+                    idx = next_idx
+                    next_idx += 1
+                    dynamic_candidates.append(
+                        (
+                            idx,
+                            mount_route,
+                            _TOP_LEVEL_STATIC_MOUNT,
+                            m_prefix,
+                            False,
+                            m_regex,
+                        )
+                    )
+                    continue
+                ws_opaque_barrier = True
             else:
                 ws_opaque_barrier = True
             has_opaque_dynamic = True
@@ -17589,6 +17678,10 @@ def _build_app_dispatch_state(
                     if dyn_prefix and not route_path.startswith(dyn_prefix):
                         continue
                     if dyn_target.effective_context.path_regex.match(route_path):
+                        shadowed_by_dynamic = True
+                        break
+                elif kind == _TOP_LEVEL_STATIC_MOUNT:
+                    if route_path.startswith(dyn_prefix):
                         shadowed_by_dynamic = True
                         break
                 else:
@@ -17633,6 +17726,9 @@ def _build_app_dispatch_state(
         ) in dynamic_candidates:
             if kind in (_TOP_LEVEL_OTHER, _TOP_LEVEL_INCLUDED_ROUTER):
                 sp_has_opaque = True
+                continue
+            if kind == _TOP_LEVEL_STATIC_MOUNT:
+                sp_prior_dyn.append((None, dyn_prefix))
                 continue
             if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
                 eff_c = dyn_target.effective_context
@@ -17730,6 +17826,9 @@ def _build_app_dispatch_state(
             if kind in (_TOP_LEVEL_OTHER, _TOP_LEVEL_INCLUDED_ROUTER):
                 mp_prior_opaque.append("")
                 continue
+            if kind == _TOP_LEVEL_STATIC_MOUNT:
+                mp_prior_opaque.append(dyn_prefix)
+                continue
             if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
                 eff_c = dyn_target.effective_context
                 d_path = eff_c.path
@@ -17825,6 +17924,51 @@ def _build_app_dispatch_state(
         for sc, root_mut in mp_trie_roots_mut.items()
     }
 
+    direct_static_mounts_mut: dict[str, list[_DirectMountEntry]] = {}
+    if has_static_mounts:
+        mount_prior_blockers: list[str] = []
+        for (
+            _dyn_idx,
+            dyn_target,
+            kind,
+            dyn_prefix,
+            _is_api_route,
+            built_regex,
+        ) in dynamic_candidates:
+            if kind == _TOP_LEVEL_STATIC_MOUNT:
+                mount_shadowed = False
+                for blocker_pref in mount_prior_blockers:
+                    if (
+                        not blocker_pref
+                        or dyn_prefix.startswith(blocker_pref)
+                        or blocker_pref.startswith(dyn_prefix)
+                    ):
+                        mount_shadowed = True
+                        break
+                if mount_shadowed or built_regex is None:
+                    mount_prior_blockers.append(dyn_prefix)
+                else:
+                    mount_r = cast(routing.Mount, dyn_target)
+                    m_s2 = dyn_prefix.find("/", 1)
+                    direct_static_mounts_mut.setdefault(dyn_prefix[1:m_s2], []).append(
+                        (
+                            mount_r,
+                            mount_r.path,
+                            dyn_prefix,
+                            built_regex,
+                            mount_r.param_convertors["path"],
+                        )
+                    )
+            elif kind in (_TOP_LEVEL_OTHER, _TOP_LEVEL_INCLUDED_ROUTER):
+                mount_prior_blockers.append("")
+            else:
+                mount_prior_blockers.append(dyn_prefix)
+    direct_static_mounts: dict[str, tuple[_DirectMountEntry, ...]] = (
+        {seg: tuple(entries) for seg, entries in direct_static_mounts_mut.items()}
+        if direct_static_mounts_mut
+        else {}
+    )
+
     compacted_dynamic = (
         _compact_flattened_dynamic_candidates(dynamic_candidates)
         if has_flattened_included
@@ -17854,7 +17998,7 @@ def _build_app_dispatch_state(
                     if r_d_id not in seen_bucketed_dict_ids:
                         seen_bucketed_dict_ids.add(r_d_id)
                         bucketed_dicts_list.append(r_d)
-                elif d_kind == _TOP_LEVEL_DYNAMIC_HTTP:
+                elif d_kind in (_TOP_LEVEL_DYNAMIC_HTTP, _TOP_LEVEL_STATIC_MOUNT):
                     r_d = d_entry[1].__dict__
                     r_d_id = id(r_d)
                     if r_d_id not in seen_bucketed_dict_ids:
@@ -17899,10 +18043,12 @@ def _build_app_dispatch_state(
         has_flattened_included=has_flattened_included,
         has_low_priority_routes=has_low_priority_routes,
         has_opaque_dynamic=has_opaque_dynamic,
+        has_static_mounts=has_static_mounts,
         static_http_routes=static_http_routes,
         direct_static_http=direct_static_http,
         direct_single_param_http=direct_single_param_http,
         direct_multi_param_trie=direct_multi_param_trie,
+        direct_static_mounts=direct_static_mounts,
         direct_static_ws=direct_static_ws,
         direct_single_param_ws=direct_single_param_ws,
         direct_multi_param_ws_trie=direct_multi_param_ws_trie,
@@ -17929,6 +18075,7 @@ def _check_indexed_redirect_slashes(
     send: Send,
     started_box: list[bool] | None,
     tracked_send: Send,
+    bucketed_dicts_clean: bool = False,
 ) -> tuple[bool, bool, Scope | None, AsyncExitStack | None, Send]:
     redirect_scope: Scope | None = None
     if (
@@ -17964,9 +18111,10 @@ def _check_indexed_redirect_slashes(
 
     r_by_first = state.dynamic_by_first_seg
     if r_by_first is not None:
-        for r_dict in state.bucketed_route_dicts:
-            if "matches" in r_dict:
-                return False, False, redirect_scope, mw_stack, tracked_send
+        if not bucketed_dicts_clean:
+            for r_dict in state.bucketed_route_dicts:
+                if "matches" in r_dict:
+                    return False, False, redirect_scope, mw_stack, tracked_send
         rs2 = redirect_path.find("/", 1)
         r_first = redirect_path[1:rs2] if rs2 != -1 else redirect_path[1:]
         r_dyn_iter = r_by_first.get(r_first, state.dynamic_wildcard)
@@ -18052,6 +18200,23 @@ def _check_indexed_redirect_slashes(
                         r_c.convert(r_v)
                 return True, True, redirect_scope, mw_stack, tracked_send
             continue
+        if r_kind == _TOP_LEVEL_STATIC_MOUNT:
+            if (
+                "matches" in r_dyn_route.__dict__
+                or r_dyn_route.path_regex is not r_built_rx
+            ):
+                return False, False, redirect_scope, mw_stack, tracked_send
+            if not redirect_path.startswith(r_dyn_prefix):
+                continue
+            r_m_convs = r_dyn_route.param_convertors
+            if (
+                type(r_m_convs) is dict
+                and len(r_m_convs) == 1
+                and type(r_pc := r_m_convs.get("path")) is _DEFAULT_PATH_CONVERTOR
+                and _DEFAULT_PATH_CONVERTOR.convert is _DEFAULT_PATH_CONVERTOR_CONVERT
+                and "convert" not in r_pc.__dict__
+            ):
+                return True, True, redirect_scope, mw_stack, tracked_send
         if redirect_scope is None:
             redirect_scope = dict(scope)
             redirect_scope["path"] = redirect_scope_path
@@ -18702,14 +18867,30 @@ class APIRouter(routing.Router):
             is _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
         ):
             return None
+        if state.has_static_mounts and not (
+            _CAN_FAST_STATIC_MOUNT
+            and routing.Mount.matches is _DEFAULT_STARLETTE_MOUNT_MATCHES
+            and _STARLETTE_ROUTING_NS.get("get_route_path") is _DEFAULT_GET_ROUTE_PATH
+        ):
+            return None
         if "path" not in scope or "method" not in scope:
             return None
-        if (
-            _CAN_FAST_GET_ROUTE_PATH
-            and get_route_path is _DEFAULT_GET_ROUTE_PATH
-            and not ("root_path" in scope and scope["root_path"])
-        ):
+        if _CAN_FAST_GET_ROUTE_PATH and get_route_path is _DEFAULT_GET_ROUTE_PATH:
             route_path: str = scope["path"]
+            if "root_path" in scope:
+                scope_root_path = scope["root_path"]
+                if scope_root_path:
+                    if type(scope_root_path) is str and type(route_path) is str:
+                        if route_path.startswith(scope_root_path):
+                            rp_len = len(scope_root_path)
+                            if len(route_path) == rp_len:
+                                route_path = ""
+                            elif route_path[rp_len] == "/":
+                                route_path = route_path[rp_len:]
+                    else:
+                        if "router" not in scope:
+                            scope["router"] = self
+                        route_path = get_route_path(scope)
         else:
             if "router" not in scope:
                 scope["router"] = self
@@ -19030,15 +19211,82 @@ class APIRouter(routing.Router):
 
         if (
             "\n" not in route_path
-            and state.direct_multi_param_trie
             and route_path.startswith("/")
             and route_path not in state.static_http_routes
-            and _CAN_FAST_STRING_CONVERTOR
-            and _DEFAULT_STRING_CONVERTOR.convert is _DEFAULT_STRING_CONVERTOR_CONVERT
         ):
-            return self._resolve_direct_multi_param_http(
-                state, scope, route_path, method
-            )
+            if (
+                state.direct_multi_param_trie
+                and _CAN_FAST_STRING_CONVERTOR
+                and _DEFAULT_STRING_CONVERTOR.convert
+                is _DEFAULT_STRING_CONVERTOR_CONVERT
+            ):
+                mp_app = self._resolve_direct_multi_param_http(
+                    state, scope, route_path, method
+                )
+                if mp_app is not None:
+                    return mp_app
+            if state.direct_static_mounts:
+                m_s2 = route_path.find("/", 1)
+                if m_s2 > 1:
+                    m_entries = state.direct_static_mounts.get(route_path[1:m_s2])
+                    if m_entries is not None:
+                        return self._resolve_direct_mount_http(
+                            scope, route_path, m_entries
+                        )
+        return None
+
+    def _resolve_direct_mount_http(
+        self,
+        scope: Scope,
+        route_path: str,
+        entries: tuple[_DirectMountEntry, ...],
+    ) -> ASGIApp | None:
+        if (
+            not _CAN_FAST_STATIC_MOUNT
+            or routing.Mount.handle is not _DEFAULT_STARLETTE_MOUNT_HANDLE
+            or _DEFAULT_PATH_CONVERTOR.convert is not _DEFAULT_PATH_CONVERTOR_CONVERT
+        ):
+            return None
+        for m_route, m_path, m_prefix, m_built_rx, m_path_conv in entries:
+            if not route_path.startswith(m_prefix):
+                continue
+            if (
+                type(m_route) is not routing.Mount
+                or "matches" in m_route.__dict__
+                or "handle" in m_route.__dict__
+                or m_route.path_regex is not m_built_rx
+                or type(m_convs := m_route.param_convertors) is not dict
+                or len(m_convs) != 1
+                or m_convs.get("path") is not m_path_conv
+                or "convert" in m_path_conv.__dict__
+            ):
+                return None
+            root_path = scope["root_path"] if "root_path" in scope else ""
+            if type(root_path) is not str:
+                return None
+            if "path_params" in scope:
+                existing_params: Any = scope["path_params"]
+                if type(existing_params) is not dict:
+                    return None
+            else:
+                existing_params = None
+            m_app = m_route.app
+            if self.form_limits:
+                _apply_router_form_limits(scope, self.form_limits)
+            if "router" not in scope:
+                scope["router"] = self
+            scope["path_params"] = dict(existing_params) if existing_params else {}
+            if "app_root_path" not in scope:
+                scope["app_root_path"] = root_path
+            scope["root_path"] = root_path + m_path
+            scope["endpoint"] = m_app
+            if "fastapi.telemetry" in scope and scope["fastapi.telemetry"] is not None:
+                _route_selected(
+                    scope=scope,
+                    path=getattr(m_route, "path_format", None),
+                    mount=True,
+                )
+            return m_app
         return None
 
     def _resolve_direct_multi_param_http(
@@ -19271,6 +19519,12 @@ class APIRouter(routing.Router):
             APIRouter.matches is _DEFAULT_API_ROUTER_MATCHES
             and APIRouter.handle is _DEFAULT_API_ROUTER_HANDLE
             and wrap_app_with_body_limit is _DEFAULT_WRAP_APP_WITH_BODY_LIMIT
+        ):
+            return None
+        if state.has_static_mounts and not (
+            _CAN_FAST_STATIC_MOUNT
+            and routing.Mount.matches is _DEFAULT_STARLETTE_MOUNT_MATCHES
+            and _STARLETTE_ROUTING_NS.get("get_route_path") is _DEFAULT_GET_ROUTE_PATH
         ):
             return None
         if "path" not in scope:
@@ -19652,6 +19906,17 @@ class APIRouter(routing.Router):
                     )
                 ):
                     state = None
+                if (
+                    state is not None
+                    and state.has_static_mounts
+                    and not (
+                        _CAN_FAST_STATIC_MOUNT
+                        and routing.Mount.matches is _DEFAULT_STARLETTE_MOUNT_MATCHES
+                        and _STARLETTE_ROUTING_NS.get("get_route_path")
+                        is _DEFAULT_GET_ROUTE_PATH
+                    )
+                ):
+                    state = None
 
                 match_plan_installed = False
                 previous_match_plan: Any = _SCOPE_MISSING
@@ -19662,6 +19927,7 @@ class APIRouter(routing.Router):
                     tuple[_FlattenedIncludedEntry, Scope | None, bool] | None
                 ) = None
                 fallback_to_linear = False
+                bucketed_dicts_clean = False
                 route_path_cached: str | None = None
                 try:
                     if state is not None and scope_type == "http":
@@ -19761,6 +20027,7 @@ class APIRouter(routing.Router):
                                                 _TopLevelDynamicEntry, ...
                                             ] = ()
                                         else:
+                                            bucketed_dicts_clean = True
                                             s2 = route_path.find("/", 1)
                                             first_seg = (
                                                 route_path[1:s2]
@@ -19811,6 +20078,7 @@ class APIRouter(routing.Router):
                                                     )
                                                 ):
                                                     continue
+                                                bucketed_dicts_clean = False
                                                 match, child_scope = _match_http_route(
                                                     flat_dyn.effective_context,
                                                     route_path,
@@ -19852,6 +20120,7 @@ class APIRouter(routing.Router):
                                                 dyn_prefix
                                             ):
                                                 continue
+                                            bucketed_dicts_clean = False
                                             match, child_scope = _match_http_route(
                                                 flat_dyn.effective_context,
                                                 route_path,
@@ -19878,6 +20147,7 @@ class APIRouter(routing.Router):
                                             continue
                                         if kind == _TOP_LEVEL_DYNAMIC_HTTP:
                                             if "matches" in dyn_route.__dict__:
+                                                bucketed_dicts_clean = False
                                                 if (
                                                     manage_mw_astack
                                                     and mw_stack is None
@@ -19905,6 +20175,7 @@ class APIRouter(routing.Router):
                                                     )
                                                 ):
                                                     continue
+                                                bucketed_dicts_clean = False
                                                 match, child_scope = (
                                                     _match_top_level_http_route(
                                                         dyn_route,
@@ -19915,6 +20186,7 @@ class APIRouter(routing.Router):
                                                     )
                                                 )
                                         elif kind == _TOP_LEVEL_INCLUDED_ROUTER:
+                                            bucketed_dicts_clean = False
                                             if manage_mw_astack and mw_stack is None:
                                                 mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
                                                 scope[mw_context_name] = mw_stack
@@ -19962,7 +20234,29 @@ class APIRouter(routing.Router):
                                                 match, child_scope = dyn_route.matches(
                                                     scope
                                                 )
+                                        elif kind == _TOP_LEVEL_STATIC_MOUNT:
+                                            if (
+                                                "matches" not in dyn_route.__dict__
+                                                and dyn_route.path_regex
+                                                is built_dyn_regex
+                                                and not route_path.startswith(
+                                                    dyn_prefix
+                                                )
+                                            ):
+                                                continue
+                                            bucketed_dicts_clean = False
+                                            if manage_mw_astack and mw_stack is None:
+                                                mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+                                                scope[mw_context_name] = mw_stack
+                                                if started_box is not None:
+                                                    tracked_send = _FusedTrackedSend(
+                                                        send, started_box
+                                                    )
+                                            match, child_scope = dyn_route.matches(
+                                                scope
+                                            )
                                         else:
+                                            bucketed_dicts_clean = False
                                             if manage_mw_astack and mw_stack is None:
                                                 mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
                                                 scope[mw_context_name] = mw_stack
@@ -20384,6 +20678,7 @@ class APIRouter(routing.Router):
                             send,
                             started_box,
                             tracked_send,
+                            bucketed_dicts_clean,
                         )
 
                     if use_indexed_redirect:
