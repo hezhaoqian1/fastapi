@@ -54,6 +54,8 @@ from typing import (
     TypeVar,
     cast,
 )
+from urllib.parse import SplitResult
+from urllib.parse import quote as _url_quote
 
 import anyio
 from annotated_doc import Doc
@@ -656,6 +658,192 @@ _STARLETTE_RESPONSES_NS: dict[str, Any] = (
     if isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
     else {}
 )
+_DEFAULT_URL_QUOTE: Any = _url_quote
+_DEFAULT_RESPONSE_HEADERS: Any = Response.headers
+_DEFAULT_RESPONSE_HEADERS_FGET: Any = (
+    Response.headers.fget if isinstance(Response.headers, property) else None
+)
+_DEFAULT_MUTABLE_HEADERS = MutableHeaders
+_DEFAULT_MUTABLE_HEADERS_INIT: Any = MutableHeaders.__init__
+_DEFAULT_MUTABLE_HEADERS_SETITEM: Any = MutableHeaders.__setitem__
+_REDIRECT_URL_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.\-~:/%#?=@\[\]!$&'()*+,;]")
+_CAN_FAST_REDIRECT_RESPONSE: bool = (
+    _CAN_FAST_STARLETTE_RESPONSE
+    and isinstance(_DEFAULT_STARLETTE_RESPONSE_CALL, types.FunctionType)
+    and _DEFAULT_STARLETTE_RESPONSE_CALL.__module__ == "starlette.responses"
+    and _DEFAULT_STARLETTE_RESPONSE_CALL.__qualname__ == "Response.__call__"
+    and not hasattr(_DEFAULT_STARLETTE_RESPONSE_CALL, "__wrapped__")
+    and isinstance(_DEFAULT_REDIRECT_RESPONSE_INIT, types.FunctionType)
+    and _DEFAULT_REDIRECT_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_REDIRECT_RESPONSE_INIT.__qualname__ == "RedirectResponse.__init__"
+    and not hasattr(_DEFAULT_REDIRECT_RESPONSE_INIT, "__wrapped__")
+    and _DEFAULT_REDIRECT_RESPONSE.__new__ is object.__new__
+    and _DEFAULT_REDIRECT_RESPONSE.media_type is None
+    and _DEFAULT_REDIRECT_RESPONSE.charset == "utf-8"
+    and isinstance(_DEFAULT_URL_QUOTE, types.FunctionType)
+    and _DEFAULT_URL_QUOTE.__module__ == "urllib.parse"
+    and _DEFAULT_URL_QUOTE.__qualname__ == "quote"
+    and not hasattr(_DEFAULT_URL_QUOTE, "__wrapped__")
+    and _STARLETTE_RESPONSES_NS.get("quote") is _DEFAULT_URL_QUOTE
+    and isinstance(_DEFAULT_RESPONSE_HEADERS, property)
+    and _DEFAULT_REDIRECT_RESPONSE.headers is _DEFAULT_RESPONSE_HEADERS
+    and isinstance(_DEFAULT_RESPONSE_HEADERS_FGET, types.FunctionType)
+    and _DEFAULT_RESPONSE_HEADERS_FGET.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_HEADERS_FGET.__qualname__ == "Response.headers"
+    and not hasattr(_DEFAULT_RESPONSE_HEADERS_FGET, "__wrapped__")
+    and _STARLETTE_RESPONSES_NS.get("MutableHeaders") is _DEFAULT_MUTABLE_HEADERS
+    and _DEFAULT_MUTABLE_HEADERS.__new__ is object.__new__
+    and isinstance(_DEFAULT_MUTABLE_HEADERS_INIT, types.FunctionType)
+    and _DEFAULT_MUTABLE_HEADERS_INIT.__module__ == "starlette.datastructures"
+    and _DEFAULT_MUTABLE_HEADERS_INIT.__qualname__ == "Headers.__init__"
+    and not hasattr(_DEFAULT_MUTABLE_HEADERS_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_MUTABLE_HEADERS_SETITEM, types.FunctionType)
+    and _DEFAULT_MUTABLE_HEADERS_SETITEM.__module__ == "starlette.datastructures"
+    and _DEFAULT_MUTABLE_HEADERS_SETITEM.__qualname__ == "MutableHeaders.__setitem__"
+    and not hasattr(_DEFAULT_MUTABLE_HEADERS_SETITEM, "__wrapped__")
+)
+_DEFAULT_URL_INIT: Any = URL.__init__
+_DEFAULT_URL_STR: Any = URL.__str__
+_STARLETTE_DS_NS: dict[str, Any] = (
+    _DEFAULT_URL_INIT.__globals__
+    if isinstance(_DEFAULT_URL_INIT, types.FunctionType)
+    else {}
+)
+_DEFAULT_PARSE_HOST_HEADER: Any = _STARLETTE_DS_NS.get("parse_host_header")
+_CAN_FAST_URL_SCOPE: bool = (
+    URL.__new__ is object.__new__
+    and isinstance(_DEFAULT_URL_INIT, types.FunctionType)
+    and _DEFAULT_URL_INIT.__module__ == "starlette.datastructures"
+    and _DEFAULT_URL_INIT.__qualname__ == "URL.__init__"
+    and not hasattr(_DEFAULT_URL_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_URL_STR, types.FunctionType)
+    and _DEFAULT_URL_STR.__module__ == "starlette.datastructures"
+    and _DEFAULT_URL_STR.__qualname__ == "URL.__str__"
+    and not hasattr(_DEFAULT_URL_STR, "__wrapped__")
+    and isinstance(_DEFAULT_PARSE_HOST_HEADER, types.FunctionType)
+    and _DEFAULT_PARSE_HOST_HEADER.__module__ == "starlette._utils"
+    and _DEFAULT_PARSE_HOST_HEADER.__qualname__ == "parse_host_header"
+    and not hasattr(_DEFAULT_PARSE_HOST_HEADER, "__wrapped__")
+    and _STARLETTE_DS_NS.get("SplitResult") is SplitResult
+    and str(
+        URL(
+            scope={
+                "type": "http",
+                "scheme": "http",
+                "path": "/a?b#c\\d",
+                "query_string": b"",
+                "headers": [],
+                "server": ("testserver", 80),
+            }
+        )
+    )
+    == "http://testserver/a?b#c\\d"
+)
+
+
+def _can_fast_inline_redirect_live() -> bool:
+    return (
+        _CAN_FAST_REDIRECT_RESPONSE
+        and RedirectResponse is _DEFAULT_REDIRECT_RESPONSE
+        and _DEFAULT_REDIRECT_RESPONSE.__new__ is object.__new__
+        and _DEFAULT_REDIRECT_RESPONSE.__init__ is _DEFAULT_REDIRECT_RESPONSE_INIT
+        and Response.__init__ is _DEFAULT_RESPONSE_INIT
+        and _DEFAULT_REDIRECT_RESPONSE.render is _DEFAULT_STARLETTE_RESPONSE_RENDER
+        and _DEFAULT_REDIRECT_RESPONSE.init_headers
+        is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+        and _DEFAULT_REDIRECT_RESPONSE.__call__ is _DEFAULT_STARLETTE_RESPONSE_CALL
+        and _DEFAULT_REDIRECT_RESPONSE.media_type is None
+        and _DEFAULT_REDIRECT_RESPONSE.charset == "utf-8"
+        and _DEFAULT_REDIRECT_RESPONSE.headers is _DEFAULT_RESPONSE_HEADERS
+        and _STARLETTE_RESPONSES_NS.get("quote") is _DEFAULT_URL_QUOTE
+        and _STARLETTE_RESPONSES_NS.get("MutableHeaders") is _DEFAULT_MUTABLE_HEADERS
+        and _DEFAULT_MUTABLE_HEADERS.__new__ is object.__new__
+        and _DEFAULT_MUTABLE_HEADERS.__init__ is _DEFAULT_MUTABLE_HEADERS_INIT
+        and _DEFAULT_MUTABLE_HEADERS.__setitem__ is _DEFAULT_MUTABLE_HEADERS_SETITEM
+    )
+
+
+def _quote_redirect_location_bytes(url: str) -> bytes:
+    if _REDIRECT_URL_UNSAFE_RE.search(url) is None:
+        return url.encode("latin-1")
+    quoted: str = _DEFAULT_URL_QUOTE(url, safe=":/%#?=@[]!$&'()*+,;")
+    return quoted.encode("latin-1")
+
+
+def _try_build_fast_redirect_url_bytes(
+    scope: Scope,
+    redirect_path: Any,
+) -> bytes | None:
+    if not (
+        _CAN_FAST_URL_SCOPE
+        and URL is _DEFAULT_URL
+        and _DEFAULT_URL.__new__ is object.__new__
+        and _DEFAULT_URL.__init__ is _DEFAULT_URL_INIT
+        and _DEFAULT_URL.__str__ is _DEFAULT_URL_STR
+        and _STARLETTE_DS_NS.get("parse_host_header") is _DEFAULT_PARSE_HOST_HEADER
+        and _STARLETTE_DS_NS.get("SplitResult") is SplitResult
+        and _can_fast_inline_redirect_live()
+    ):
+        return None
+    if type(scope) is not dict or type(redirect_path) is not str:
+        return None
+    raw_headers = scope.get("headers")
+    if type(raw_headers) is not list and type(raw_headers) is not tuple:
+        return None
+    scheme = scope.get("scheme", "http")
+    if scheme != "http" and scheme != "https" and scheme != "ws" and scheme != "wss":
+        return None
+    query_string = scope.get("query_string", b"")
+    if type(query_string) is not bytes:
+        return None
+    host_header: str | None = None
+    for item in raw_headers:
+        if not isinstance(item, tuple) or len(item) != 2:
+            return None
+        key, value = item
+        if key == b"host":
+            if type(value) is not bytes:
+                return None
+            host_header = value.decode("latin-1")
+            break
+    netloc: str | None = None
+    if host_header is not None and callable(_DEFAULT_PARSE_HOST_HEADER):
+        parsed_host = _DEFAULT_PARSE_HOST_HEADER(host_header)
+        if parsed_host is not None and parsed_host.is_valid_port:
+            netloc = parsed_host.authority
+    if netloc is None:
+        server = scope.get("server")
+        if server is not None:
+            if not isinstance(server, tuple) or len(server) != 2:
+                return None
+            host, port = server
+            if type(host) is not str:
+                return None
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            default_port = 80 if (scheme == "http" or scheme == "ws") else 443
+            netloc = host if port == default_port else f"{host}:{port}"
+    query = query_string.decode()
+    if netloc is not None:
+        if redirect_path.startswith("/") and not redirect_path.startswith("//"):
+            url = (
+                f"{scheme}://{netloc}{redirect_path}?{query}"
+                if query
+                else f"{scheme}://{netloc}{redirect_path}"
+            )
+        else:
+            url = SplitResult(
+                scheme=scheme,
+                netloc=netloc,
+                path=redirect_path,
+                query=query,
+                fragment="",
+            ).geturl()
+    else:
+        url = f"{redirect_path}?{query}" if query else redirect_path
+    return _quote_redirect_location_bytes(url)
+
+
 _DEFAULT_STREAMING_RESPONSE = StreamingResponse
 _DEFAULT_EVENT_SOURCE_RESPONSE = EventSourceResponse
 _DEFAULT_STREAMING_RESPONSE_INIT: Any = StreamingResponse.__init__
@@ -3526,6 +3714,7 @@ def request_response(
                                         or resp_type is _DEFAULT_JSON_RESPONSE
                                         or resp_type is _DEFAULT_PLAIN_TEXT_RESPONSE
                                         or resp_type is _DEFAULT_HTML_RESPONSE
+                                        or resp_type is _DEFAULT_REDIRECT_RESPONSE
                                     )
                                     and resp_type.__call__
                                     is _DEFAULT_STARLETTE_RESPONSE_CALL
@@ -9582,6 +9771,16 @@ class _FusedAPIRouteApp:
                 inline_alt_mode = (
                     3 if actual_response_class is _DEFAULT_PLAIN_TEXT_RESPONSE else 4
                 )
+            elif actual_response_class is _DEFAULT_REDIRECT_RESPONSE and (
+                default_status_code is None
+                or (
+                    isinstance(default_status_code, int)
+                    and not isinstance(default_status_code, bool)
+                    and default_status_code >= 200
+                    and default_status_code not in (204, 304)
+                )
+            ):
+                inline_alt_mode = 5
         self._inline_alt_mode = inline_alt_mode
         self.is_streaming_endpoint = (
             self.is_sse_stream or is_json_stream or self.is_async_gen or self.is_gen
@@ -13493,6 +13692,10 @@ class _FusedAPIRouteApp:
                                                 and _DEFAULT_HTML_RESPONSE.charset
                                                 == "utf-8"
                                             )
+                                            or (
+                                                self._inline_alt_mode == 5
+                                                and _can_fast_inline_redirect_live()
+                                            )
                                         ):
                                             response_field = self.response_field
                                             fast_bytes = None
@@ -13502,7 +13705,13 @@ class _FusedAPIRouteApp:
                                                     is _DEFAULT_JSONABLE_ENCODER
                                                     and type(raw_response) is str
                                                 ):
-                                                    fast_bytes = raw_response.encode()
+                                                    fast_bytes = (
+                                                        _quote_redirect_location_bytes(
+                                                            raw_response
+                                                        )
+                                                        if self._inline_alt_mode == 5
+                                                        else raw_response.encode()
+                                                    )
                                             elif (
                                                 self.default_stream_ser_flags
                                                 and _CAN_FAST_PLAIN_MODEL_FIELD_SERIALIZE
@@ -13566,8 +13775,17 @@ class _FusedAPIRouteApp:
                                                         by_alias=True,
                                                     )
                                                 )
-                                                if type(validated_resp) is str:
-                                                    fast_bytes = validated_resp.encode()
+                                                if type(validated_resp) is str and (
+                                                    self._inline_alt_mode != 5
+                                                    or _can_fast_inline_redirect_live()
+                                                ):
+                                                    fast_bytes = (
+                                                        _quote_redirect_location_bytes(
+                                                            validated_resp
+                                                        )
+                                                        if self._inline_alt_mode == 5
+                                                        else validated_resp.encode()
+                                                    )
                                                 elif (
                                                     self.default_status_code is not None
                                                 ):
@@ -13585,31 +13803,46 @@ class _FusedAPIRouteApp:
                                                     )
                                             if fast_bytes is not None:
                                                 has_fast_inline = True
-                                                fast_inline_status = (
-                                                    self.default_status_code
-                                                    if self.default_status_code
-                                                    is not None
-                                                    else 200
-                                                )
-                                                n_fb = len(fast_bytes)
-                                                fast_inline_headers = [
-                                                    (
-                                                        b"content-length",
-                                                        _CONTENT_LENGTH_BYTES[n_fb]
-                                                        if n_fb < 4096
-                                                        else str(n_fb).encode(
-                                                            "latin-1"
+                                                if self._inline_alt_mode == 5:
+                                                    fast_inline_status = (
+                                                        self.default_status_code
+                                                        if self.default_status_code
+                                                        is not None
+                                                        else 307
+                                                    )
+                                                    fast_inline_headers = [
+                                                        (b"content-length", b"0"),
+                                                        (b"location", fast_bytes),
+                                                    ]
+                                                    fast_inline_body = b""
+                                                    fast_inline_bg = solved_bg
+                                                else:
+                                                    fast_inline_status = (
+                                                        self.default_status_code
+                                                        if self.default_status_code
+                                                        is not None
+                                                        else 200
+                                                    )
+                                                    n_fb = len(fast_bytes)
+                                                    fast_inline_headers = [
+                                                        (
+                                                            b"content-length",
+                                                            _CONTENT_LENGTH_BYTES[n_fb]
+                                                            if n_fb < 4096
+                                                            else str(n_fb).encode(
+                                                                "latin-1"
+                                                            ),
                                                         ),
-                                                    ),
-                                                    (
-                                                        b"content-type",
-                                                        b"text/plain; charset=utf-8"
-                                                        if self._inline_alt_mode == 3
-                                                        else b"text/html; charset=utf-8",
-                                                    ),
-                                                ]
-                                                fast_inline_body = fast_bytes
-                                                fast_inline_bg = solved_bg
+                                                        (
+                                                            b"content-type",
+                                                            b"text/plain; charset=utf-8"
+                                                            if self._inline_alt_mode
+                                                            == 3
+                                                            else b"text/html; charset=utf-8",
+                                                        ),
+                                                    ]
+                                                    fast_inline_body = fast_bytes
+                                                    fast_inline_bg = solved_bg
                                         if (
                                             not has_fast_inline
                                             and response is _SCOPE_MISSING
@@ -13749,6 +13982,7 @@ class _FusedAPIRouteApp:
                                     or resp_type is _DEFAULT_JSON_RESPONSE
                                     or resp_type is _DEFAULT_PLAIN_TEXT_RESPONSE
                                     or resp_type is _DEFAULT_HTML_RESPONSE
+                                    or resp_type is _DEFAULT_REDIRECT_RESPONSE
                                 )
                                 and resp_type.__call__
                                 is _DEFAULT_STARLETTE_RESPONSE_CALL
@@ -20154,6 +20388,32 @@ class APIRouter(routing.Router):
 
                     if use_indexed_redirect:
                         if redirect_matched:
+                            fast_loc = _try_build_fast_redirect_url_bytes(
+                                redirect_scope if redirect_scope is not None else scope,
+                                redirect_scope.get("path")
+                                if redirect_scope is not None
+                                else redirect_scope_path,
+                            )
+                            if fast_loc is not None:
+                                if started_box is not None and tracked_send is send:
+                                    started_box[0] = True
+                                await tracked_send(
+                                    {
+                                        "type": "http.response.start",
+                                        "status": 307,
+                                        "headers": [
+                                            (b"content-length", b"0"),
+                                            (b"location", fast_loc),
+                                        ],
+                                    }
+                                )
+                                await tracked_send(
+                                    {
+                                        "type": "http.response.body",
+                                        "body": b"",
+                                    }
+                                )
+                                return
                             if redirect_scope is None:
                                 redirect_scope = dict(scope)
                                 redirect_scope["path"] = redirect_scope_path

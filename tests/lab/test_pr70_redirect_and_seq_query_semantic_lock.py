@@ -1,16 +1,24 @@
 import asyncio
+import cProfile
+import gc
 import json
+import pstats
+import subprocess
+import sys
+import tracemalloc
+import weakref
 from typing import Annotated, Any
 from urllib.parse import quote as stdlib_quote
 
 import pytest
 from fastapi import Depends, FastAPI, Query, Request, Response
 from fastapi import routing as routing_mod
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import AfterValidator
 from starlette import datastructures as starlette_ds_mod
 from starlette import responses as starlette_resp_mod
-from starlette.datastructures import URL, QueryParams
+from starlette.datastructures import URL, MutableHeaders, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
@@ -22,7 +30,7 @@ async def _raw_asgi_http(
     headers: list[tuple[bytes, bytes]] | None = None,
     query_string: bytes = b"",
     scheme: str = "http",
-    server: tuple[str, int] | None = ("testserver", 80),
+    server: tuple[str, int | None] | None = ("testserver", 80),
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
     scope: Scope = {
         "type": "http",
@@ -502,3 +510,390 @@ def test_pr70_sequence_query_params_semantic_parity_and_monkeypatches(
         )
         assert st == 200 and json.loads(b) == {"tag": ["m1", "m2"]}
     assert gl_hits == 1
+
+
+def test_pr70_redirect_structural_cprofile_provenance_leak_and_dynamic_app_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Zero cellvars & tight locals on hot functions
+    routing_any: Any = routing_mod
+    hot_fns = [
+        routing_any._quote_redirect_location_bytes,
+        routing_any._try_build_fast_redirect_url_bytes,
+        routing_any._FusedAPIRouteApp._call_from_fastapi,
+        routing_any.APIRouter._app_after_direct_miss,
+    ]
+    for fn in hot_fns:
+        assert fn.__code__.co_cellvars == (), f"{fn} unexpectedly has cellvars"
+    assert routing_any._FusedAPIRouteApp._call_from_fastapi.__code__.co_nlocals <= 100
+
+    # 2. CORSMiddleware isolation & MutableHeaders.__setitem__ monkeypatch fallback
+    cors_app = FastAPI()
+    cors_app.add_middleware(
+        CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+    )
+
+    @cors_app.get("/go", response_class=RedirectResponse)
+    async def cors_go() -> str:
+        return "/dest"
+
+    @cors_app.get("/slash/")
+    async def cors_slash() -> dict[str, bool]:
+        return {"ok": True}
+
+    for i in range(4):
+        hdrs_in = [(b"origin", b"https://example.com")] if i % 2 == 0 else []
+        st_g, h_g, b_g = asyncio.run(_raw_asgi_http(cors_app, "/go", headers=hdrs_in))
+        assert st_g == 307 and b_g == b""
+        assert (b"access-control-allow-origin" in dict(h_g)) == (i % 2 == 0)
+
+        st_s, h_s, b_s = asyncio.run(
+            _raw_asgi_http(cors_app, "/slash", headers=hdrs_in)
+        )
+        assert st_s == 307 and b_s == b""
+        assert (b"access-control-allow-origin" in dict(h_s)) == (i % 2 == 0)
+
+    app = FastAPI()
+
+    @app.get("/rc-ann", response_class=RedirectResponse)
+    async def rc_ann() -> str:
+        return "/target/path?a=1&b=2"
+
+    @app.get("/rc-unann", response_class=RedirectResponse, response_model=None)
+    async def rc_unann() -> Any:
+        return "/target/plain"
+
+    @app.get("/rc-unicode", response_class=RedirectResponse, status_code=302)
+    async def rc_unicode() -> str:
+        return "https://example.com/a b/中文"
+
+    @app.get("/ret-direct")
+    async def ret_direct() -> RedirectResponse:
+        return RedirectResponse("/direct", status_code=302)
+
+    @app.get("/slash-target/")
+    async def slash_target() -> dict[str, bool]:
+        return {"ok": True}
+
+    # MutableHeaders.__setitem__ monkeypatch falls back cleanly
+    mh_hits = 0
+    orig_mh_set = MutableHeaders.__setitem__
+
+    def spy_mh_set(self: MutableHeaders, key: str, value: str) -> None:
+        nonlocal mh_hits
+        mh_hits += 1
+        orig_mh_set(self, key, value)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(MutableHeaders, "__setitem__", spy_mh_set)
+        assert asyncio.run(_raw_asgi_http(app, "/rc-ann"))[0] == 307
+        assert asyncio.run(_raw_asgi_http(app, "/slash-target"))[0] == 307
+    assert mh_hits == 2
+
+    # Pre-import wrap probe on RedirectResponse.__init__ and URL.__init__
+    probe_script = "\n".join(
+        [
+            "import asyncio",
+            "from starlette.datastructures import URL",
+            "from starlette.responses import RedirectResponse",
+            "hits = {'rr': 0, 'url': 0}",
+            "orig_rr = RedirectResponse.__init__",
+            "def wrap_rr(self, *a, **kw):",
+            "    hits['rr'] += 1",
+            "    return orig_rr(self, *a, **kw)",
+            "RedirectResponse.__init__ = wrap_rr",
+            "orig_url = URL.__init__",
+            "def wrap_url(self, *a, **kw):",
+            "    hits['url'] += 1",
+            "    return orig_url(self, *a, **kw)",
+            "URL.__init__ = wrap_url",
+            "from fastapi import FastAPI",
+            "app = FastAPI()",
+            "@app.get('/go', response_class=RedirectResponse)",
+            "async def go() -> str: return '/dst'",
+            "@app.get('/sl/')",
+            "async def sl(): return {'ok': 1}",
+            "async def call(path):",
+            "    sc = {'type':'http','asgi':{'version':'3.0'},'http_version':'1.1','method':'GET','scheme':'http','path':path,'raw_path':path.encode(),'query_string':b'','root_path':'','headers':[],'client':('127.0.0.1',1),'server':('test',80)}",
+            "    st = 0",
+            "    async def recv(): return {'type':'http.request','body':b'','more_body':False}",
+            "    async def send(m):",
+            "        nonlocal st",
+            "        if m['type'] == 'http.response.start': st = m['status']",
+            "    await app(sc, recv, send)",
+            "    return st",
+            "async def main():",
+            "    assert await call('/go') == 307",
+            "    assert await call('/sl') == 307",
+            "    assert hits['rr'] >= 2, hits",
+            "    assert hits['url'] >= 1, hits",
+            "asyncio.run(main())",
+        ]
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Pre-import wrap probe failed:\n{res.stderr}"
+
+    # 3. cProfile confirms 0 slow RedirectResponse/URL/Response.__call__/AsyncExitStack calls
+    async def _hit_inline_redirects() -> None:
+        assert (await _raw_asgi_http(app, "/rc-ann"))[0] == 307
+        assert (await _raw_asgi_http(app, "/rc-unann"))[0] == 307
+        assert (await _raw_asgi_http(app, "/rc-unicode"))[0] == 302
+        assert (
+            await _raw_asgi_http(
+                app,
+                "/slash-target",
+                query_string=b"a=1",
+                headers=[(b"host", b"example.com")],
+            )
+        )[0] == 307
+
+    async def _profile_redirects() -> dict[tuple[str, int, str], Any]:
+        for _ in range(5):
+            await _hit_inline_redirects()
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(30):
+            await _hit_inline_redirects()
+        pr.disable()
+        st: Any = pstats.Stats(pr)
+        stats_map: dict[tuple[str, int, str], Any] = st.stats
+        return stats_map
+
+    stats = asyncio.run(_profile_redirects())
+    for (filename, _lineno, funcname), (cc, _nc, _tt, _ct, _callers) in stats.items():
+        norm = filename.replace("\\", "/")
+        if funcname in ("__init__", "__call__", "init_headers", "render") and (
+            norm.endswith("starlette/responses.py") or norm.endswith("contextlib.py")
+        ):
+            raise AssertionError(
+                f"Slow {funcname} in {filename} called {cc} times on inline redirect path"
+            )
+        if funcname == "__init__" and norm.endswith("starlette/datastructures.py"):
+            raise AssertionError(
+                f"Slow URL/Headers.__init__ in {filename} called {cc} times"
+            )
+
+    # Also verify return RedirectResponse skips Response.__call__ and AsyncExitStack.__init__
+    async def _profile_ret_direct() -> dict[tuple[str, int, str], Any]:
+        for _ in range(5):
+            assert (await _raw_asgi_http(app, "/ret-direct"))[0] == 302
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(30):
+            assert (await _raw_asgi_http(app, "/ret-direct"))[0] == 302
+        pr.disable()
+        st: Any = pstats.Stats(pr)
+        stats_map: dict[tuple[str, int, str], Any] = st.stats
+        return stats_map
+
+    ret_stats = asyncio.run(_profile_ret_direct())
+    for (filename, _lineno, funcname), (
+        cc,
+        _nc,
+        _tt,
+        _ct,
+        _callers,
+    ) in ret_stats.items():
+        norm = filename.replace("\\", "/")
+        if funcname == "__call__" and norm.endswith("starlette/responses.py"):
+            raise AssertionError(f"Response.__call__ called {cc} times on ret-direct")
+        if funcname == "__init__" and norm.endswith("contextlib.py"):
+            raise AssertionError(
+                f"AsyncExitStack.__init__ called {cc} times on ret-direct"
+            )
+
+    # 4. Steady-state gc.disable() zero-leak verification across 1,000 redirect requests
+    async def _check_leak() -> int:
+        for _ in range(20):
+            await _hit_inline_redirects()
+            await _raw_asgi_http(app, "/ret-direct")
+        gc.collect()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            for _ in range(100):
+                await _hit_inline_redirects()
+                await _raw_asgi_http(app, "/ret-direct")
+            snap1 = tracemalloc.take_snapshot()
+            for _ in range(200):
+                await _hit_inline_redirects()
+                await _raw_asgi_http(app, "/ret-direct")
+            snap2 = tracemalloc.take_snapshot()
+        finally:
+            tracemalloc.stop()
+            gc.enable()
+            gc.collect()
+        diff = snap2.compare_to(snap1, "filename")
+        return sum(
+            d.size_diff
+            for d in diff
+            if "fastapi" in str(d.traceback).lower() and d.size_diff > 0
+        )
+
+    assert asyncio.run(_check_leak()) == 0
+
+    # 5. Dynamic ephemeral App GC test (0/20 retained)
+    refs: list[weakref.ref[FastAPI]] = []
+
+    def _run_one_ephemeral() -> None:
+        ep_app = FastAPI()
+
+        @ep_app.get("/go", response_class=RedirectResponse)
+        async def _ep_go() -> str:
+            return "/dst"
+
+        @ep_app.get("/ret")
+        async def _ep_ret() -> RedirectResponse:
+            return RedirectResponse("/dst2", status_code=302)
+
+        @ep_app.get("/sl/")
+        async def _ep_sl() -> dict[str, bool]:
+            return {"ok": True}
+
+        assert asyncio.run(_raw_asgi_http(ep_app, "/go"))[0] == 307
+        assert asyncio.run(_raw_asgi_http(ep_app, "/ret"))[0] == 302
+        assert asyncio.run(_raw_asgi_http(ep_app, "/sl"))[0] == 307
+        refs.append(weakref.ref(ep_app))
+
+    for _ in range(20):
+        _run_one_ephemeral()
+    gc.collect()
+    alive = sum(1 for r in refs if r() is not None)
+    assert alive == 0, (
+        f"{alive}/20 ephemeral FastAPI apps leaked after redirect requests"
+    )
+
+
+def test_pr70_gate2_headers_override_mutating_match_validator_toctou_and_url_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.routing import BaseRoute, Match
+
+    # 1. Parity against Starlette RedirectResponse(url=str(URL(scope=...))) for ?, #, \, //double, server=("unix", None)
+    app = FastAPI()
+
+    @app.get("/items/{item}/")
+    async def read_item(item: str) -> dict[str, str]:
+        return {"item": item}
+
+    @app.get("//double/")
+    async def double_slash() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/rc", response_class=RedirectResponse)
+    async def rc() -> str:
+        return "/to-rc"
+
+    for p, srv in [
+        ("/items/a?b", ("testserver", 80)),
+        ("/items/a?b", None),
+        ("/items/a#b", ("testserver", 80)),
+        ("/items/a#b", None),
+        ("/items/a\\b", ("testserver", 80)),
+        ("/items/a\\b", None),
+        ("//double", ("testserver", 80)),
+        ("//double", None),
+        ("/items/plain", ("unix", None)),
+    ]:
+        st, hdrs, body = asyncio.run(_raw_asgi_http(app, p, server=srv))
+        assert st == 307 and body == b"", (p, srv)
+        ref_scope: Scope = {
+            "type": "http",
+            "scheme": "http",
+            "path": p + "/",
+            "query_string": b"",
+            "headers": [],
+        }
+        if srv is not None:
+            ref_scope["server"] = srv
+        ref = RedirectResponse(url=str(URL(scope=ref_scope)))
+        assert hdrs == list(ref.raw_headers), (p, srv, hdrs, ref.raw_headers)
+
+    # 2. Finding 2: Both Response.headers and RedirectResponse.headers monkeypatches observed
+    orig_resp_hdrs: Any = Response.headers
+    assert orig_resp_hdrs.fget is not None
+    orig_fget: Any = orig_resp_hdrs.fget
+
+    resp_hdr_hits = 0
+
+    def spy_resp_hdrs(self: Response) -> Any:
+        nonlocal resp_hdr_hits
+        resp_hdr_hits += 1
+        return orig_fget(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Response, "headers", property(spy_resp_hdrs))
+        assert asyncio.run(_raw_asgi_http(app, "/rc"))[0] == 307
+        assert asyncio.run(_raw_asgi_http(app, "/items/x"))[0] == 307
+    assert resp_hdr_hits == 2
+
+    rr_hdr_hits = 0
+
+    def spy_rr_hdrs(self: Response) -> Any:
+        nonlocal rr_hdr_hits
+        rr_hdr_hits += 1
+        return orig_fget(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(RedirectResponse, "headers", property(spy_rr_hdrs))
+        assert asyncio.run(_raw_asgi_http(app, "/rc"))[0] == 307
+        assert asyncio.run(_raw_asgi_http(app, "/items/x"))[0] == 307
+    assert rr_hdr_hits == 2
+
+    # 3. Finding 3: Custom route.matches(redirect_scope) mutating redirect_scope must be honored
+    class _MutatingRoute(BaseRoute):
+        def matches(self, scope: Scope) -> tuple[Match, Scope]:
+            if scope["type"] == "http" and scope["path"] == "/custom-slash/":
+                scope["path"] = "/mutated-by-match/"
+                scope["query_string"] = b"from=match"
+                return Match.FULL, {}
+            return Match.NONE, {}
+
+        async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+            return None
+
+    mut_app = FastAPI()
+    mut_app.router.routes.append(_MutatingRoute())
+    st_m, hdrs_m, b_m = asyncio.run(_raw_asgi_http(mut_app, "/custom-slash"))
+    assert st_m == 307 and b_m == b""
+    assert (
+        dict(hdrs_m).get(b"location")
+        == b"http://testserver/mutated-by-match/?from=match"
+    )
+
+    # 4. Finding 4: AfterValidator mutating starlette.responses.quote mid-validation must be honored
+    adv_app = FastAPI()
+    adv_val_calls = 0
+    adv_quote_hits = 0
+    sr_any: Any = starlette_resp_mod
+    orig_sr_quote = sr_any.quote
+
+    def _mutating_validator(v: str) -> str:
+        nonlocal adv_val_calls
+        adv_val_calls += 1
+
+        def _spy_q(s: str, *args: Any, **kwargs: Any) -> str:
+            nonlocal adv_quote_hits
+            adv_quote_hits += 1
+            return str(orig_sr_quote(s, *args, **kwargs))
+
+        monkeypatch.setattr(starlette_resp_mod, "quote", _spy_q)
+        return v
+
+    @adv_app.get("/adv-redir", response_class=RedirectResponse)
+    async def adv_redir() -> Annotated[str, AfterValidator(_mutating_validator)]:
+        return "/target-adv"
+
+    try:
+        st_a, hdrs_a, b_a = asyncio.run(_raw_asgi_http(adv_app, "/adv-redir"))
+        assert st_a == 307 and b_a == b""
+        assert dict(hdrs_a).get(b"location") == b"/target-adv"
+        assert adv_val_calls == 1
+        assert adv_quote_hits == 1
+    finally:
+        monkeypatch.setattr(starlette_resp_mod, "quote", orig_sr_quote)
