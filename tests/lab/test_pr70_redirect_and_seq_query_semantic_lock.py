@@ -1,0 +1,504 @@
+import asyncio
+import json
+from typing import Annotated, Any
+from urllib.parse import quote as stdlib_quote
+
+import pytest
+from fastapi import Depends, FastAPI, Query, Request, Response
+from fastapi import routing as routing_mod
+from fastapi.responses import RedirectResponse
+from pydantic import AfterValidator
+from starlette import datastructures as starlette_ds_mod
+from starlette import responses as starlette_resp_mod
+from starlette.datastructures import URL, QueryParams
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+
+async def _raw_asgi_http(
+    app: ASGIApp,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: list[tuple[bytes, bytes]] | None = None,
+    query_string: bytes = b"",
+    scheme: str = "http",
+    server: tuple[str, int] | None = ("testserver", 80),
+) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": scheme,
+        "path": path,
+        "raw_path": path.encode("latin-1"),
+        "query_string": query_string,
+        "root_path": "",
+        "headers": list(headers or []),
+        "client": ("127.0.0.1", 12345),
+    }
+    if server is not None:
+        scope["server"] = server
+    status = 0
+    resp_headers: list[tuple[bytes, bytes]] = []
+    chunks: list[bytes] = []
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        nonlocal status, resp_headers
+        if message["type"] == "http.response.start":
+            status = int(message["status"])
+            resp_headers = list(message["headers"])
+        elif message["type"] == "http.response.body":
+            chunks.append(bytes(message.get("body", b"")))
+
+    await app(scope, receive, send)
+    return status, resp_headers, b"".join(chunks)
+
+
+def test_pr70_redirect_response_exact_wire_parity_and_edge_cases() -> None:
+    app = FastAPI()
+
+    @app.get("/rc-default", response_class=RedirectResponse)
+    async def rc_default() -> str:
+        return "/target/path?a=1&b=2#sec"
+
+    @app.get("/rc-302", response_class=RedirectResponse, status_code=302)
+    async def rc_302() -> str:
+        return "https://example.com/hello world/中文?q=a b"
+
+    @app.get("/rc-unann", response_class=RedirectResponse, response_model=None)
+    async def rc_unann() -> Any:
+        return "/unann/path"
+
+    @app.get("/rc-url-obj", response_class=RedirectResponse, response_model=None)
+    async def rc_url_obj() -> Any:
+        return URL("https://example.com/from-url")
+
+    @app.get("/rc-with-dep-resp", response_class=RedirectResponse)
+    async def rc_with_dep_resp(response: Response) -> str:
+        response.headers["X-Dep"] = "yes"
+        return "/with-dep"
+
+    @app.get("/ret-direct")
+    async def ret_direct() -> RedirectResponse:
+        return RedirectResponse("/direct", status_code=301)
+
+    @app.get("/ret-direct-hdrs")
+    async def ret_direct_hdrs() -> RedirectResponse:
+        return RedirectResponse(
+            "/direct-hdr", status_code=303, headers={"X-Custom": "1"}
+        )
+
+    @app.get("/slash-only/")
+    async def slash_only() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/no-slash")
+    async def no_slash() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/unicode-slash/café/")
+    async def unicode_slash() -> dict[str, bool]:
+        return {"ok": True}
+
+    # 1. response_class=RedirectResponse exact wire parity
+    for path, ref in [
+        ("/rc-default", RedirectResponse("/target/path?a=1&b=2#sec")),
+        (
+            "/rc-302",
+            RedirectResponse(
+                "https://example.com/hello world/中文?q=a b", status_code=302
+            ),
+        ),
+        ("/rc-unann", RedirectResponse("/unann/path")),
+        (
+            "/rc-url-obj",
+            RedirectResponse(str({"_url": "https://example.com/from-url"})),
+        ),
+        ("/ret-direct", RedirectResponse("/direct", status_code=301)),
+        (
+            "/ret-direct-hdrs",
+            RedirectResponse("/direct-hdr", status_code=303, headers={"X-Custom": "1"}),
+        ),
+    ]:
+        st, hdrs, body = asyncio.run(_raw_asgi_http(app, path))
+        assert st == ref.status_code, path
+        assert hdrs == list(ref.raw_headers), (path, hdrs, ref.raw_headers)
+        assert body == bytes(ref.body), path
+
+    # 2. dep_response header preservation
+    st_dep, hdrs_dep, body_dep = asyncio.run(_raw_asgi_http(app, "/rc-with-dep-resp"))
+    assert st_dep == 307
+    assert body_dep == b""
+    assert dict(hdrs_dep).get(b"location") == b"/with-dep"
+    assert dict(hdrs_dep).get(b"x-dep") == b"yes"
+
+    # 3. redirect_slashes=True exact wire parity across host/server/port/IPv6/query/no-server
+    slash_cases: list[dict[str, Any]] = [
+        {"path": "/slash-only"},
+        {"path": "/slash-only", "query_string": b"a=1&b=hello%20world"},
+        {"path": "/no-slash/"},
+        {
+            "path": "/slash-only",
+            "headers": [(b"host", b"api.example.com:8443")],
+            "scheme": "https",
+        },
+        {
+            "path": "/slash-only",
+            "server": ("testserver", 8080),
+        },
+        {
+            "path": "/slash-only",
+            "server": ("::1", 8000),
+        },
+        {
+            "path": "/slash-only",
+            "server": ("::1", 443),
+            "scheme": "https",
+        },
+        {
+            "path": "/slash-only",
+            "server": None,
+            "query_string": b"k=v",
+        },
+        {
+            "path": "/slash-only",
+            "headers": [(b"host", b"bad host:invalid")],
+            "server": ("fallback.local", 80),
+        },
+        {
+            "path": "/unicode-slash/café",
+        },
+    ]
+    for kwargs in slash_cases:
+        st, hdrs, body = asyncio.run(_raw_asgi_http(app, **kwargs))
+        assert st == 307, kwargs
+        assert body == b""
+        assert [k for k, _ in hdrs] == [b"content-length", b"location"]
+        assert hdrs[0] == (b"content-length", b"0")
+        # Compare directly against Starlette's URL + RedirectResponse
+        path_arg = kwargs["path"]
+        redir_path = path_arg.rstrip("/") if path_arg.endswith("/") else path_arg + "/"
+        ref_scope: Scope = {
+            "type": "http",
+            "scheme": kwargs.get("scheme", "http"),
+            "path": redir_path,
+            "query_string": kwargs.get("query_string", b""),
+            "headers": list(kwargs.get("headers", [])),
+        }
+        if kwargs.get("server", ("testserver", 80)) is not None:
+            ref_scope["server"] = kwargs.get("server", ("testserver", 80))
+        ref_resp = RedirectResponse(url=str(URL(scope=ref_scope)))
+        assert hdrs == list(ref_resp.raw_headers), (kwargs, hdrs, ref_resp.raw_headers)
+
+
+def test_pr70_redirect_monkeypatch_fallback_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+
+    @app.get("/rc", response_class=RedirectResponse)
+    async def rc() -> str:
+        return "/to-rc"
+
+    @app.get("/ret")
+    async def ret() -> RedirectResponse:
+        return RedirectResponse("/to-ret", status_code=302)
+
+    @app.get("/slash/")
+    async def slash() -> dict[str, bool]:
+        return {"ok": True}
+
+    # Warm routes
+    assert asyncio.run(_raw_asgi_http(app, "/rc"))[0] == 307
+    assert asyncio.run(_raw_asgi_http(app, "/ret"))[0] == 302
+    assert asyncio.run(_raw_asgi_http(app, "/slash"))[0] == 307
+
+    # 1. Response.__call__
+    call_hits = 0
+    orig_call = Response.__call__
+
+    async def spy_call(
+        self: Response, scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        nonlocal call_hits
+        call_hits += 1
+        await orig_call(self, scope, receive, send)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Response, "__call__", spy_call)
+        assert asyncio.run(_raw_asgi_http(app, "/rc"))[0] == 307
+        assert asyncio.run(_raw_asgi_http(app, "/ret"))[0] == 302
+        assert asyncio.run(_raw_asgi_http(app, "/slash"))[0] == 307
+    assert call_hits == 3
+
+    # 2. RedirectResponse.__init__
+    init_hits = 0
+    orig_init = RedirectResponse.__init__
+
+    def spy_init(self: RedirectResponse, *args: Any, **kwargs: Any) -> None:
+        nonlocal init_hits
+        init_hits += 1
+        orig_init(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(RedirectResponse, "__init__", spy_init)
+        assert asyncio.run(_raw_asgi_http(app, "/rc"))[0] == 307
+        assert asyncio.run(_raw_asgi_http(app, "/slash"))[0] == 307
+    assert init_hits == 2
+
+    # 3. starlette.responses.quote
+    quote_hits = 0
+
+    def spy_quote(string: str, *args: Any, **kwargs: Any) -> str:
+        nonlocal quote_hits
+        quote_hits += 1
+        return stdlib_quote(string, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(starlette_resp_mod, "quote", spy_quote)
+        assert asyncio.run(_raw_asgi_http(app, "/rc"))[0] == 307
+        assert asyncio.run(_raw_asgi_http(app, "/slash"))[0] == 307
+    assert quote_hits == 2
+
+    # 4. routing_mod.URL & starlette.datastructures.parse_host_header
+    url_hits = 0
+    orig_url_init = URL.__init__
+
+    def spy_url_init(self: URL, *args: Any, **kwargs: Any) -> None:
+        nonlocal url_hits
+        url_hits += 1
+        orig_url_init(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(URL, "__init__", spy_url_init)
+        assert asyncio.run(_raw_asgi_http(app, "/slash"))[0] == 307
+    assert url_hits == 1
+
+    phh_hits = 0
+    ds_any: Any = starlette_ds_mod
+    orig_phh = ds_any.parse_host_header
+
+    def spy_phh(h: str | None) -> Any:
+        nonlocal phh_hits
+        phh_hits += 1
+        return orig_phh(h)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(starlette_ds_mod, "parse_host_header", spy_phh)
+        assert (
+            asyncio.run(
+                _raw_asgi_http(app, "/slash", headers=[(b"host", b"example.com")])
+            )[0]
+            == 307
+        )
+    assert phh_hits == 1
+
+    # 5. routing_mod.RedirectResponse replaced
+    rr_hits = 0
+
+    class _SpyRR(RedirectResponse):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal rr_hits
+            rr_hits += 1
+            super().__init__(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(routing_mod, "RedirectResponse", _SpyRR)
+        assert asyncio.run(_raw_asgi_http(app, "/slash"))[0] == 307
+    assert rr_hits == 1
+
+
+def test_pr70_sequence_query_params_semantic_parity_and_monkeypatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+    validator_calls: list[list[str]] = []
+
+    def _upper_tags(v: list[str]) -> list[str]:
+        validator_calls.append(list(v))
+        return [x.upper() for x in v]
+
+    @app.get("/str-req")
+    async def str_req(tag: Annotated[list[str], Query()]) -> dict[str, list[str]]:
+        return {"tag": tag}
+
+    @app.get("/int-mix")
+    async def int_mix(
+        id: Annotated[list[int], Query()],
+        limit: int = 10,
+        q: str | None = None,
+    ) -> dict[str, Any]:
+        return {"id": id, "limit": limit, "q": q}
+
+    @app.get("/opt-none")
+    async def opt_none(
+        tag: Annotated[list[str] | None, Query()] = None,
+    ) -> dict[str, Any]:
+        return {"tag": tag}
+
+    @app.get("/set-and-tuple")
+    async def set_and_tuple(
+        s: Annotated[set[str], Query()],
+        t: Annotated[tuple[int, ...], Query()] = (),
+    ) -> dict[str, Any]:
+        return {"s": sorted(s), "t": list(t)}
+
+    @app.get("/constrained")
+    async def constrained(
+        tag: Annotated[list[str], Query(min_length=2)],
+    ) -> dict[str, list[str]]:
+        return {"tag": tag}
+
+    @app.get("/validated")
+    async def validated(
+        tag: Annotated[list[str], AfterValidator(_upper_tags), Query()],
+    ) -> dict[str, list[str]]:
+        return {"tag": tag}
+
+    @app.get("/mut-default")
+    async def mut_default(
+        tag: list[str] = Query(default=["d"]),
+    ) -> dict[str, list[str]]:
+        tag.append("mutated")
+        return {"tag": tag}
+
+    @app.get("/multi-seq")
+    async def multi_seq(
+        a: Annotated[list[str], Query()],
+        b: Annotated[list[int], Query()],
+        c: Annotated[str, Query(alias="c-key")] = "def",
+    ) -> dict[str, Any]:
+        return {"a": a, "b": b, "c": c}
+
+    async def dep_seq(
+        tag: Annotated[list[str], Query()],
+        request: Request,
+    ) -> tuple[list[str], list[str]]:
+        # S7 parity: request.query_params must reflect exact parsed values
+        return tag, request.query_params.getlist("tag")
+
+    @app.get("/with-dep")
+    async def with_dep(
+        info: Annotated[tuple[list[str], list[str]], Depends(dep_seq)],
+    ) -> dict[str, Any]:
+        return {"tag": info[0], "qp": info[1]}
+
+    @app.get("/aliased")
+    async def aliased(
+        tags: Annotated[list[str], Query(alias="t[]")],
+        items: Annotated[tuple[int, ...], Query()] = (),
+    ) -> dict[str, Any]:
+        return {"tags": tags, "items": list(items)}
+
+    # 1. Plain list[str] required: multi, single, plus, percent-encoded, empty value, missing -> 422
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/str-req", query_string=b"tag=a&tag=b+c&tag=d")
+    )
+    assert st == 200 and json.loads(b) == {"tag": ["a", "b c", "d"]}
+
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/str-req", query_string=b"tag=hello%20world&tag=%E4%B8%AD")
+    )
+    assert st == 200 and json.loads(b) == {"tag": ["hello world", "中"]}
+
+    st, _, b = asyncio.run(_raw_asgi_http(app, "/str-req", query_string=b"tag="))
+    assert st == 200 and json.loads(b) == {"tag": [""]}
+
+    st, _, b = asyncio.run(_raw_asgi_http(app, "/str-req", query_string=b"other=1"))
+    assert st == 422 and json.loads(b)["detail"][0]["loc"] == ["query", "tag"]
+    assert json.loads(b)["detail"][0]["type"] == "missing"
+
+    # 2. Mixed list[int] + scalar query params + 422 multi-error collection
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/int-mix", query_string=b"id=1&id=2&id=3&limit=25&q=hi")
+    )
+    assert st == 200 and json.loads(b) == {"id": [1, 2, 3], "limit": 25, "q": "hi"}
+
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/int-mix", query_string=b"id=1&id=bad&limit=nope")
+    )
+    assert st == 422
+    locs = [e["loc"] for e in json.loads(b)["detail"]]
+    assert ["query", "id", 1] in locs
+    assert ["query", "limit"] in locs
+
+    # 3. Optional list[str] | None = None
+    st, _, b = asyncio.run(_raw_asgi_http(app, "/opt-none", query_string=b""))
+    assert st == 200 and json.loads(b) == {"tag": None}
+    st, _, b = asyncio.run(_raw_asgi_http(app, "/opt-none", query_string=b"other=1"))
+    assert st == 200 and json.loads(b) == {"tag": None}
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/opt-none", query_string=b"tag=x&tag=y")
+    )
+    assert st == 200 and json.loads(b) == {"tag": ["x", "y"]}
+
+    # 4. set[str] and tuple[int, ...]
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/set-and-tuple", query_string=b"s=b&s=a&s=b&t=3&t=4")
+    )
+    assert st == 200 and json.loads(b) == {"s": ["a", "b"], "t": [3, 4]}
+    st, _, b = asyncio.run(_raw_asgi_http(app, "/set-and-tuple", query_string=b"s=z"))
+    assert st == 200 and json.loads(b) == {"s": ["z"], "t": []}
+
+    # 5. Constrained list[str] (min_length=2) must NOT bypass validation
+    st, _, _ = asyncio.run(
+        _raw_asgi_http(app, "/constrained", query_string=b"tag=only1")
+    )
+    assert st == 422
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/constrained", query_string=b"tag=a&tag=b")
+    )
+    assert st == 200 and json.loads(b) == {"tag": ["a", "b"]}
+
+    # 6. AfterValidator runs strictly once
+    validator_calls.clear()
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/validated", query_string=b"tag=a&tag=b")
+    )
+    assert st == 200 and json.loads(b) == {"tag": ["A", "B"]}
+    assert validator_calls == [["a", "b"]]
+
+    # 7. Mutable default list is NEVER aliased across requests
+    st1, _, b1 = asyncio.run(_raw_asgi_http(app, "/mut-default", query_string=b""))
+    st2, _, b2 = asyncio.run(_raw_asgi_http(app, "/mut-default", query_string=b""))
+    assert st1 == 200 and json.loads(b1) == {"tag": ["d", "mutated"]}
+    assert st2 == 200 and json.loads(b2) == {"tag": ["d", "mutated"]}
+
+    # 8. Multiple sequence params + aliased scalar
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/multi-seq", query_string=b"a=x&b=1&a=y&b=2&c-key=ok")
+    )
+    assert st == 200 and json.loads(b) == {"a": ["x", "y"], "b": [1, 2], "c": "ok"}
+
+    # 9. Dependency + Request.query_params S7 parity
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/with-dep", query_string=b"tag=p&tag=q")
+    )
+    assert st == 200 and json.loads(b) == {"tag": ["p", "q"], "qp": ["p", "q"]}
+
+    # 10. Aliased sequence
+    st, _, b = asyncio.run(
+        _raw_asgi_http(app, "/aliased", query_string=b"t[]=1&t[]=2&items=7")
+    )
+    assert st == 200 and json.loads(b) == {"tags": ["1", "2"], "items": [7]}
+
+    # 11. Monkeypatching QueryParams.getlist or Request.query_params falls back cleanly
+    gl_hits = 0
+    orig_gl = QueryParams.getlist
+
+    def spy_gl(self: QueryParams, key: Any) -> list[str]:
+        nonlocal gl_hits
+        gl_hits += 1
+        return orig_gl(self, key)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(QueryParams, "getlist", spy_gl)
+        st, _, b = asyncio.run(
+            _raw_asgi_http(app, "/str-req", query_string=b"tag=m1&tag=m2")
+        )
+        assert st == 200 and json.loads(b) == {"tag": ["m1", "m2"]}
+    assert gl_hits == 1
