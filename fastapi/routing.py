@@ -8521,6 +8521,37 @@ _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES = routing.WebSocketRoute.matches
 _DEFAULT_STARLETTE_WS_ROUTE_HANDLE = routing.WebSocketRoute.handle
 
 
+def _probe_fast_skip_ws_for_http() -> bool:
+    if (
+        routing.WebSocketRoute.__module__ != "starlette.routing"
+        or not isinstance(
+            _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES, types.FunctionType
+        )
+        or _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES.__module__ != "starlette.routing"
+        or _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES.__qualname__
+        != "WebSocketRoute.matches"
+        or hasattr(_DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES, "__wrapped__")
+        or not isinstance(_DEFAULT_API_WEBSOCKET_ROUTE_MATCHES, types.FunctionType)
+        or hasattr(_DEFAULT_API_WEBSOCKET_ROUTE_MATCHES, "__wrapped__")
+    ):
+        return False
+
+    async def _probe_ws_ep(ws: Any) -> None:
+        return None
+
+    try:
+        probe_route = routing.WebSocketRoute("/_probe", _probe_ws_ep)
+        return bool(
+            _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES(probe_route, {"type": "http"})
+            == (Match.NONE, {})
+        )
+    except Exception:
+        return False
+
+
+_CAN_FAST_SKIP_WS_FOR_HTTP: bool = _probe_fast_skip_ws_for_http()
+
+
 _FASTAPI_SCOPE_KEY = "fastapi"
 _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY = "effective_route_context"
 _FASTAPI_FORM_LIMITS_KEY = "form_limits"
@@ -16918,6 +16949,7 @@ class _AppDispatchState:
     has_low_priority_routes: bool
     has_opaque_dynamic: bool
     has_static_mounts: bool
+    has_skipped_ws_routes: bool
     static_http_routes: dict[str, tuple[_TopLevelStaticEntry, ...]]
     direct_static_http: dict[tuple[str, str], _DirectStaticEntry]
     direct_single_param_http: dict[tuple[str, str], _DirectSingleParamEntry]
@@ -16938,6 +16970,7 @@ class _AppDispatchState:
         tuple[routing.WebSocketRoute, re.Pattern[str]], ...
     ]
     ws_prior_route_dicts: tuple[dict[str, Any], ...]
+    http_skipped_ws_dicts: tuple[dict[str, Any], ...]
 
 
 def _try_flatten_included_router_http(
@@ -17270,6 +17303,8 @@ def _build_app_dispatch_state(
     )
     has_opaque_dynamic = False
     has_static_mounts = False
+    has_skipped_ws_routes = False
+    http_skipped_ws_dicts: list[dict[str, Any]] = []
     next_idx = 0
 
     for route in routes_snapshot:
@@ -17594,6 +17629,11 @@ def _build_app_dispatch_state(
                                 ws_struct
                             )
                         ws_prior_dynamic.append((ws_regex, ws_dyn_prefix))
+                if _CAN_FAST_SKIP_WS_FOR_HTTP and "matches" not in ws_route.__dict__:
+                    has_skipped_ws_routes = True
+                    http_skipped_ws_dicts.append(ws_route.__dict__)
+                    non_http_candidates.append(route)
+                    continue
             elif _CAN_FAST_STATIC_MOUNT and route_type is routing.Mount:
                 mount_route = cast(routing.Mount, route)
                 m_path = mount_route.path
@@ -18044,6 +18084,7 @@ def _build_app_dispatch_state(
         has_low_priority_routes=has_low_priority_routes,
         has_opaque_dynamic=has_opaque_dynamic,
         has_static_mounts=has_static_mounts,
+        has_skipped_ws_routes=has_skipped_ws_routes,
         static_http_routes=static_http_routes,
         direct_static_http=direct_static_http,
         direct_single_param_http=direct_single_param_http,
@@ -18061,6 +18102,9 @@ def _build_app_dispatch_state(
         starlette_ws_route_guards=tuple(starlette_ws_route_guards),
         ws_prior_route_dicts=tuple(ws_seen_route_dicts[:ws_last_indexed_dict_count])
         if ws_last_indexed_dict_count
+        else (),
+        http_skipped_ws_dicts=tuple(http_skipped_ws_dicts)
+        if http_skipped_ws_dicts
         else (),
     )
 
@@ -18638,15 +18682,21 @@ class APIRouter(routing.Router):
             )
         ):
             guards = state.starlette_route_guards
-            if not guards:
-                return state
-            for starlette_route, built_regex in guards:
-                if (
-                    starlette_route.path_regex is not built_regex
-                    or "matches" in starlette_route.__dict__
-                ):
-                    break
-            else:
+            guards_valid = True
+            if guards:
+                for starlette_route, built_regex in guards:
+                    if (
+                        starlette_route.path_regex is not built_regex
+                        or "matches" in starlette_route.__dict__
+                    ):
+                        guards_valid = False
+                        break
+            if guards_valid and state.http_skipped_ws_dicts:
+                for ws_d in state.http_skipped_ws_dicts:
+                    if "matches" in ws_d:
+                        guards_valid = False
+                        break
+            if guards_valid:
                 return state
         snapshot = tuple(routes)
         new_state = _build_app_dispatch_state(
@@ -18873,6 +18923,17 @@ class APIRouter(routing.Router):
             and _STARLETTE_ROUTING_NS.get("get_route_path") is _DEFAULT_GET_ROUTE_PATH
         ):
             return None
+        if state.has_skipped_ws_routes:
+            if not (
+                _CAN_FAST_SKIP_WS_FOR_HTTP
+                and APIWebSocketRoute.matches is _DEFAULT_API_WEBSOCKET_ROUTE_MATCHES
+                and routing.WebSocketRoute.matches
+                is _DEFAULT_STARLETTE_WEBSOCKET_ROUTE_MATCHES
+            ):
+                return None
+            for ws_d in state.http_skipped_ws_dicts:
+                if "matches" in ws_d:
+                    return None
         if "path" not in scope or "method" not in scope:
             return None
         if _CAN_FAST_GET_ROUTE_PATH and get_route_path is _DEFAULT_GET_ROUTE_PATH:
@@ -19917,6 +19978,14 @@ class APIRouter(routing.Router):
                     )
                 ):
                     state = None
+                if state is not None and state.has_skipped_ws_routes:
+                    if not (_CAN_FAST_SKIP_WS_FOR_HTTP and use_fast_ws_route):
+                        state = None
+                    else:
+                        for ws_d in state.http_skipped_ws_dicts:
+                            if "matches" in ws_d:
+                                state = None
+                                break
 
                 match_plan_installed = False
                 previous_match_plan: Any = _SCOPE_MISSING
