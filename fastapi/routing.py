@@ -8791,24 +8791,71 @@ def _populate_api_route_state(
 ) -> None:
     validate_max_body_size(max_body_size)
     route_name = get_name(endpoint) if name is None else name
-    path_regex, path_format, param_convertors = compile_path(path)
-    if compile_path is _DEFAULT_COMPILE_PATH and _CAN_FAST_STITCH_COMPILE_PATH:
-        if not param_convertors:
-            path_compiled_clean = True
-            path_convertors_snap: tuple[tuple[str, str, Any], ...] = ()
-        else:
-            used_conv_pairs: list[tuple[str, str, Any]] = []
-            path_compiled_clean = True
-            for p_name, p_conv in param_convertors.items():
-                builtin = _DEFAULT_CONVERTOR_BY_ID.get(id(p_conv))
-                if builtin is None or builtin[1] is not p_conv:
-                    path_compiled_clean = False
-                    break
-                used_conv_pairs.append((p_name, builtin[0], p_conv))
-            path_convertors_snap = tuple(used_conv_pairs) if path_compiled_clean else ()
+    route_cls: Any = type(route)
+    use_direct_dict = (
+        route_cls is APIRoute
+        and APIRoute.__setattr__ is _DEFAULT_API_ROUTE_SETATTR
+        and "_route_initialized" not in route.__dict__
+    )
+    lazy_path_pattern: str | None = None
+    path_regex: Any = None
+    if (
+        use_direct_dict
+        and compile_path is _DEFAULT_COMPILE_PATH
+        and _CAN_FAST_STITCH_COMPILE_PATH
+        and _DEFAULT_PARAM_REGEX is not None
+        and getattr(routing, "PARAM_REGEX", None) is _DEFAULT_PARAM_REGEX
+        and getattr(routing, "CONVERTOR_TYPES", None) is _STARLETTE_CONVERTOR_TYPES
+        and re.compile is _DEFAULT_RE_COMPILE
+        and path.startswith("/")
+    ):
+        (
+            path_regex,
+            lazy_path_pattern,
+            path_format,
+            param_convertors,
+            path_compiled_clean,
+            path_convertors_snap,
+        ) = _parse_path_lazy(path)
     else:
-        path_compiled_clean = False
-        path_convertors_snap = ()
+        path_regex, path_format, param_convertors = compile_path(path)
+        if (
+            compile_path is _DEFAULT_COMPILE_PATH
+            and _CAN_FAST_STITCH_COMPILE_PATH
+            and re.compile is _DEFAULT_RE_COMPILE
+            and (param_rx := _DEFAULT_PARAM_REGEX) is not None
+            and getattr(routing, "PARAM_REGEX", None) is param_rx
+            and getattr(routing, "CONVERTOR_TYPES", None) is _STARLETTE_CONVERTOR_TYPES
+            and path_regex.flags == re.UNICODE
+        ):
+            if not param_convertors:
+                path_compiled_clean = True
+                path_convertors_snap = ()
+            else:
+                assert _DEFAULT_PARAM_REGEX is not None
+                conv_types_by_name = {
+                    m.groups("str")[0]: m.groups("str")[1].lstrip(":")
+                    for m in _DEFAULT_PARAM_REGEX.finditer(path)
+                }
+                used_conv_pairs: list[tuple[str, str, Any, str]] = []
+                path_compiled_clean = True
+                for p_name, p_conv in param_convertors.items():
+                    builtin = _DEFAULT_CONVERTOR_BY_ID.get(id(p_conv))
+                    if (
+                        builtin is None
+                        or builtin[0] != conv_types_by_name.get(p_name)
+                        or builtin[1] is not p_conv
+                        or p_conv.regex != builtin[2]
+                    ):
+                        path_compiled_clean = False
+                        break
+                    used_conv_pairs.append((p_name, builtin[0], p_conv, builtin[2]))
+                path_convertors_snap = (
+                    tuple(used_conv_pairs) if path_compiled_clean else ()
+                )
+        else:
+            path_compiled_clean = False
+            path_convertors_snap = ()
     if methods is None:
         methods = ["GET"]
     route_methods = {method.upper() for method in methods}
@@ -8821,12 +8868,6 @@ def _populate_api_route_state(
         (description or inspect.cleandoc(endpoint.__doc__ or "")).split("\f")[0].strip()
     )
 
-    route_cls: Any = type(route)
-    use_direct_dict = (
-        route_cls is APIRoute
-        and APIRoute.__setattr__ is _DEFAULT_API_ROUTE_SETATTR
-        and "_route_initialized" not in route.__dict__
-    )
     if use_direct_dict:
         d = route.__dict__
         d["path"] = path
@@ -8853,9 +8894,16 @@ def _populate_api_route_state(
         d["tags"] = route_tags
         d["responses"] = route_responses
         d["name"] = route_name
-        d["path_regex"] = path_regex
+        if lazy_path_pattern is not None:
+            d["_path_regex_pattern"] = lazy_path_pattern
+        else:
+            d["_path_regex_pattern"] = None
+            if path_compiled_clean:
+                d["_lazy_compiled_path_regex"] = path_regex
+            d["path_regex"] = path_regex
         d["path_format"] = path_format
         d["param_convertors"] = param_convertors
+        d["_path_compiled_clean"] = path_compiled_clean
         d["methods"] = route_methods
         if isinstance(generate_unique_id_function, DefaultPlaceholder):
             current_generate_unique_id: Callable[[Any], str] = (
@@ -8893,9 +8941,17 @@ def _populate_api_route_state(
         route.tags = route_tags
         route.responses = route_responses
         route.name = route_name
+        if isinstance(route, APIRoute):
+            rd_init = route.__dict__
+            rd_init["_path_regex_pattern"] = None
+            rd_init.pop("_lazy_compiled_path_regex", None)
         route.path_regex = path_regex
+        if isinstance(route, APIRoute) and path_compiled_clean:
+            route.__dict__["_lazy_compiled_path_regex"] = path_regex
         route.path_format = path_format
         route.param_convertors = param_convertors
+        if isinstance(route, APIRoute):
+            route.__dict__["_path_compiled_clean"] = path_compiled_clean
         route.methods = route_methods
         if isinstance(generate_unique_id_function, DefaultPlaceholder):
             current_generate_unique_id = generate_unique_id_function.value
@@ -9017,7 +9073,17 @@ def _populate_api_route_state(
         d["response_model"] = response_model
         d["response_field"] = route_response_field
         d["stream_item_field"] = route_stream_item_field
-        d["_path_compiled_clean"] = path_compiled_clean
+        d["_path_compiled_clean"] = (
+            path_compiled_clean
+            and d.get("_path_compiled_clean", False)
+            and (
+                ("path_regex" not in d and d.get("_path_regex_pattern") is not None)
+                or (
+                    "_lazy_compiled_path_regex" in d
+                    and d["path_regex"] is d["_lazy_compiled_path_regex"]
+                )
+            )
+        )
         d["_path_convertors_snap"] = path_convertors_snap
         d["_is_generator_endpoint"] = is_generator
     else:
@@ -9034,7 +9100,20 @@ def _populate_api_route_state(
         route.stream_item_field = route_stream_item_field
         if isinstance(route, APIRoute):
             rd = route.__dict__
-            rd["_path_compiled_clean"] = path_compiled_clean
+            rd["_path_compiled_clean"] = (
+                path_compiled_clean
+                and rd.get("_path_compiled_clean", False)
+                and (
+                    (
+                        "path_regex" not in rd
+                        and rd.get("_path_regex_pattern") is not None
+                    )
+                    or (
+                        "_lazy_compiled_path_regex" in rd
+                        and rd["path_regex"] is rd["_lazy_compiled_path_regex"]
+                    )
+                )
+            )
             rd["_path_convertors_snap"] = path_convertors_snap
             rd["_is_generator_endpoint"] = is_generator
 
@@ -14416,6 +14495,43 @@ class _LazyAPIRouteApp:
             return inst_dict.setdefault("app", built)
 
 
+_UNSET_LAZY_DEFAULT: Any = object()
+
+
+class _LazyPathRegex:
+    __slots__ = ("_default_when_unset",)
+
+    def __init__(self, default_when_unset: Any = _UNSET_LAZY_DEFAULT) -> None:
+        self._default_when_unset = default_when_unset
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        if instance is None:
+            return self
+        inst_dict = instance.__dict__
+        if "path_regex" in inst_dict:
+            return inst_dict["path_regex"]
+        pat = inst_dict.get("_path_regex_pattern")
+        if pat is None:
+            if self._default_when_unset is not _UNSET_LAZY_DEFAULT:
+                return self._default_when_unset
+            raise AttributeError(
+                f"{type(instance).__name__!r} object has no attribute 'path_regex'"
+            )
+        compiled = re.compile(pat)
+        with _effective_app_build_lock:
+            if "path_regex" in inst_dict:
+                return inst_dict["path_regex"]
+            if inst_dict.get("_path_regex_pattern") is not pat:
+                if self._default_when_unset is not _UNSET_LAZY_DEFAULT:
+                    return self._default_when_unset
+                raise AttributeError(
+                    f"{type(instance).__name__!r} object has no attribute 'path_regex'"
+                )
+            inst_dict["_lazy_compiled_path_regex"] = compiled
+            inst_dict["path_regex"] = compiled
+            return compiled
+
+
 class APIRoute(routing.Route):
     stream_item_type: Any | None
     response_model: Any
@@ -14543,14 +14659,25 @@ class APIRoute(routing.Route):
 
     if TYPE_CHECKING:
         app: ASGIApp
+        path_regex: re.Pattern[str]
     else:
         app = _LazyAPIRouteApp()
+        path_regex = _LazyPathRegex()
 
     def __setattr__(self, name: str, value: Any) -> None:
         d = self.__dict__
         should_mark = name in _ROUTE_DISPATCH_MUTATION_ATTRS and (
             name == "matches" or name in d or "_route_initialized" in d or "app" in d
         )
+        if name == "path_regex":
+            with _effective_app_build_lock:
+                d["_path_compiled_clean"] = False
+                d["_path_regex_pattern"] = None
+                d.pop("_lazy_compiled_path_regex", None)
+                super().__setattr__(name, value)
+            if should_mark:
+                _mark_route_mutated()
+            return
         if name in _PATH_CLEAN_INVALIDATE_ATTRS:
             d["_path_compiled_clean"] = False
         elif name == "endpoint":
@@ -14561,6 +14688,19 @@ class APIRoute(routing.Route):
 
     def __delattr__(self, name: str) -> None:
         d = self.__dict__
+        if name == "path_regex":
+            with _effective_app_build_lock:
+                d["_path_compiled_clean"] = False
+                had_compiled = "path_regex" in d
+                had_lazy = d.get("_path_regex_pattern") is not None
+                d["_path_regex_pattern"] = None
+                d.pop("_lazy_compiled_path_regex", None)
+                if had_compiled:
+                    del d["path_regex"]
+                elif not had_lazy:
+                    raise AttributeError(name)
+            _mark_route_mutated()
+            return
         if name in _PATH_CLEAN_INVALIDATE_ATTRS:
             d["_path_compiled_clean"] = False
         elif name == "endpoint":
@@ -14649,9 +14789,11 @@ _DEFAULT_VALIDATE_MAX_BODY_SIZE = validate_max_body_size
 _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE = is_body_allowed_for_status_code
 _DEFAULT_GET_PATH_PARAM_NAMES = get_path_param_names
 _DEFAULT_RE_SUB = re.sub
+_DEFAULT_RE_COMPILE = re.compile
+_DEFAULT_PARAM_REGEX: re.Pattern[str] | None = getattr(routing, "PARAM_REGEX", None)
 _UNIQUE_ID_NON_WORD_RE = re.compile(r"\W")
-_DEFAULT_CONVERTOR_BY_ID: dict[int, tuple[str, Any]] = {
-    id(v): (k, v) for k, v in _STARLETTE_CONVERTOR_TYPES.items()
+_DEFAULT_CONVERTOR_BY_ID: dict[int, tuple[str, Any, str]] = {
+    id(v): (k, v, v.regex) for k, v in _STARLETTE_CONVERTOR_TYPES.items()
 }
 _CAN_FAST_CLONE_MODEL_FIELD: bool = getattr(ModelField, "__copy__", None) is None and (
     all(not base.__dict__.get("__slots__") for base in ModelField.__mro__)
@@ -14662,8 +14804,12 @@ def _probe_fast_stitch_compile_path() -> bool:
     try:
         rx1, fmt1, conv1 = _DEFAULT_COMPILE_PATH("/a.b/c/{id:int}")
         rx2, fmt2, conv2 = _DEFAULT_COMPILE_PATH("/a.b/c")
+        param_rx_ok = _DEFAULT_PARAM_REGEX is not None and _DEFAULT_PARAM_REGEX.findall(
+            "/a/{id:int}/{name}"
+        ) == [("id", ":int"), ("name", "")]
         return (
-            rx1.pattern == r"^/a\.b/c/(?P<id>[0-9]+)$"
+            param_rx_ok
+            and rx1.pattern == r"^/a\.b/c/(?P<id>[0-9]+)$"
             and rx1.flags == re.UNICODE
             and fmt1 == "/a.b/c/{id}"
             and set(conv1.keys()) == {"id"}
@@ -14680,9 +14826,99 @@ _CAN_FAST_STITCH_COMPILE_PATH: bool = _probe_fast_stitch_compile_path()
 _effective_app_build_lock = threading.RLock()
 
 
+def _parse_path_lazy(
+    path: str,
+) -> tuple[
+    re.Pattern[str] | None,
+    str | None,
+    str,
+    dict[str, Any],
+    bool,
+    tuple[tuple[str, str, Any, str], ...],
+]:
+    if "{" not in path:
+        return None, "^" + re.escape(path) + "$", path, {}, True, ()
+    assert _DEFAULT_PARAM_REGEX is not None
+    path_regex = "^"
+    path_format = ""
+    duplicated_params: set[str] | None = None
+    idx = 0
+    param_convertors: dict[str, Any] = {}
+    used_conv_pairs: list[tuple[str, str, Any, str]] = []
+    all_builtin = True
+    for match in _DEFAULT_PARAM_REGEX.finditer(path):
+        param_name, convertor_type = match.groups("str")
+        convertor_type = convertor_type.lstrip(":")
+        assert convertor_type in _STARLETTE_CONVERTOR_TYPES, (
+            f"Unknown path convertor '{convertor_type}'"
+        )
+        convertor = _STARLETTE_CONVERTOR_TYPES[convertor_type]
+        seg = path[idx : match.start()]
+        path_regex += re.escape(seg)
+        path_regex += f"(?P<{param_name}>{convertor.regex})"
+        path_format += seg
+        path_format += f"{{{param_name}}}"
+        if param_name in param_convertors:
+            if duplicated_params is None:
+                duplicated_params = set()
+            duplicated_params.add(param_name)
+        param_convertors[param_name] = convertor
+        if all_builtin:
+            builtin = _DEFAULT_CONVERTOR_BY_ID.get(id(convertor))
+            if (
+                builtin is None
+                or builtin[0] != convertor_type
+                or builtin[1] is not convertor
+                or convertor.regex != builtin[2]
+            ):
+                all_builtin = False
+            else:
+                used_conv_pairs.append((param_name, builtin[0], convertor, builtin[2]))
+        idx = match.end()
+    if duplicated_params:
+        names = ", ".join(sorted(duplicated_params))
+        ending = "s" if len(duplicated_params) > 1 else ""
+        raise ValueError(f"Duplicated param name{ending} {names} at path {path}")
+    tail = path[idx:]
+    path_regex += re.escape(tail) + "$"
+    path_format += tail
+    if all_builtin:
+        return (
+            None,
+            path_regex,
+            path_format,
+            param_convertors,
+            True,
+            tuple(used_conv_pairs),
+        )
+    return re.compile(path_regex), None, path_format, param_convertors, False, ()
+
+
+def _get_path_regex_pattern_and_flags(obj: Any) -> tuple[str, int]:
+    d = obj.__dict__
+    if "path_regex" in d:
+        rx = d["path_regex"]
+        return rx.pattern, rx.flags
+    pat = d.get("_path_regex_pattern")
+    if pat is not None:
+        return pat, re.UNICODE
+    rx = obj.path_regex
+    return rx.pattern, rx.flags
+
+
 def _is_api_route_path_clean(route: APIRoute) -> bool:
     rd = route.__dict__
     if not rd.get("_path_compiled_clean", False):
+        return False
+    if getattr(routing, "CONVERTOR_TYPES", None) is not _STARLETTE_CONVERTOR_TYPES:
+        return False
+    if "path_regex" in rd:
+        if not (
+            "_lazy_compiled_path_regex" in rd
+            and rd["path_regex"] is rd["_lazy_compiled_path_regex"]
+        ):
+            return False
+    elif rd.get("_path_regex_pattern") is None:
         return False
     conv = route.param_convertors
     snap = rd.get("_path_convertors_snap")
@@ -14692,13 +14928,45 @@ def _is_api_route_path_clean(route: APIRoute) -> bool:
         return not snap
     if len(conv) != len(snap):
         return False
-    for p_name, c_key, c_val in snap:
+    for p_name, c_key, c_val, c_rx in snap:
+        cur_conv = conv.get(p_name)
         if (
-            conv.get(p_name) is not c_val
+            cur_conv is None
+            or cur_conv is not c_val
             or _STARLETTE_CONVERTOR_TYPES.get(c_key) is not c_val
+            or cur_conv.regex != c_rx
         ):
             return False
     return True
+
+
+def _is_built_regex_still_valid(
+    route: Any, built_regex: re.Pattern[str] | None
+) -> bool:
+    if built_regex is None:
+        d = route.__dict__
+        return bool(d.get("_path_compiled_clean", False)) and (
+            ("path_regex" not in d and d.get("_path_regex_pattern") is not None)
+            or (
+                "_lazy_compiled_path_regex" in d
+                and d["path_regex"] is d["_lazy_compiled_path_regex"]
+            )
+        )
+    return bool(route.path_regex is built_regex)
+
+
+def _is_effective_context_path_clean(ctx: "_EffectiveRouteContext") -> bool:
+    if not ctx._compiled_path_clean:
+        return False
+    if getattr(routing, "CONVERTOR_TYPES", None) is not _STARLETTE_CONVERTOR_TYPES:
+        return False
+    d = ctx.__dict__
+    if "path_regex" in d:
+        return (
+            "_lazy_compiled_path_regex" in d
+            and d["path_regex"] is d["_lazy_compiled_path_regex"]
+        )
+    return d.get("_path_regex_pattern") is not None
 
 
 def _clone_model_field_with_name(field: ModelField, name: str) -> ModelField:
@@ -14930,7 +15198,6 @@ class _EffectiveRouteContext:
     tags: list[str | Enum] = field(default_factory=list)
     responses: dict[int | str, dict[str, Any]] = field(default_factory=dict)
     name: str = ""
-    path_regex: Any = None
     path_format: str = ""
     param_convertors: dict[str, Any] = field(default_factory=dict)
     methods: set[str] = field(default_factory=set)
@@ -14948,6 +15215,11 @@ class _EffectiveRouteContext:
     is_sse_stream: bool = False
     is_json_stream: bool = False
     _compiled_path_clean: bool = field(default=False, repr=False, compare=False)
+
+    if TYPE_CHECKING:
+        path_regex: Any = field(default=None, init=False, repr=False, compare=False)
+    else:
+        path_regex = _LazyPathRegex(default_when_unset=None)
 
     @property
     def app(self) -> ASGIApp | None:
@@ -15248,28 +15520,94 @@ class _EffectiveRouteContext:
         cd["name"] = route_name
         compiled_path_clean = False
         if not prefix and use_fast_inc_ctx:
-            path_regex = route.path_regex
+            orig_d = route.__dict__
+            route_path_clean = (
+                _is_api_route_path_clean(original_route)
+                if route is original_route
+                else (
+                    _is_effective_context_path_clean(
+                        cast(_EffectiveRouteContext, route)
+                    )
+                    and _is_api_route_path_clean(original_route)
+                )
+            )
+            compiled_path_clean = compile_clean and route_path_clean
+            if "path_regex" in orig_d:
+                if compiled_path_clean:
+                    cd["_lazy_compiled_path_regex"] = orig_d["path_regex"]
+                cd["path_regex"] = orig_d["path_regex"]
+            elif (orig_pat := orig_d.get("_path_regex_pattern")) is not None:
+                cd["_path_regex_pattern"] = orig_pat
+            else:
+                cd["path_regex"] = route.path_regex
             path_format = route.path_format
             param_convertors = dict(route.param_convertors)
-            compiled_path_clean = compile_clean and _is_api_route_path_clean(
-                original_route
-            )
         elif (
             use_fast_inc_ctx
             and prefix_clean_static
             and compile_clean
+            and re.compile is _DEFAULT_RE_COMPILE
+            and _DEFAULT_PARAM_REGEX is not None
+            and getattr(routing, "PARAM_REGEX", None) is _DEFAULT_PARAM_REGEX
+            and getattr(routing, "CONVERTOR_TYPES", None) is _STARLETTE_CONVERTOR_TYPES
             and route.path.startswith("/")
-            and _is_api_route_path_clean(original_route)
-            and route.path_regex.pattern.startswith("^")
+            and (
+                _is_api_route_path_clean(original_route)
+                if route is original_route
+                else (
+                    _is_effective_context_path_clean(
+                        cast(_EffectiveRouteContext, route)
+                    )
+                    and _is_api_route_path_clean(original_route)
+                    and (
+                        not route.param_convertors
+                        or all(
+                            (b := _DEFAULT_CONVERTOR_BY_ID.get(id(c))) is not None
+                            and b[1] is c
+                            and c.regex == b[2]
+                            and _STARLETTE_CONVERTOR_TYPES.get(b[0]) is c
+                            for c in route.param_convertors.values()
+                        )
+                    )
+                )
+            )
+            and (
+                route_pat := (
+                    route.__dict__.get("_path_regex_pattern")
+                    or route.path_regex.pattern
+                )
+            ).startswith("^")
         ):
-            path_regex = re.compile("^" + escaped_prefix + route.path_regex.pattern[1:])
+            cd["_path_regex_pattern"] = "^" + escaped_prefix + route_pat[1:]
             path_format = prefix + route.path_format
             param_convertors = dict(route.param_convertors)
             compiled_path_clean = True
+        elif (
+            compile_clean
+            and _DEFAULT_PARAM_REGEX is not None
+            and getattr(routing, "PARAM_REGEX", None) is _DEFAULT_PARAM_REGEX
+            and getattr(routing, "CONVERTOR_TYPES", None) is _STARLETTE_CONVERTOR_TYPES
+            and re.compile is _DEFAULT_RE_COMPILE
+            and effective_path.startswith("/")
+        ):
+            (
+                eager_rx,
+                lazy_pat,
+                path_format,
+                param_convertors,
+                compiled_path_clean,
+                _,
+            ) = _parse_path_lazy(effective_path)
+            if lazy_pat is not None:
+                cd["_path_regex_pattern"] = lazy_pat
+            else:
+                if compiled_path_clean:
+                    cd["_lazy_compiled_path_regex"] = eager_rx
+                cd["path_regex"] = eager_rx
         else:
             path_regex, path_format, param_convertors = compile_path(effective_path)
-            compiled_path_clean = compile_clean and effective_path.startswith("/")
-        cd["path_regex"] = path_regex
+            cd["path_regex"] = path_regex
+            compiled_path_clean = False
         cd["path_format"] = path_format
         cd["param_convertors"] = param_convertors
         cd["_compiled_path_clean"] = compiled_path_clean
@@ -15321,6 +15659,8 @@ class _EffectiveRouteContext:
                 unique_id = _resolve_unique_id(
                     cast(_APIRouteLike, context), effective_generate_unique_id_function
                 )
+                if context.path != effective_path:
+                    cd["_compiled_path_clean"] = False
         cd["unique_id"] = unique_id
         status_code = route.status_code
         if isinstance(status_code, IntEnum):
@@ -16049,15 +16389,23 @@ class _IncludedRouter(BaseRoute):
                         and "matches" not in orig_route.__dict__
                     ):
                         route_path = route_context.path
-                        path_regex = route_context.path_regex
+                        rc_clean = _is_effective_context_path_clean(route_context)
                         if (
                             not route_context.param_convertors
                             and route_path.startswith("/")
                             and (
-                                route_context._compiled_path_clean
+                                rc_clean
                                 or (
-                                    path_regex.pattern == f"^{re.escape(route_path)}$"
-                                    and path_regex.flags == re.UNICODE
+                                    (
+                                        (
+                                            rc_pat_flags
+                                            := _get_path_regex_pattern_and_flags(
+                                                route_context
+                                            )
+                                        )[0]
+                                        == f"^{re.escape(route_path)}$"
+                                    )
+                                    and rc_pat_flags[1] == re.UNICODE
                                 )
                             )
                         ):
@@ -16067,7 +16415,7 @@ class _IncludedRouter(BaseRoute):
                         else:
                             dyn_prefix = ""
                             if route_path.startswith("/"):
-                                if route_context._compiled_path_clean:
+                                if rc_clean:
                                     brace_idx = route_path.find("{")
                                     dyn_prefix = (
                                         route_path
@@ -16075,6 +16423,7 @@ class _IncludedRouter(BaseRoute):
                                         else route_path[:brace_idx]
                                     )
                                 else:
+                                    path_regex = route_context.path_regex
                                     expected_regex: re.Pattern[str] | None = None
                                     expected_convertors: dict[str, Any] | None = None
                                     try:
@@ -16086,6 +16435,9 @@ class _IncludedRouter(BaseRoute):
                                     if (
                                         expected_regex is not None
                                         and path_regex == expected_regex
+                                        and path_regex.flags == re.UNICODE
+                                        and getattr(routing, "PARAM_REGEX", None)
+                                        is _DEFAULT_PARAM_REGEX
                                         and route_context.param_convertors
                                         == expected_convertors
                                     ):
@@ -17230,7 +17582,7 @@ _DirectMountEntry = tuple[
 
 def _parse_fixed_segment_pattern(
     d_path: str,
-    d_regex: re.Pattern[str],
+    d_regex: re.Pattern[str] | tuple[str, int],
     d_convs: dict[str, Any],
 ) -> tuple[tuple[str | None, ...], tuple[tuple[int, str, Any], ...]] | None:
     if not d_convs or not d_path.startswith("/") or "\n" in d_path:
@@ -17272,7 +17624,12 @@ def _parse_fixed_segment_pattern(
     if len(param_specs) != len(d_convs):
         return None
     expected_rx = "^/" + "/".join(rx_parts) + "$"
-    if d_regex.pattern != expected_rx or d_regex.flags != re.UNICODE:
+    if isinstance(d_regex, tuple):
+        d_pat, d_flags = d_regex
+    else:
+        d_pat = d_regex.pattern
+        d_flags = d_regex.flags
+    if d_pat != expected_rx or d_flags != re.UNICODE:
         return None
     return tuple(struct_parts), tuple(param_specs)
 
@@ -17573,13 +17930,24 @@ def _try_flatten_included_router_http(
                 return False, False, True
             flat_route_dicts.append(orig_route.__dict__)
             route_path = cand.path
-            path_regex = cand.path_regex
+            cand_clean = _is_effective_context_path_clean(cand)
             entry = _FlattenedIncludedEntry(
                 owner_router=inc,
                 effective_context=cand,
                 original_route=cast(APIRoute, orig_route),
                 form_limits_chain=chain_limits,
             )
+            if cand_clean and route_path.startswith("/"):
+                if not cand.param_convertors:
+                    flat_items.append((True, route_path, entry))
+                else:
+                    brace_idx = route_path.find("{")
+                    dyn_prefix = (
+                        route_path if brace_idx == -1 else route_path[:brace_idx]
+                    )
+                    flat_items.append((False, dyn_prefix, entry))
+                continue
+            path_regex = cand.path_regex
             if (
                 not cand.param_convertors
                 and route_path.startswith("/")
@@ -17601,6 +17969,9 @@ def _try_flatten_included_router_http(
                     if (
                         expected_regex is not None
                         and path_regex == expected_regex
+                        and path_regex.flags == re.UNICODE
+                        and getattr(routing, "PARAM_REGEX", None)
+                        is _DEFAULT_PARAM_REGEX
                         and cand.param_convertors == expected_convertors
                     ):
                         brace_idx = route_path.find("{")
@@ -17800,6 +18171,34 @@ def _build_app_dispatch_state(
             ws_seen_route_dicts.append(http_route.__dict__)
             is_api_route = route_type is APIRoute
             route_path = http_route.path
+            if (
+                is_api_route
+                and route_path.startswith("/")
+                and _is_api_route_path_clean(cast(APIRoute, http_route))
+            ):
+                built_regex_for_state: re.Pattern[str] | None = http_route.__dict__.get(
+                    "path_regex"
+                )
+                if not http_route.param_convertors:
+                    static_buckets.setdefault(route_path, []).append(
+                        (idx, http_route, True, built_regex_for_state)
+                    )
+                else:
+                    brace_idx = route_path.find("{")
+                    dyn_prefix = (
+                        route_path if brace_idx == -1 else route_path[:brace_idx]
+                    )
+                    dynamic_candidates.append(
+                        (
+                            idx,
+                            http_route,
+                            _TOP_LEVEL_DYNAMIC_HTTP,
+                            dyn_prefix,
+                            True,
+                            built_regex_for_state,
+                        )
+                    )
+                continue
             path_regex = http_route.path_regex
             if (
                 not http_route.param_convertors
@@ -17826,6 +18225,9 @@ def _build_app_dispatch_state(
                     if (
                         expected_regex is not None
                         and path_regex == expected_regex
+                        and path_regex.flags == re.UNICODE
+                        and getattr(routing, "PARAM_REGEX", None)
+                        is _DEFAULT_PARAM_REGEX
                         and http_route.param_convertors == expected_convertors
                     ):
                         brace_idx = route_path.find("{")
@@ -18277,12 +18679,12 @@ def _build_app_dispatch_state(
             if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
                 eff_c = dyn_target.effective_context
                 d_path = eff_c.path
-                d_regex = eff_c.path_regex
+                d_pat, d_flags = _get_path_regex_pattern_and_flags(eff_c)
                 d_convs = eff_c.param_convertors
                 d_methods: set[str] | None = eff_c.methods
             else:
                 d_path = dyn_target.path
-                d_regex = dyn_target.path_regex
+                d_pat, d_flags = _get_path_regex_pattern_and_flags(dyn_target)
                 d_convs = dyn_target.param_convertors
                 d_methods = dyn_target.methods
             sp_parsed: tuple[str, str, Any] | None = None
@@ -18303,9 +18705,8 @@ def _build_app_dispatch_state(
                         p_sep == "/"
                         and p_seg == f"{{{sp_name}}}"
                         and "\n" not in p_dir
-                        and d_regex.pattern
-                        == f"^{re.escape(p_dir)}/(?P<{sp_name}>[^/]+)$"
-                        and d_regex.flags == re.UNICODE
+                        and d_pat == f"^{re.escape(p_dir)}/(?P<{sp_name}>[^/]+)$"
+                        and d_flags == re.UNICODE
                     ):
                         sp_parsed = (p_dir, sp_name, sp_conv)
             if sp_parsed is not None:
@@ -18376,15 +18777,15 @@ def _build_app_dispatch_state(
             if kind == _TOP_LEVEL_FLATTENED_API_ROUTE:
                 eff_c = dyn_target.effective_context
                 d_path = eff_c.path
-                d_regex = eff_c.path_regex
+                d_pat_flags = _get_path_regex_pattern_and_flags(eff_c)
                 d_convs = eff_c.param_convertors
                 d_methods = eff_c.methods
             else:
                 d_path = dyn_target.path
-                d_regex = dyn_target.path_regex
+                d_pat_flags = _get_path_regex_pattern_and_flags(dyn_target)
                 d_convs = dyn_target.param_convertors
                 d_methods = dyn_target.methods
-            mp_parsed = _parse_fixed_segment_pattern(d_path, d_regex, d_convs)
+            mp_parsed = _parse_fixed_segment_pattern(d_path, d_pat_flags, d_convs)
             if mp_parsed is None:
                 mp_prior_opaque.append(dyn_prefix)
                 continue
@@ -18653,8 +19054,8 @@ def _check_indexed_redirect_slashes(
             if isinstance(s_target, _FlattenedIncludedEntry):
                 if "matches" in s_target.original_route.__dict__:
                     return False, False, redirect_scope, mw_stack, tracked_send
-            elif (
-                "matches" in s_target.__dict__ or s_target.path_regex is not s_built_rx
+            elif "matches" in s_target.__dict__ or not _is_built_regex_still_valid(
+                s_target, s_built_rx
             ):
                 return False, False, redirect_scope, mw_stack, tracked_send
             r_static_idx = s_idx
@@ -18737,7 +19138,7 @@ def _check_indexed_redirect_slashes(
                 return False, False, redirect_scope, mw_stack, tracked_send
             if (
                 r_dyn_prefix
-                and r_dyn_route.path_regex is r_built_rx
+                and _is_built_regex_still_valid(r_dyn_route, r_built_rx)
                 and not redirect_path.startswith(r_dyn_prefix)
             ):
                 continue
@@ -19589,7 +19990,35 @@ class APIRouter(routing.Router):
                         and routing.Route.handle is _DEFAULT_STARLETTE_ROUTE_HANDLE
                         and "matches" not in top_route.__dict__
                         and "handle" not in top_route.__dict__
-                        and top_route.path_regex is direct_built_regex
+                        and (
+                            (
+                                direct_built_regex is None
+                                and top_route.__dict__.get(
+                                    "_path_compiled_clean", False
+                                )
+                                and (
+                                    (
+                                        "path_regex" not in top_route.__dict__
+                                        and top_route.__dict__.get(
+                                            "_path_regex_pattern"
+                                        )
+                                        is not None
+                                    )
+                                    or (
+                                        "_lazy_compiled_path_regex"
+                                        in top_route.__dict__
+                                        and top_route.__dict__["path_regex"]
+                                        is top_route.__dict__[
+                                            "_lazy_compiled_path_regex"
+                                        ]
+                                    )
+                                )
+                            )
+                            or (
+                                direct_built_regex is not None
+                                and top_route.path_regex is direct_built_regex
+                            )
+                        )
                         and top_methods
                         and method in top_methods
                     ):
@@ -19751,7 +20180,35 @@ class APIRouter(routing.Router):
                                 is _DEFAULT_STARLETTE_ROUTE_HANDLE
                                 and "matches" not in top_route.__dict__
                                 and "handle" not in top_route.__dict__
-                                and top_route.path_regex is sp_built_regex
+                                and (
+                                    (
+                                        sp_built_regex is None
+                                        and top_route.__dict__.get(
+                                            "_path_compiled_clean", False
+                                        )
+                                        and (
+                                            (
+                                                "path_regex" not in top_route.__dict__
+                                                and top_route.__dict__.get(
+                                                    "_path_regex_pattern"
+                                                )
+                                                is not None
+                                            )
+                                            or (
+                                                "_lazy_compiled_path_regex"
+                                                in top_route.__dict__
+                                                and top_route.__dict__["path_regex"]
+                                                is top_route.__dict__[
+                                                    "_lazy_compiled_path_regex"
+                                                ]
+                                            )
+                                        )
+                                    )
+                                    or (
+                                        sp_built_regex is not None
+                                        and top_route.path_regex is sp_built_regex
+                                    )
+                                )
                                 and top_methods
                                 and method in top_methods
                                 and type(p_convs := top_route.param_convertors) is dict
@@ -20003,7 +20460,28 @@ class APIRouter(routing.Router):
             and routing.Route.handle is _DEFAULT_STARLETTE_ROUTE_HANDLE
             and "matches" not in top_route.__dict__
             and "handle" not in top_route.__dict__
-            and top_route.path_regex is mp_built_regex
+            and (
+                (
+                    mp_built_regex is None
+                    and top_route.__dict__.get("_path_compiled_clean", False)
+                    and (
+                        (
+                            "path_regex" not in top_route.__dict__
+                            and top_route.__dict__.get("_path_regex_pattern")
+                            is not None
+                        )
+                        or (
+                            "_lazy_compiled_path_regex" in top_route.__dict__
+                            and top_route.__dict__["path_regex"]
+                            is top_route.__dict__["_lazy_compiled_path_regex"]
+                        )
+                    )
+                )
+                or (
+                    mp_built_regex is not None
+                    and top_route.path_regex is mp_built_regex
+                )
+            )
             and top_methods
             and method in top_methods
             and type(p_convs := top_route.param_convertors) is dict
@@ -20659,8 +21137,9 @@ class APIRouter(routing.Router):
                                             continue
                                         if (
                                             "matches" in static_target.__dict__
-                                            or static_target.path_regex
-                                            is not built_regex
+                                            or not _is_built_regex_still_valid(
+                                                static_target, built_regex
+                                            )
                                         ):
                                             fallback_to_linear = True
                                             break
@@ -20840,8 +21319,9 @@ class APIRouter(routing.Router):
                                             else:
                                                 if (
                                                     dyn_prefix
-                                                    and dyn_route.path_regex
-                                                    is built_dyn_regex
+                                                    and _is_built_regex_still_valid(
+                                                        dyn_route, built_dyn_regex
+                                                    )
                                                     and not route_path.startswith(
                                                         dyn_prefix
                                                     )
