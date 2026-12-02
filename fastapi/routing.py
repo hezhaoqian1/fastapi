@@ -96,6 +96,7 @@ from fastapi.dependencies import models as _dep_models
 from fastapi.dependencies.models import (
     Dependant,
     _impartial,
+    _is_any_gen_callable_fast,
     _is_async_gen_callable,
     _is_coroutine_callable,
     _is_gen_callable,
@@ -9003,8 +9004,15 @@ def _populate_api_route_state(
         not body_params or body_field is not body_params[0]
     )
     # Detect generator endpoints that should stream as JSONL or SSE
-    is_generator = _is_async_gen_callable(dependant.call) or _is_gen_callable(
-        dependant.call
+    is_generator = (
+        _is_any_gen_callable_fast(dependant.call)
+        if (
+            _is_async_gen_callable is _DEFAULT_IS_ASYNC_GEN_CALLABLE
+            and _is_gen_callable is _DEFAULT_IS_GEN_CALLABLE
+        )
+        else (
+            _is_async_gen_callable(dependant.call) or _is_gen_callable(dependant.call)
+        )
     )
     is_sse_stream = is_generator and lenient_issubclass(
         response_class, EventSourceResponse

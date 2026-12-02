@@ -1,5 +1,9 @@
+import cProfile
 import functools
+import gc
 import inspect
+import pstats
+import weakref
 from collections.abc import AsyncGenerator, Generator
 from typing import Annotated, Any, ForwardRef
 
@@ -463,3 +467,153 @@ def test_pr80_generator_detection_and_native_callable_cache_parity(
         info = c.cache_info()
         assert info.hits == 1
         assert info.misses == 1
+
+
+def test_pr80_structural_cprofile_edge_cases_and_dynamic_app_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _shared_dep(
+        q: Annotated[str | None, Query()] = None,
+        x_tok: Annotated[str | None, Header()] = None,
+    ) -> str:
+        return q or x_tok or ""
+
+    def _build_150() -> FastAPI:
+        app = FastAPI(title="PR80 Structural")
+        for i in range(150):
+
+            def _make(idx: int) -> Any:
+                if idx % 3 == 0:
+
+                    async def ep_get(
+                        item_id: int,
+                        dep: Annotated[str, Depends(_shared_dep)],
+                        limit: Annotated[int, Query(ge=1, le=50)] = 10,
+                    ) -> list[_PR80Out]:
+                        return [
+                            _PR80Out(ok=True, detail=f"{idx}:{item_id}:{dep}:{limit}")
+                        ]
+
+                    ep_get.__name__ = f"g_{idx}"
+                    return ep_get
+                if idx % 3 == 1:
+
+                    async def ep_post(
+                        item_id: int,
+                        body: _PR80Item,
+                        dep: Annotated[str, Depends(_shared_dep)],
+                    ) -> _PR80Out:
+                        return _PR80Out(ok=True, detail=f"{body.name}:{item_id}:{dep}")
+
+                    ep_post.__name__ = f"p_{idx}"
+                    return ep_post
+
+                async def ep_erm(item_id: int, q: str = "a") -> dict[str, Any]:
+                    return {"ok": True, "detail": f"{item_id}:{q}"}
+
+                ep_erm.__name__ = f"e_{idx}"
+                return ep_erm
+
+            if i % 3 == 0:
+                app.get(f"/g_{i}/{{item_id:int}}")(_make(i))
+            elif i % 3 == 1:
+                app.post(f"/p_{i}/{{item_id:int}}")(_make(i))
+            else:
+                app.get(f"/e_{i}/{{item_id:int}}", response_model=_PR80Out)(_make(i))
+        return app
+
+    pr = cProfile.Profile()
+    pr.enable()
+    app = _build_150()
+    pr.disable()
+
+    st: Any = pstats.Stats(pr)
+    sig_calls = 0
+    tsr_calls = 0
+    cache_calls = 0
+    li_calls = 0
+    for (fname, _ln, fn), (cc, _nc, _tt, _ct, _callers) in st.stats.items():
+        norm = fname.replace("\\", "/").lower()
+        if norm.endswith("inspect.py") and fn == "signature":
+            sig_calls += cc
+        elif (
+            norm.endswith("dependencies/utils.py")
+            and fn == "_get_typed_signature_and_return"
+        ):
+            tsr_calls += cc
+        elif norm.endswith("dependencies/models.py") and fn == "__call__":
+            cache_calls += cc
+        elif norm.endswith("_compat/shared.py") and fn == "lenient_issubclass":
+            li_calls += cc
+
+    assert sig_calls <= 2, f"inspect.signature called {sig_calls} times"
+    assert tsr_calls == 0, f"_get_typed_signature_and_return called {tsr_calls} times"
+    assert cache_calls == 0, f"callable cache __call__ called {cache_calls} times"
+    assert li_calls <= 900, f"lenient_issubclass called {li_calls} times"
+    assert len(app.openapi()["paths"]) == 150
+
+    # Edge case 1: Syntax-error string return annotation still raises SyntaxError even with explicit response_model
+    def _bad_ret_str(x: int = 1) -> Any:
+        return x
+
+    _bad_ret_str.__annotations__ = {"x": int, "return": "1 +"}
+    err_app = FastAPI()
+    with pytest.raises(SyntaxError):
+        err_app.get("/bad-ret", response_model=int)(_bad_ret_str)
+
+    # Edge case 2: Monkeypatching dep_models._is_gen_callable is observed by _is_any_gen_callable_fast
+    dm_hits = 0
+    orig_dm_ig = dep_models._is_gen_callable
+
+    def _spy_dm_ig(call: Any) -> bool:
+        nonlocal dm_hits
+        dm_hits += 1
+        return orig_dm_ig(call)
+
+    async def _plain_fn(x: int = 1) -> int:
+        return x
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dep_models, "_is_gen_callable", _spy_dm_ig)
+        assert dep_models._is_any_gen_callable_fast(_plain_fn) is False
+    assert dm_hits >= 1
+
+    # Edge case 3: Dependant subclass overriding a slot attribute via property still hits setter
+    prop_writes: list[Any] = []
+
+    class _PropDependant(Dependant):
+        def __init__(self) -> None:
+            object.__setattr__(self, "_custom_pp", [])
+            super().__init__(name="prop_dep")
+
+        @property
+        def path_params(self) -> list[Any]:
+            return list(object.__getattribute__(self, "_custom_pp"))
+
+        @path_params.setter
+        def path_params(self, value: list[Any]) -> None:
+            prop_writes.append(value)
+            object.__setattr__(self, "_custom_pp", value)
+
+    pd = _PropDependant()
+    assert pd.name == "prop_dep"
+    assert len(prop_writes) == 1
+
+    # Edge case 4: Dynamic app GC check (0/20 alive)
+    refs: list[weakref.ReferenceType[FastAPI]] = []
+    for k in range(20):
+        da = FastAPI(title=f"DynPR80_{k}")
+
+        @da.get(f"/k_{k}/{{item_id:int}}")
+        async def _dyn_ep(
+            item_id: int, dep: Annotated[str, Depends(_shared_dep)]
+        ) -> _PR80Out:
+            return _PR80Out(ok=True, detail=f"{item_id}:{dep}")
+
+        _ = da.openapi()
+        with TestClient(da) as client:
+            assert client.get(f"/k_{k}/3?q=hi").json() == {"ok": True, "detail": "3:hi"}
+        refs.append(weakref.ref(da))
+        del client, da
+    gc.collect()
+    assert sum(1 for r in refs if r() is not None) == 0

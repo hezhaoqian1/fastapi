@@ -114,9 +114,11 @@ from fastapi.dependencies.models import (
     _get_cache_key,
     _get_dependant_runtime_cache,
     _impartial,
+    _is_any_gen_callable_fast,
     _is_async_gen_callable,
     _is_gen_callable,
     _KeyedWeakRef,
+    _new_dependant_slotted,
     _ScopeTrackedList,
     _unwrapped_call,
     _UsesScopesCache,
@@ -336,12 +338,32 @@ def _clone_dependant_from_template(
     concurrency: _DependencyConcurrency | None,
     call: Any = _UNSET_CALL,
 ) -> Dependant:
-    return Dependant(
-        path_params=_ScopeTrackedList(template.path_params),
-        query_params=_ScopeTrackedList(template.query_params),
-        header_params=_ScopeTrackedList(template.header_params),
-        cookie_params=_ScopeTrackedList(template.cookie_params),
-        body_params=_ScopeTrackedList(template.body_params),
+    return _new_dependant_slotted(
+        path_params=(
+            _ScopeTrackedList(template.path_params)
+            if template.path_params
+            else _ScopeTrackedList()
+        ),
+        query_params=(
+            _ScopeTrackedList(template.query_params)
+            if template.query_params
+            else _ScopeTrackedList()
+        ),
+        header_params=(
+            _ScopeTrackedList(template.header_params)
+            if template.header_params
+            else _ScopeTrackedList()
+        ),
+        cookie_params=(
+            _ScopeTrackedList(template.cookie_params)
+            if template.cookie_params
+            else _ScopeTrackedList()
+        ),
+        body_params=(
+            _ScopeTrackedList(template.body_params)
+            if template.body_params
+            else _ScopeTrackedList()
+        ),
         dependencies=dependencies,
         name=name,
         call=template.call if call is _UNSET_CALL else call,
@@ -2005,22 +2027,30 @@ def _new_dependant_from_cached_template(
     scope: Literal["function", "request"] | None,
     concurrency: _DependencyConcurrency | None,
 ) -> Dependant:
-    return Dependant(
-        query_params=(
-            _ScopeTrackedList([_clone_model_field(f) for f in tmpl.query_params])
-            if tmpl.query_params
-            else None
-        ),
-        header_params=(
-            _ScopeTrackedList([_clone_model_field(f) for f in tmpl.header_params])
-            if tmpl.header_params
-            else None
-        ),
-        cookie_params=(
-            _ScopeTrackedList([_clone_model_field(f) for f in tmpl.cookie_params])
-            if tmpl.cookie_params
-            else None
-        ),
+    if tmpl.query_params:
+        qp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
+        for f in tmpl.query_params:
+            list.append(qp, _clone_model_field(f))
+    else:
+        qp = _ScopeTrackedList()
+    if tmpl.header_params:
+        hp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
+        for f in tmpl.header_params:
+            list.append(hp, _clone_model_field(f))
+    else:
+        hp = _ScopeTrackedList()
+    if tmpl.cookie_params:
+        cp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
+        for f in tmpl.cookie_params:
+            list.append(cp, _clone_model_field(f))
+    else:
+        cp = _ScopeTrackedList()
+    return _new_dependant_slotted(
+        path_params=_ScopeTrackedList(),
+        query_params=qp,
+        header_params=hp,
+        cookie_params=cp,
+        body_params=_ScopeTrackedList(),
         dependencies=dependencies,
         name=name,
         call=call,
@@ -2622,6 +2652,92 @@ def get_typed_return_annotation(call: Callable[..., Any]) -> Any:
 
 
 _DEFAULT_GET_TYPED_RETURN_ANNOTATION: Any = get_typed_return_annotation
+_DEFAULT_LENIENT_ISSUBCLASS: Any = lenient_issubclass
+_INSPECT_EMPTY: Any = inspect.Parameter.empty
+_CO_VARARGS: int = inspect.CO_VARARGS
+_CO_VARKEYWORDS: int = inspect.CO_VARKEYWORDS
+
+
+def _extract_plain_function_params_and_return(
+    call: Callable[..., Any],
+    *,
+    include_return: bool,
+) -> tuple[list[tuple[str, Any, Any]], Any] | None:
+    if (
+        sys.version_info >= (3, 14)
+        or type(call) is not types.FunctionType
+        or _get_signature is not _DEFAULT_GET_SIGNATURE
+        or inspect.signature is not _DEFAULT_INSPECT_SIGNATURE
+        or get_typed_signature is not _DEFAULT_GET_TYPED_SIGNATURE
+        or get_typed_annotation is not _DEFAULT_GET_TYPED_ANNOTATION
+        or (
+            include_return
+            and get_typed_return_annotation is not _DEFAULT_GET_TYPED_RETURN_ANNOTATION
+        )
+    ):
+        return None
+    call_dict = call.__dict__
+    if call_dict and ("__signature__" in call_dict or "__wrapped__" in call_dict):
+        return None
+    raw_ann = call.__annotations__
+    if type(raw_ann) is not dict:
+        return None
+    has_ann = bool(raw_ann)
+    if has_ann:
+        for ann_val in raw_ann.values():
+            if isinstance(ann_val, str) or _contains_unresolved_forward_ref(ann_val):
+                return None
+    code = call.__code__
+    pos_count = code.co_argcount
+    defaults = call.__defaults__
+    if defaults is not None and len(defaults) > pos_count:
+        return None
+    kwonly_count = code.co_kwonlyargcount
+    varnames = code.co_varnames
+    flags = code.co_flags
+    kwdefaults = call.__kwdefaults__
+    empty = _INSPECT_EMPTY
+    params_out: list[tuple[str, Any, Any]] = []
+
+    if pos_count:
+        def_start = pos_count - len(defaults) if defaults else pos_count
+        for i in range(pos_count):
+            p_name = varnames[i]
+            p_ann = raw_ann[p_name] if has_ann and p_name in raw_ann else empty
+            p_def = (
+                defaults[i - def_start]
+                if defaults is not None and i >= def_start
+                else empty
+            )
+            params_out.append((p_name, p_ann, p_def))
+
+    if flags & _CO_VARARGS:
+        va_name = varnames[pos_count + kwonly_count]
+        va_ann = raw_ann[va_name] if has_ann and va_name in raw_ann else empty
+        params_out.append((va_name, va_ann, empty))
+
+    if kwonly_count:
+        for i in range(pos_count, pos_count + kwonly_count):
+            kw_name = varnames[i]
+            kw_ann = raw_ann[kw_name] if has_ann and kw_name in raw_ann else empty
+            kw_def = (
+                kwdefaults[kw_name]
+                if kwdefaults is not None and kw_name in kwdefaults
+                else empty
+            )
+            params_out.append((kw_name, kw_ann, kw_def))
+
+    if flags & _CO_VARKEYWORDS:
+        vkw_idx = pos_count + kwonly_count + (1 if (flags & _CO_VARARGS) else 0)
+        vkw_name = varnames[vkw_idx]
+        vkw_ann = raw_ann[vkw_name] if has_ann and vkw_name in raw_ann else empty
+        params_out.append((vkw_name, vkw_ann, empty))
+
+    typed_return: Any = None
+    if include_return and has_ann and "return" in raw_ann:
+        ret_ann = raw_ann["return"]
+        typed_return = None if ret_ann is inspect.Signature.empty else ret_ann
+    return params_out, typed_return
 
 
 def _get_typed_signature_and_return(
@@ -3032,43 +3148,56 @@ def get_dependant(
         else (get_path_param_names(path) if "{" in path else set())
     )
     build_cache = _build_cache
-    if (
-        _out_return_annotation is not None
-        and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
-        and get_typed_return_annotation is _DEFAULT_GET_TYPED_RETURN_ANNOTATION
-    ):
-        endpoint_signature, _ret_ann = _get_typed_signature_and_return(call)
-        _out_return_annotation.append(_ret_ann)
-    elif (
-        dep_pre_snap is not None
-        and dep_pre_snap[6]
-        and dep_target_fn is not None
-        and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
-    ):
-        frozen_dep_sig = _eval_signature_from_snapshot(
-            call, dep_target_fn, dep_pre_snap
+    fast_plain_params: list[tuple[str, Any, Any]] | None = None
+    if dep_pre_snap is None and dep_analysis_cache is None:
+        fast_sig_res = _extract_plain_function_params_and_return(
+            call, include_return=_out_return_annotation is not None
         )
-        if frozen_dep_sig is not None:
-            endpoint_signature = frozen_dep_sig
-            if dep_sig_cache is not None:
-                dep_sig_cache.commit_put(dep_target_fn, dep_pre_snap, frozen_dep_sig)
-        else:
-            dep_pre_snap = None
-            endpoint_signature = _get_typed_signature_impl(
-                call, skip_cache_prepare=True
+        if fast_sig_res is not None:
+            fast_plain_params, _fast_ret_ann = fast_sig_res
+            if _out_return_annotation is not None:
+                _out_return_annotation.append(_fast_ret_ann)
+    signature_params: Any = None
+    if fast_plain_params is None:
+        if (
+            _out_return_annotation is not None
+            and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
+            and get_typed_return_annotation is _DEFAULT_GET_TYPED_RETURN_ANNOTATION
+        ):
+            endpoint_signature, _ret_ann = _get_typed_signature_and_return(call)
+            _out_return_annotation.append(_ret_ann)
+        elif (
+            dep_pre_snap is not None
+            and dep_pre_snap[6]
+            and dep_target_fn is not None
+            and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
+        ):
+            frozen_dep_sig = _eval_signature_from_snapshot(
+                call, dep_target_fn, dep_pre_snap
             )
-    elif (
-        dep_analysis_cache is not None
-        and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
-    ):
-        endpoint_signature = _get_typed_signature_impl(
-            call,
-            skip_cache_prepare=True,
-            pre_snap_override=dep_pre_snap,
-        )
-    else:
-        endpoint_signature = get_typed_signature(call)
-    signature_params = endpoint_signature.parameters
+            if frozen_dep_sig is not None:
+                endpoint_signature = frozen_dep_sig
+                if dep_sig_cache is not None:
+                    dep_sig_cache.commit_put(
+                        dep_target_fn, dep_pre_snap, frozen_dep_sig
+                    )
+            else:
+                dep_pre_snap = None
+                endpoint_signature = _get_typed_signature_impl(
+                    call, skip_cache_prepare=True
+                )
+        elif (
+            dep_analysis_cache is not None
+            and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
+        ):
+            endpoint_signature = _get_typed_signature_impl(
+                call,
+                skip_cache_prepare=True,
+                pre_snap_override=dep_pre_snap,
+            )
+        else:
+            endpoint_signature = get_typed_signature(call)
+        signature_params = endpoint_signature.parameters
     is_gen_for_scope_check: bool | None = None
     sub_dep_specs: list[_SubDepSpec] | None = [] if _build_cache is not None else None
     dep_edge_checks: list[_DepEdgeCheck] | None = (
@@ -3078,26 +3207,36 @@ def get_dependant(
         [] if dep_pre_snap is not None else None
     )
     dep_cache_checks_ok = dep_pre_snap is not None
-    for param_name, param in signature_params.items():
-        if dep_cache_checks_ok and dep_target_fn is not None:
-            raw_dep_obj, raw_fi_objs, has_standalone_pgm = _extract_raw_param_objects(
-                param
-            )
-            if has_standalone_pgm:
-                dep_cache_checks_ok = False
-            elif raw_fi_objs:
-                for raw_fi_obj in raw_fi_objs:
-                    fp = _fingerprint_field_info(raw_fi_obj, dep_target_fn)
-                    if fp is None or field_info_checks is None:
-                        dep_cache_checks_ok = False
-                        break
-                    field_info_checks.append((raw_fi_obj, fp))
-        else:
+    param_iter: Any = (
+        fast_plain_params if fast_plain_params is not None else signature_params.items()
+    )
+    for item in param_iter:
+        if fast_plain_params is not None:
+            param_name, param_annotation, param_default = item
             raw_dep_obj = None
+        else:
+            param_name, param = item
+            param_annotation = param.annotation
+            param_default = param.default
+            if dep_cache_checks_ok and dep_target_fn is not None:
+                raw_dep_obj, raw_fi_objs, has_standalone_pgm = (
+                    _extract_raw_param_objects(param)
+                )
+                if has_standalone_pgm:
+                    dep_cache_checks_ok = False
+                elif raw_fi_objs:
+                    for raw_fi_obj in raw_fi_objs:
+                        fp = _fingerprint_field_info(raw_fi_obj, dep_target_fn)
+                        if fp is None or field_info_checks is None:
+                            dep_cache_checks_ok = False
+                            break
+                        field_info_checks.append((raw_fi_obj, fp))
+            else:
+                raw_dep_obj = None
         param_details = analyze_param(
             param_name=param_name,
-            annotation=param.annotation,
-            value=param.default,
+            annotation=param_annotation,
+            value=param_default,
             path_param_names=path_param_names,
         )
         if param_details.depends is not None:
@@ -3131,9 +3270,14 @@ def get_dependant(
                     )
             if param_details.depends.scope == "function":
                 if is_gen_for_scope_check is None:
-                    is_gen_for_scope_check = _is_gen_callable(
-                        call
-                    ) or _is_async_gen_callable(call)
+                    is_gen_for_scope_check = (
+                        _is_any_gen_callable_fast(call)
+                        if (
+                            _is_gen_callable is _DEFAULT_IS_GEN_CALLABLE
+                            and _is_async_gen_callable is _DEFAULT_IS_ASYNC_GEN_CALLABLE
+                        )
+                        else (_is_gen_callable(call) or _is_async_gen_callable(call))
+                    )
                 if is_gen_for_scope_check and (not scope or scope == "request"):
                     call_name = getattr(call, "__name__", "<unnamed_callable>")
                     raise DependencyScopeError(
@@ -3219,7 +3363,14 @@ def get_dependant(
                 cached_is_gen_val = (
                     bool(is_gen_for_scope_check)
                     if is_gen_for_scope_check is not None
-                    else (_is_gen_callable(call) or _is_async_gen_callable(call))
+                    else (
+                        _is_any_gen_callable_fast(call)
+                        if (
+                            _is_gen_callable is _DEFAULT_IS_GEN_CALLABLE
+                            and _is_async_gen_callable is _DEFAULT_IS_ASYNC_GEN_CALLABLE
+                        )
+                        else (_is_gen_callable(call) or _is_async_gen_callable(call))
+                    )
                 )
                 tmpl = _CachedCallTemplate(
                     param_names=frozenset(signature_params.keys()),
@@ -3278,6 +3429,16 @@ def get_dependant(
     return dependant
 
 
+_NON_FIELD_PARAM_BASES = (
+    Request,
+    WebSocket,
+    HTTPConnection,
+    Response,
+    StarletteBackgroundTasks,
+    SecurityScopes,
+)
+
+
 def _add_non_field_param_to_dependency(
     *,
     param_name: str,
@@ -3285,6 +3446,14 @@ def _add_non_field_param_to_dependency(
     dependant: Dependant,
     bypass_scope_version: bool = False,
 ) -> bool | None:
+    if lenient_issubclass is _DEFAULT_LENIENT_ISSUBCLASS:
+        if not isinstance(type_annotation, type):
+            return None
+        try:
+            if not issubclass(type_annotation, _NON_FIELD_PARAM_BASES):
+                return None
+        except TypeError:
+            pass
     if lenient_issubclass(type_annotation, Request):
         if bypass_scope_version:
             object.__setattr__(dependant, "request_param_name", param_name)

@@ -81,8 +81,9 @@ class _ScopeTrackedList(list[_T]):
         self._mark_mutated()
 
     def append(self, value: _T, /) -> None:
-        super().append(value)
-        self._mark_mutated()
+        list.append(self, value)
+        if self._armed or self._plan_armed:
+            self._mark_mutated()
 
     def extend(self, values: Iterable[_T], /) -> None:
         super().extend(values)
@@ -214,6 +215,41 @@ class Dependant:
         scope: Literal["function", "request"] | None = None,
         concurrency: _DependencyConcurrency | None = None,
     ) -> None:
+        if type(self) is Dependant:
+            _DEP_SET_PATH_PARAMS(
+                self, _ScopeTrackedList() if path_params is None else path_params
+            )
+            _DEP_SET_QUERY_PARAMS(
+                self, _ScopeTrackedList() if query_params is None else query_params
+            )
+            _DEP_SET_HEADER_PARAMS(
+                self, _ScopeTrackedList() if header_params is None else header_params
+            )
+            _DEP_SET_COOKIE_PARAMS(
+                self, _ScopeTrackedList() if cookie_params is None else cookie_params
+            )
+            _DEP_SET_BODY_PARAMS(
+                self, _ScopeTrackedList() if body_params is None else body_params
+            )
+            _DEP_SET_DEPENDENCIES(
+                self, _ScopeTrackedList() if dependencies is None else dependencies
+            )
+            _DEP_SET_NAME(self, name)
+            _DEP_SET_CALL(self, call)
+            _DEP_SET_REQUEST_PARAM_NAME(self, request_param_name)
+            _DEP_SET_WEBSOCKET_PARAM_NAME(self, websocket_param_name)
+            _DEP_SET_HTTP_CONNECTION_PARAM_NAME(self, http_connection_param_name)
+            _DEP_SET_RESPONSE_PARAM_NAME(self, response_param_name)
+            _DEP_SET_BACKGROUND_TASKS_PARAM_NAME(self, background_tasks_param_name)
+            _DEP_SET_SECURITY_SCOPES_PARAM_NAME(self, security_scopes_param_name)
+            _DEP_SET_OWN_OAUTH_SCOPES(self, own_oauth_scopes)
+            _DEP_SET_PARENT_OAUTH_SCOPES(self, parent_oauth_scopes)
+            _DEP_SET_USE_CACHE(self, use_cache)
+            _DEP_SET_PATH(self, path)
+            _DEP_SET_SCOPE(self, scope)
+            _DEP_SET_CONCURRENCY(self, concurrency)
+            _DEP_SET_RUNTIME_CACHE(self, None)
+            return
         _set = object.__setattr__
         _set(
             self,
@@ -718,6 +754,105 @@ def _is_async_gen_callable(call: Callable[..., Any] | None) -> bool:
     if call is None:
         return False  # pragma: no cover
     return _is_async_gen_callable_cached(call)
+
+
+_CO_ANY_GENERATOR = _CO_GENERATOR | _CO_ASYNC_GENERATOR
+_DEFAULT_MOD_IS_GEN_CALLABLE: Any = _is_gen_callable
+_DEFAULT_MOD_IS_ASYNC_GEN_CALLABLE: Any = _is_async_gen_callable
+_DEP_DICT: Any = Dependant.__dict__
+_DEP_SET_PATH_PARAMS: Any = _DEP_DICT["path_params"].__set__
+_DEP_SET_QUERY_PARAMS: Any = _DEP_DICT["query_params"].__set__
+_DEP_SET_HEADER_PARAMS: Any = _DEP_DICT["header_params"].__set__
+_DEP_SET_COOKIE_PARAMS: Any = _DEP_DICT["cookie_params"].__set__
+_DEP_SET_BODY_PARAMS: Any = _DEP_DICT["body_params"].__set__
+_DEP_SET_DEPENDENCIES: Any = _DEP_DICT["dependencies"].__set__
+_DEP_SET_NAME: Any = _DEP_DICT["name"].__set__
+_DEP_SET_CALL: Any = _DEP_DICT["call"].__set__
+_DEP_SET_REQUEST_PARAM_NAME: Any = _DEP_DICT["request_param_name"].__set__
+_DEP_SET_WEBSOCKET_PARAM_NAME: Any = _DEP_DICT["websocket_param_name"].__set__
+_DEP_SET_HTTP_CONNECTION_PARAM_NAME: Any = _DEP_DICT[
+    "http_connection_param_name"
+].__set__
+_DEP_SET_RESPONSE_PARAM_NAME: Any = _DEP_DICT["response_param_name"].__set__
+_DEP_SET_BACKGROUND_TASKS_PARAM_NAME: Any = _DEP_DICT[
+    "background_tasks_param_name"
+].__set__
+_DEP_SET_SECURITY_SCOPES_PARAM_NAME: Any = _DEP_DICT[
+    "security_scopes_param_name"
+].__set__
+_DEP_SET_OWN_OAUTH_SCOPES: Any = _DEP_DICT["own_oauth_scopes"].__set__
+_DEP_SET_PARENT_OAUTH_SCOPES: Any = _DEP_DICT["parent_oauth_scopes"].__set__
+_DEP_SET_USE_CACHE: Any = _DEP_DICT["use_cache"].__set__
+_DEP_SET_PATH: Any = _DEP_DICT["path"].__set__
+_DEP_SET_SCOPE: Any = _DEP_DICT["scope"].__set__
+_DEP_SET_CONCURRENCY: Any = _DEP_DICT["concurrency"].__set__
+_DEP_SET_RUNTIME_CACHE: Any = _DEP_DICT["_runtime_cache"].__set__
+
+
+def _new_dependant_slotted(
+    *,
+    path_params: list[ModelField],
+    query_params: list[ModelField],
+    header_params: list[ModelField],
+    cookie_params: list[ModelField],
+    body_params: list[ModelField],
+    dependencies: list[Dependant],
+    name: str | None,
+    call: Callable[..., Any] | None,
+    request_param_name: str | None,
+    websocket_param_name: str | None,
+    http_connection_param_name: str | None,
+    response_param_name: str | None,
+    background_tasks_param_name: str | None,
+    security_scopes_param_name: str | None,
+    own_oauth_scopes: list[str] | None,
+    parent_oauth_scopes: list[str] | None,
+    use_cache: bool,
+    path: str | None,
+    scope: Literal["function", "request"] | None,
+    concurrency: _DependencyConcurrency | None,
+) -> Dependant:
+    dep = object.__new__(Dependant)
+    _DEP_SET_PATH_PARAMS(dep, path_params)
+    _DEP_SET_QUERY_PARAMS(dep, query_params)
+    _DEP_SET_HEADER_PARAMS(dep, header_params)
+    _DEP_SET_COOKIE_PARAMS(dep, cookie_params)
+    _DEP_SET_BODY_PARAMS(dep, body_params)
+    _DEP_SET_DEPENDENCIES(dep, dependencies)
+    _DEP_SET_NAME(dep, name)
+    _DEP_SET_CALL(dep, call)
+    _DEP_SET_REQUEST_PARAM_NAME(dep, request_param_name)
+    _DEP_SET_WEBSOCKET_PARAM_NAME(dep, websocket_param_name)
+    _DEP_SET_HTTP_CONNECTION_PARAM_NAME(dep, http_connection_param_name)
+    _DEP_SET_RESPONSE_PARAM_NAME(dep, response_param_name)
+    _DEP_SET_BACKGROUND_TASKS_PARAM_NAME(dep, background_tasks_param_name)
+    _DEP_SET_SECURITY_SCOPES_PARAM_NAME(dep, security_scopes_param_name)
+    _DEP_SET_OWN_OAUTH_SCOPES(dep, own_oauth_scopes)
+    _DEP_SET_PARENT_OAUTH_SCOPES(dep, parent_oauth_scopes)
+    _DEP_SET_USE_CACHE(dep, use_cache)
+    _DEP_SET_PATH(dep, path)
+    _DEP_SET_SCOPE(dep, scope)
+    _DEP_SET_CONCURRENCY(dep, concurrency)
+    _DEP_SET_RUNTIME_CACHE(dep, None)
+    return dep
+
+
+def _is_any_gen_callable_fast(call: Callable[..., Any] | None) -> bool:
+    if call is None:
+        return False  # pragma: no cover
+    if (
+        type(call) is types.FunctionType
+        and inspect.isgeneratorfunction is _DEFAULT_IS_GENERATOR_FUNCTION
+        and inspect.isasyncgenfunction is _DEFAULT_IS_ASYNC_GEN_FUNCTION
+        and _is_gen_callable is _DEFAULT_MOD_IS_GEN_CALLABLE
+        and _is_async_gen_callable is _DEFAULT_MOD_IS_ASYNC_GEN_CALLABLE
+    ):
+        if call.__code__.co_flags & _CO_ANY_GENERATOR:
+            return True
+        d = call.__dict__
+        if not d or ("__wrapped__" not in d and "__call__" not in d):
+            return False
+    return _is_async_gen_callable(call) or _is_gen_callable(call)
 
 
 def _is_coroutine_callable_uncached(call: Callable[..., Any]) -> bool:
