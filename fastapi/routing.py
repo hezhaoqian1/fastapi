@@ -119,6 +119,13 @@ from fastapi.dependencies.utils import (
     solve_dependencies,
 )
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import (
+    _DEFAULT_HTTP_EXCEPTION_HANDLER,
+    _DEFAULT_REQUEST_VALIDATION_EXCEPTION_HANDLER,
+    _FAST_EXCEPTION_DECLINED,
+    _try_build_fast_http_exception_parts,
+    _try_build_fast_validation_exception_parts,
+)
 from fastapi.exceptions import (
     EndpointContext,
     FastAPIError,
@@ -214,6 +221,13 @@ _CAN_FAST_GET_ROUTE_PATH: bool = (
     and _DEFAULT_GET_ROUTE_PATH.__module__ == "starlette._utils"
     and _DEFAULT_GET_ROUTE_PATH.__qualname__ == "get_route_path"
     and not hasattr(_DEFAULT_GET_ROUTE_PATH, "__wrapped__")
+)
+_DEFAULT_IS_ASYNC_CALLABLE: Any = is_async_callable
+_CAN_FAST_IS_ASYNC_CALLABLE: bool = (
+    isinstance(_DEFAULT_IS_ASYNC_CALLABLE, types.FunctionType)
+    and _DEFAULT_IS_ASYNC_CALLABLE.__module__ == "starlette._utils"
+    and _DEFAULT_IS_ASYNC_CALLABLE.__qualname__ == "is_async_callable"
+    and not hasattr(_DEFAULT_IS_ASYNC_CALLABLE, "__wrapped__")
 )
 _DEFAULT_STRING_CONVERTOR = StringConvertor
 _DEFAULT_STRING_CONVERTOR_CONVERT: Any = StringConvertor.convert
@@ -10827,12 +10841,12 @@ class _FusedAPIRouteApp:
                     handler = lookup_exc_handler(exception_handlers, exc)
                 if handler is None:
                     raise exc
-                if manage_mw_astack and mw_stack is None:
-                    if lazy_stacks_box is not None:
-                        mw_stack = lazy_stacks_box[0]
-                    if mw_stack is None:
-                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
-                        scope[mw_context_name] = mw_stack
+                if (
+                    manage_mw_astack
+                    and mw_stack is None
+                    and lazy_stacks_box is not None
+                ):
+                    mw_stack = lazy_stacks_box[0]
                 await self._handle_matched_exception(
                     exc,
                     handler,
@@ -10843,6 +10857,9 @@ class _FusedAPIRouteApp:
                     active_started_box,
                     can_fast_create_req,
                     False,
+                    manage_mw_astack and mw_stack is None,
+                    mw_context_name,
+                    previous_mw_astack,
                 )
         except BaseException as mw_exc:
             if manage_mw_astack and mw_stack is None and lazy_stacks_box is not None:
@@ -11867,25 +11884,175 @@ class _FusedAPIRouteApp:
         active_started_box: list[bool],
         can_fast_create_req: bool,
         body_read_without_headers: bool,
+        need_mw_stack: bool = False,
+        mw_context_name: str = "fastapi_middleware_astack",
+        previous_mw_astack: Any = _SCOPE_MISSING,
     ) -> None:
         if active_started_box[0]:
             raise RuntimeError(
                 "Caught handled exception, but response already started."
             ) from exc
-        ts_exc = _FusedTrackedSend(send, active_started_box)
-        if request is None:
-            request = _create_request_obj(scope, receive, ts_exc, can_fast_create_req)
+        req_fast_ok = (
+            _CAN_FAST_CREATE_REQUEST
+            and Request is _DEFAULT_STARLETTE_REQUEST
+            and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+            and _DEFAULT_STARLETTE_REQUEST.__init__ is _DEFAULT_STARLETTE_REQUEST_INIT
+            and _DEFAULT_HTTP_CONNECTION.__new__ is object.__new__
+            and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
+        )
+        if (
+            (
+                handler is _DEFAULT_HTTP_EXCEPTION_HANDLER
+                or handler is _DEFAULT_REQUEST_VALIDATION_EXCEPTION_HANDLER
+            )
+            and _CAN_FAST_IS_ASYNC_CALLABLE
+            and is_async_callable is _DEFAULT_IS_ASYNC_CALLABLE
+            and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable")
+            is _DEFAULT_IS_ASYNC_CALLABLE
+            and scope.get("type") == "http"
+            and (request is not None or req_fast_ok)
+            and (
+                not body_read_without_headers
+                or (
+                    _CAN_FAST_HEADERS
+                    and Request.headers is _DEFAULT_HTTP_CONN_HEADERS
+                    and Headers is _DEFAULT_HEADERS
+                    and _DEFAULT_HEADERS.__init__ is _DEFAULT_HEADERS_INIT
+                    and _STARLETTE_REQ_QP_NS.get("Headers") is _DEFAULT_HEADERS
+                )
+            )
+        ):
+            fast_res: Any = (
+                _try_build_fast_http_exception_parts(exc)
+                if handler is _DEFAULT_HTTP_EXCEPTION_HANDLER
+                else _try_build_fast_validation_exception_parts(exc)
+            )
+            if type(fast_res) is tuple:
+                status_code, raw_headers, body = fast_res
+                active_started_box[0] = True
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": status_code,
+                        "headers": raw_headers,
+                    }
+                )
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": body,
+                    }
+                )
+                exc.__traceback__ = None
+                return
+            if fast_res is not _FAST_EXCEPTION_DECLINED:
+                if fast_res is not None:
+                    local_fb_mw: Any = None
+                    if need_mw_stack:
+                        local_fb_mw = _DEFAULT_ASYNC_EXIT_STACK()
+                        scope[mw_context_name] = local_fb_mw
+                    try:
+                        ts_fb = _FusedTrackedSend(send, active_started_box)
+                        await fast_res(scope, receive, ts_fb)
+                    except BaseException as fb_exc:
+                        if local_fb_mw is not None:
+                            try:
+                                fb_has_cbs = bool(
+                                    local_fb_mw.__dict__["_exit_callbacks"]
+                                )
+                            except KeyError:
+                                fb_has_cbs = True
+                            if fb_has_cbs:
+                                if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    local_fb_mw,
+                                    type(fb_exc),
+                                    fb_exc,
+                                    fb_exc.__traceback__,
+                                ):
+                                    raise
+                            else:
+                                raise
+                        else:
+                            raise
+                    else:
+                        if local_fb_mw is not None:
+                            try:
+                                fb_cbs = local_fb_mw.__dict__["_exit_callbacks"]
+                            except KeyError:
+                                await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                    local_fb_mw, None, None, None
+                                )
+                            else:
+                                if fb_cbs:
+                                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                                        local_fb_mw, None, None, None
+                                    )
+                    finally:
+                        if local_fb_mw is not None:
+                            if previous_mw_astack is _SCOPE_MISSING:
+                                scope.pop(mw_context_name, None)
+                            else:
+                                scope[mw_context_name] = previous_mw_astack
+                exc.__traceback__ = None
+                return
+        local_mw_stack: Any = None
+        if need_mw_stack:
+            local_mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
+            scope[mw_context_name] = local_mw_stack
+        try:
+            ts_exc = _FusedTrackedSend(send, active_started_box)
+            if request is None:
+                request = _create_request_obj(
+                    scope, receive, ts_exc, can_fast_create_req and req_fast_ok
+                )
+            else:
+                request._send = ts_exc
+                if body_read_without_headers and "_headers" not in request.__dict__:
+                    _ = request.headers
+            if is_async_callable(handler):
+                exc_response = await handler(request, exc)
+            else:
+                exc_response = await run_in_threadpool(handler, request, exc)
+            if exc_response is not None:
+                await exc_response(scope, receive, ts_exc)
+            exc.__traceback__ = None
+        except BaseException as exc_err:
+            if local_mw_stack is not None:
+                try:
+                    has_cbs = bool(local_mw_stack.__dict__["_exit_callbacks"])
+                except KeyError:
+                    has_cbs = True
+                if has_cbs:
+                    if not await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                        local_mw_stack,
+                        type(exc_err),
+                        exc_err,
+                        exc_err.__traceback__,
+                    ):
+                        raise
+                else:
+                    raise
+            else:
+                raise
         else:
-            request._send = ts_exc
-            if body_read_without_headers and "_headers" not in request.__dict__:
-                _ = request.headers
-        if is_async_callable(handler):
-            exc_response = await handler(request, exc)
-        else:
-            exc_response = await run_in_threadpool(handler, request, exc)
-        if exc_response is not None:
-            await exc_response(scope, receive, ts_exc)
-        exc.__traceback__ = None
+            if local_mw_stack is not None:
+                try:
+                    cbs = local_mw_stack.__dict__["_exit_callbacks"]
+                except KeyError:
+                    await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                        local_mw_stack, None, None, None
+                    )
+                else:
+                    if cbs:
+                        await _DEFAULT_ASYNC_EXIT_STACK_AEXIT(
+                            local_mw_stack, None, None, None
+                        )
+        finally:
+            if local_mw_stack is not None:
+                if previous_mw_astack is _SCOPE_MISSING:
+                    scope.pop(mw_context_name, None)
+                else:
+                    scope[mw_context_name] = previous_mw_astack
 
     async def _call_from_fastapi(
         self,
@@ -13786,12 +13953,12 @@ class _FusedAPIRouteApp:
                     handler = lookup_exc_handler(exception_handlers, exc)
                 if handler is None:
                     raise exc
-                if manage_mw_astack and mw_stack is None:
-                    if lazy_stacks_box is not None:
-                        mw_stack = lazy_stacks_box[0]
-                    if mw_stack is None:
-                        mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
-                        scope[mw_context_name] = mw_stack
+                if (
+                    manage_mw_astack
+                    and mw_stack is None
+                    and lazy_stacks_box is not None
+                ):
+                    mw_stack = lazy_stacks_box[0]
                 await self._handle_matched_exception(
                     exc,
                     handler,
@@ -13802,6 +13969,9 @@ class _FusedAPIRouteApp:
                     active_started_box,
                     can_fast_create_req,
                     body_read_without_headers,
+                    manage_mw_astack and mw_stack is None,
+                    mw_context_name,
+                    previous_mw_astack,
                 )
         except BaseException as mw_exc:
             if manage_mw_astack and mw_stack is None and lazy_stacks_box is not None:

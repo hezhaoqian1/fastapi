@@ -13,6 +13,11 @@ from fastapi._body_limit import AppBodyLimitMiddleware
 from fastapi._form_limits import _FormLimits
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.exception_handlers import (
+    _DEFAULT_HTTP_EXCEPTION_HANDLER,
+    _DEFAULT_REQUEST_VALIDATION_EXCEPTION_HANDLER,
+    _FAST_EXCEPTION_DECLINED,
+    _try_build_fast_http_exception_parts,
+    _try_build_fast_validation_exception_parts,
     http_exception_handler,
     request_validation_exception_handler,
     websocket_request_validation_exception_handler,
@@ -42,6 +47,7 @@ from fastapi.telemetry._asgi import (
 from fastapi.types import DecoratedCallable, IncEx
 from fastapi.utils import generate_unique_id
 from starlette._exception_handler import wrap_app_handling_exceptions
+from starlette._utils import is_async_callable
 from starlette.applications import Starlette
 from starlette.datastructures import State
 from starlette.exceptions import HTTPException
@@ -96,6 +102,7 @@ _CAN_MARK_COROUTINE_CALLABLE: bool = sys.version_info >= (3, 12)
 _DEFAULT_ROUTER_CALL: Any = Router.__call__
 _DEFAULT_API_ROUTER_APP: Any = routing._DEFAULT_API_ROUTER_APP
 _DEFAULT_GET_ROUTE_PATH: Any = routing._DEFAULT_GET_ROUTE_PATH
+_CAN_FAST_CREATE_REQUEST: bool = routing._CAN_FAST_CREATE_REQUEST
 _ROUTING_NS: dict[str, Any] = routing.__dict__
 _DEFAULT_ASYNC_EXIT_STACK_INIT: Any = _DEFAULT_ASYNC_EXIT_STACK.__init__
 _FUSED_API_ROUTE_APP = routing._FusedAPIRouteApp
@@ -103,6 +110,13 @@ _FUSED_API_ROUTE_APP_CALL: Any = routing._FusedAPIRouteApp.__call__
 _FUSED_API_WS_APP = routing._FusedAPIWebSocketApp
 _FUSED_API_WS_APP_CALL: Any = routing._FusedAPIWebSocketApp.__call__
 _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS: Any = wrap_app_handling_exceptions
+_DEFAULT_IS_ASYNC_CALLABLE: Any = is_async_callable
+_CAN_FAST_IS_ASYNC_CALLABLE: bool = (
+    isinstance(_DEFAULT_IS_ASYNC_CALLABLE, types.FunctionType)
+    and _DEFAULT_IS_ASYNC_CALLABLE.__module__ == "starlette._utils"
+    and _DEFAULT_IS_ASYNC_CALLABLE.__qualname__ == "is_async_callable"
+    and not hasattr(_DEFAULT_IS_ASYNC_CALLABLE, "__wrapped__")
+)
 _STARLETTE_ERR_MW_NS: dict[str, Any] = (
     _DEFAULT_SERVER_ERROR_MW_CALL.__globals__
     if isinstance(_DEFAULT_SERVER_ERROR_MW_CALL, types.FunctionType)
@@ -305,6 +319,66 @@ async def _handle_inner_exception(
         raise RuntimeError(
             "Caught handled exception, but response already started."
         ) from exc
+    if (
+        scope_type == "http"
+        and (
+            handler is _DEFAULT_HTTP_EXCEPTION_HANDLER
+            or handler is _DEFAULT_REQUEST_VALIDATION_EXCEPTION_HANDLER
+        )
+        and _CAN_FAST_IS_ASYNC_CALLABLE
+        and _CAN_FAST_CREATE_REQUEST
+        and _STARLETTE_EXC_HANDLER_NS.get("is_async_callable")
+        is _DEFAULT_IS_ASYNC_CALLABLE
+        and _STARLETTE_EXC_MW_NS.get("Request") is _DEFAULT_STARLETTE_REQUEST
+        and _DEFAULT_STARLETTE_REQUEST.__new__ is object.__new__
+        and _DEFAULT_STARLETTE_REQUEST.__init__ is _DEFAULT_STARLETTE_REQUEST_INIT
+        and _DEFAULT_HTTP_CONNECTION.__new__ is object.__new__
+        and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
+    ):
+        fast_res: Any = (
+            _try_build_fast_http_exception_parts(exc)
+            if handler is _DEFAULT_HTTP_EXCEPTION_HANDLER
+            else _try_build_fast_validation_exception_parts(exc)
+        )
+        if type(fast_res) is tuple:
+            status_code, raw_headers, body = fast_res
+            if type(response_send) is _StartedSend:
+                response_send.started = True
+                raw_send = response_send._send
+                await raw_send(
+                    {
+                        "type": "http.response.start",
+                        "status": status_code,
+                        "headers": raw_headers,
+                    }
+                )
+                await raw_send(
+                    {
+                        "type": "http.response.body",
+                        "body": body,
+                    }
+                )
+            else:
+                await response_send(
+                    {
+                        "type": "http.response.start",
+                        "status": status_code,
+                        "headers": raw_headers,
+                    }
+                )
+                await response_send(
+                    {
+                        "type": "http.response.body",
+                        "body": body,
+                    }
+                )
+            exc.__traceback__ = None
+            return
+        if fast_res is not _FAST_EXCEPTION_DECLINED:
+            if fast_res is not None:
+                await fast_res(scope, receive, response_send)
+            exc.__traceback__ = None
+            return
     conn: Any
     if scope_type == "http":
         try:

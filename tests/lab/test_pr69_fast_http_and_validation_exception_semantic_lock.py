@@ -1,11 +1,19 @@
 import asyncio
+import cProfile
+import gc
 import json
+import pstats
+import subprocess
+import sys
+import tracemalloc
+import weakref
 from collections.abc import AsyncIterator
 from http import HTTPStatus
 from typing import Annotated, Any
 
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
+from fastapi import applications as apps_mod
 from fastapi import exception_handlers as eh_mod
 from fastapi import routing as routing_mod
 from fastapi.exceptions import RequestValidationError
@@ -1038,3 +1046,364 @@ def test_pr69_custom_handlers_and_monkeypatch_fallback_matrix(
         assert adv_render_hits == 1
     finally:
         monkeypatch.setattr(JSONResponse, "render", orig_render)
+
+
+def test_pr69_structural_cprofile_zero_cellvars_leak_and_dynamic_app_gc() -> None:
+    # 1. Zero cellvars & tight locals on all hot functions
+    eh_any: Any = eh_mod
+    apps_any: Any = apps_mod
+    routing_any: Any = routing_mod
+    hot_fns = [
+        eh_any._try_build_fast_http_exception_parts,
+        eh_any._try_build_fast_validation_exception_parts,
+        routing_any._FusedAPIRouteApp._handle_matched_exception,
+        routing_any._FusedAPIRouteApp._call_from_fastapi,
+        apps_any._handle_inner_exception,
+        FastAPI.__call__,
+        apps_any._FastExceptionMiddleware.__call__,
+    ]
+    for fn in hot_fns:
+        assert fn.__code__.co_cellvars == (), f"{fn} unexpectedly has cellvars"
+    assert routing_any._FusedAPIRouteApp._call_from_fastapi.__code__.co_nlocals <= 100
+
+    # 2. cProfile confirms 0 calls to slow handler/Response/Request/AsyncExitStack machinery
+    app = FastAPI()
+
+    class _Order(BaseModel):
+        item: str
+        qty: int
+
+    @app.get("/e404")
+    async def e404() -> dict[str, str]:
+        raise HTTPException(status_code=404, detail="Item not found")
+
+    @app.get("/e401")
+    async def e401() -> dict[str, str]:
+        raise HTTPException(
+            status_code=401,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    @app.get("/e204")
+    async def e204() -> None:
+        raise HTTPException(status_code=204)
+
+    @app.get("/only-get")
+    async def only_get() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.post("/orders")
+    async def orders(o: _Order) -> dict[str, Any]:
+        return {"item": o.item, "qty": o.qty}
+
+    @app.get("/search")
+    async def search(limit: int) -> dict[str, int]:
+        return {"limit": limit}
+
+    cors_app = FastAPI()
+    cors_app.add_middleware(
+        CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+    )
+
+    @cors_app.get("/e401")
+    async def cors_e401() -> dict[str, str]:
+        raise HTTPException(
+            status_code=401,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Warm all routes
+    async def _hit_all() -> None:
+        assert (await _raw_asgi_http(app, "/e404"))[0] == 404
+        assert (await _raw_asgi_http(app, "/e401"))[0] == 401
+        assert (await _raw_asgi_http(app, "/e204"))[0] == 204
+        assert (await _raw_asgi_http(app, "/missing"))[0] == 404
+        assert (await _raw_asgi_http(app, "/only-get", method="POST"))[0] == 405
+        assert (
+            await _raw_asgi_http(
+                app,
+                "/orders",
+                method="POST",
+                body=b'{"item":"book","qty":"bad"}',
+                headers=[(b"content-type", b"application/json")],
+            )
+        )[0] == 422
+        assert (await _raw_asgi_http(app, "/search", query_string=b"limit=abc"))[
+            0
+        ] == 422
+        assert (
+            await _raw_asgi_http(
+                cors_app, "/e401", headers=[(b"origin", b"https://example.com")]
+            )
+        )[0] == 401
+
+    async def _profile_all() -> dict[tuple[str, int, str], Any]:
+        for _ in range(5):
+            await _hit_all()
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(30):
+            await _hit_all()
+        pr.disable()
+        st: Any = pstats.Stats(pr)
+        stats_map: dict[tuple[str, int, str], Any] = st.stats
+        return stats_map
+
+    stats = asyncio.run(_profile_all())
+    forbidden_funcs = {
+        "http_exception_handler",
+        "request_validation_exception_handler",
+        "is_async_callable",
+        "_create_request_obj",
+        "init_headers",
+        "render",
+    }
+    for (filename, _lineno, funcname), (cc, _nc, _tt, _ct, _callers) in stats.items():
+        norm = filename.replace("\\", "/")
+        if funcname in forbidden_funcs and ("fastapi/" in norm or "starlette/" in norm):
+            raise AssertionError(
+                f"Slow error helper {funcname} in {filename} called {cc} times"
+            )
+        if funcname == "__init__" and (
+            norm.endswith("starlette/responses.py")
+            or norm.endswith("starlette/requests.py")
+            or norm.endswith("contextlib.py")
+        ):
+            raise AssertionError(
+                f"Slow __init__ in {filename} called {cc} times on fast error path"
+            )
+        if funcname == "__call__" and norm.endswith("starlette/responses.py"):
+            raise AssertionError(
+                f"Response.__call__ in {filename} called {cc} times on fast error path"
+            )
+
+    # 3. Steady-state gc.disable() zero-leak verification across 1,600 error requests
+    async def _check_leak() -> int:
+        for _ in range(20):
+            await _hit_all()
+        gc.collect()
+        gc.disable()
+        tracemalloc.start()
+        try:
+            for _ in range(100):
+                await _hit_all()
+            snap1 = tracemalloc.take_snapshot()
+            for _ in range(200):
+                await _hit_all()
+            snap2 = tracemalloc.take_snapshot()
+        finally:
+            tracemalloc.stop()
+            gc.enable()
+            gc.collect()
+        diff = snap2.compare_to(snap1, "filename")
+        return sum(
+            d.size_diff
+            for d in diff
+            if "fastapi" in str(d.traceback).lower() and d.size_diff > 0
+        )
+
+    assert asyncio.run(_check_leak()) == 0
+
+    # 4. Dynamic ephemeral FastAPI app GC test (0/20 retained)
+    refs: list[weakref.ref[FastAPI]] = []
+
+    def _run_one_ephemeral() -> None:
+        ep_app = FastAPI()
+
+        @ep_app.get("/err")
+        async def _ep_err() -> dict[str, str]:
+            raise HTTPException(status_code=401, detail="no", headers={"X-A": "1"})
+
+        @ep_app.get("/q")
+        async def _ep_q(x: int) -> dict[str, int]:
+            return {"x": x}
+
+        assert asyncio.run(_raw_asgi_http(ep_app, "/err"))[0] == 401
+        assert asyncio.run(_raw_asgi_http(ep_app, "/missing"))[0] == 404
+        assert asyncio.run(_raw_asgi_http(ep_app, "/err", method="POST"))[0] == 405
+        assert (
+            asyncio.run(_raw_asgi_http(ep_app, "/q", query_string=b"x=bad"))[0] == 422
+        )
+        refs.append(weakref.ref(ep_app))
+
+    for _ in range(20):
+        _run_one_ephemeral()
+    gc.collect()
+    alive = sum(1 for r in refs if r() is not None)
+    assert alive == 0, f"{alive}/20 ephemeral FastAPI apps leaked after error requests"
+
+
+def test_pr69_gate2_descriptor_class_headers_provenance_and_none_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+
+    @app.get("/del-hdr")
+    async def del_hdr() -> dict[str, str]:
+        exc = HTTPException(status_code=400, detail="boom")
+        del exc.headers
+        raise exc
+
+    cred_exc = HTTPException(status_code=401, detail="secret")
+
+    @app.get("/cred")
+    async def cred() -> dict[str, str]:
+        raise cred_exc
+
+    rve_exc = RequestValidationError(
+        [{"type": "orig", "loc": ("query", "a"), "msg": "orig"}]
+    )
+
+    @app.get("/rve-prop")
+    async def rve_prop() -> dict[str, str]:
+        raise rve_exc
+
+    # Finding 1a: del exc.headers + class-level HTTPException.headers must be preserved
+    with monkeypatch.context() as mp:
+        mp.setattr(HTTPException, "headers", {"X-Class": "1"}, raising=False)
+        st, hdrs, body = asyncio.run(_raw_asgi_http(app, "/del-hdr"))
+        assert st == 400
+        assert dict(hdrs).get(b"x-class") == b"1"
+        assert body == b'{"detail":"boom"}'
+
+    # Finding 1b: Class-level property / __getattribute__ on HTTPException & RequestValidationError
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            HTTPException, "detail", property(lambda self: "redacted"), raising=False
+        )
+        st_c, _, body_c = asyncio.run(_raw_asgi_http(app, "/cred"))
+        assert st_c == 401
+        assert body_c == b'{"detail":"redacted"}'
+
+    ga_hits = 0
+    orig_ga = BaseException.__getattribute__
+
+    def _spy_ga(self: Any, name: str) -> Any:
+        nonlocal ga_hits
+        if name == "detail":
+            ga_hits += 1
+            return "via-getattribute"
+        return orig_ga(self, name)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(HTTPException, "__getattribute__", _spy_ga)
+        st_ga, _, body_ga = asyncio.run(_raw_asgi_http(app, "/cred"))
+        assert st_ga == 401
+        assert body_ga == b'{"detail":"via-getattribute"}'
+    assert ga_hits >= 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            RequestValidationError,
+            "_errors",
+            property(
+                lambda self: [
+                    {"type": "prop", "loc": ("query", "a"), "msg": "from-prop"}
+                ]
+            ),
+            raising=False,
+        )
+        st_r, _, body_r = asyncio.run(_raw_asgi_http(app, "/rve-prop"))
+        assert st_r == 422
+        assert b"from-prop" in body_r
+
+    # Finding 2: Pre-import APM wraps on Response.__init__, ValidationException.errors, and Request.__init__
+    probe_script = "\n".join(
+        [
+            "import asyncio",
+            "from starlette.requests import Request",
+            "from starlette.responses import Response",
+            "from fastapi.exceptions import ValidationException",
+            "hits = {'resp_init': 0, 'rve_errors': 0, 'req_init': 0}",
+            "orig_ri = Response.__init__",
+            "def wrap_ri(self, *a, **kw):",
+            "    hits['resp_init'] += 1",
+            "    return orig_ri(self, *a, **kw)",
+            "Response.__init__ = wrap_ri",
+            "orig_re = ValidationException.errors",
+            "def wrap_re(self):",
+            "    hits['rve_errors'] += 1",
+            "    return orig_re(self)",
+            "ValidationException.errors = wrap_re",
+            "orig_rqi = Request.__init__",
+            "def wrap_rqi(self, *a, **kw):",
+            "    hits['req_init'] += 1",
+            "    return orig_rqi(self, *a, **kw)",
+            "Request.__init__ = wrap_rqi",
+            "from fastapi import FastAPI, HTTPException",
+            "app = FastAPI()",
+            "@app.get('/e204')",
+            "async def e204(): raise HTTPException(status_code=204)",
+            "@app.get('/q')",
+            "async def q(x: int): return {'x': x}",
+            "async def call(path, qs=b''):",
+            "    sc = {'type':'http','asgi':{'version':'3.0'},'http_version':'1.1','method':'GET','scheme':'http','path':path,'raw_path':path.encode(),'query_string':qs,'root_path':'','headers':[],'client':('127.0.0.1',1),'server':('test',80)}",
+            "    st = 0",
+            "    async def recv(): return {'type':'http.request','body':b'','more_body':False}",
+            "    async def send(m):",
+            "        nonlocal st",
+            "        if m['type'] == 'http.response.start': st = m['status']",
+            "    await app(sc, recv, send)",
+            "    return st",
+            "async def main():",
+            "    assert await call('/e204') == 204",
+            "    assert await call('/q', b'x=bad') == 422",
+            "    assert await call('/missing') == 404",
+            "    assert hits['resp_init'] >= 3, hits",
+            "    assert hits['rve_errors'] >= 1, hits",
+            "    assert hits['req_init'] >= 3, hits",
+            "asyncio.run(main())",
+        ]
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Pre-import wrap probe failed:\n{res.stderr}"
+
+    # Finding 3: Mid-encoding monkeypatch replacing eh_mod.JSONResponse with callable returning None
+    # must NOT fall through and invoke jsonable_encoder / JSONResponse a second time.
+    none_app = FastAPI()
+    none_je_calls = 0
+    none_jr_calls = 0
+    eh_any: Any = eh_mod
+    orig_eh_jr = eh_any.JSONResponse
+
+    class _ReturnNoneTrigger:
+        def __iter__(self) -> Any:
+            nonlocal none_je_calls
+            none_je_calls += 1
+
+            def _return_none(*args: Any, **kwargs: Any) -> Any:
+                nonlocal none_jr_calls
+                none_jr_calls += 1
+                return None
+
+            monkeypatch.setattr(eh_mod, "JSONResponse", _return_none)
+            return iter([("k", "v")])
+
+    @none_app.get("/none422")
+    async def none422() -> dict[str, str]:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "none",
+                    "loc": ("body",),
+                    "msg": "bad",
+                    "ctx": {"e": _ReturnNoneTrigger()},
+                }
+            ]
+        )
+
+    try:
+        st_n, _, body_n = asyncio.run(_raw_asgi_http(none_app, "/none422"))
+        assert st_n == 0
+        assert body_n == b""
+        assert none_je_calls == 1
+        assert none_jr_calls == 1
+    finally:
+        monkeypatch.setattr(eh_mod, "JSONResponse", orig_eh_jr)

@@ -3,6 +3,7 @@ import types
 from typing import Any, overload
 
 from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import HTTPException as FastAPIHTTPException
 from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from fastapi.utils import is_body_allowed_for_status_code
 from fastapi.websockets import WebSocket, WebSocketState
@@ -55,12 +56,58 @@ _C_VALIDATION_JSON_ENCODE: Any = (
     if _CAN_FAST_C_VALIDATION_JSON
     else None
 )
+_DEFAULT_RESPONSE = Response
 _DEFAULT_JSON_RESPONSE = JSONResponse
 _DEFAULT_RESPONSE_INIT: Any = Response.__init__
+_DEFAULT_RESPONSE_RENDER: Any = Response.render
+_DEFAULT_RESPONSE_INIT_HEADERS: Any = Response.init_headers
+_DEFAULT_RESPONSE_CALL: Any = Response.__call__
 _DEFAULT_JSON_RESPONSE_INIT: Any = JSONResponse.__init__
 _DEFAULT_JSON_RESPONSE_RENDER: Any = JSONResponse.render
 _DEFAULT_JSON_RESPONSE_INIT_HEADERS: Any = JSONResponse.init_headers
 _DEFAULT_JSONABLE_ENCODER = jsonable_encoder
+_DEFAULT_WEBSOCKET = WebSocket
+_DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE: Any = is_body_allowed_for_status_code
+_DEFAULT_STARLETTE_HTTP_EXCEPTION = HTTPException
+_DEFAULT_FASTAPI_HTTP_EXCEPTION = FastAPIHTTPException
+_DEFAULT_REQUEST_VALIDATION_ERROR = RequestValidationError
+_DEFAULT_RVE_ERRORS: Any = RequestValidationError.errors
+_FAST_EXCEPTION_DECLINED = object()
+_CONTENT_LENGTH_BYTES: tuple[bytes, ...] = tuple(
+    str(i).encode("latin-1") for i in range(1024)
+)
+_CAN_FAST_RESPONSE_CALL: bool = (
+    isinstance(_DEFAULT_RESPONSE_INIT, types.FunctionType)
+    and _DEFAULT_RESPONSE_INIT.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_INIT.__qualname__ == "Response.__init__"
+    and not hasattr(_DEFAULT_RESPONSE_INIT, "__wrapped__")
+    and isinstance(_DEFAULT_RESPONSE_INIT_HEADERS, types.FunctionType)
+    and _DEFAULT_RESPONSE_INIT_HEADERS.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_INIT_HEADERS.__qualname__ == "Response.init_headers"
+    and not hasattr(_DEFAULT_RESPONSE_INIT_HEADERS, "__wrapped__")
+    and isinstance(_DEFAULT_RESPONSE_CALL, types.FunctionType)
+    and _DEFAULT_RESPONSE_CALL.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_CALL.__qualname__ == "Response.__call__"
+    and not hasattr(_DEFAULT_RESPONSE_CALL, "__wrapped__")
+    and isinstance(_DEFAULT_RESPONSE_RENDER, types.FunctionType)
+    and _DEFAULT_RESPONSE_RENDER.__module__ == "starlette.responses"
+    and _DEFAULT_RESPONSE_RENDER.__qualname__ == "Response.render"
+    and not hasattr(_DEFAULT_RESPONSE_RENDER, "__wrapped__")
+    and isinstance(_DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE, types.FunctionType)
+    and _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE.__module__ == "fastapi.utils"
+    and _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE.__qualname__
+    == "is_body_allowed_for_status_code"
+    and not hasattr(_DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE, "__wrapped__")
+    and Response.__new__ is object.__new__
+    and Response.media_type is None
+    and Response.charset == "utf-8"
+)
+_CAN_FAST_RVE_ERRORS: bool = (
+    isinstance(_DEFAULT_RVE_ERRORS, types.FunctionType)
+    and _DEFAULT_RVE_ERRORS.__module__ == "fastapi.exceptions"
+    and _DEFAULT_RVE_ERRORS.__qualname__ == "ValidationException.errors"
+    and not hasattr(_DEFAULT_RVE_ERRORS, "__wrapped__")
+)
 _STARLETTE_RESPONSES_NS: dict[str, Any] = (
     _DEFAULT_JSON_RESPONSE_RENDER.__globals__
     if isinstance(_DEFAULT_JSON_RESPONSE_RENDER, types.FunctionType)
@@ -295,4 +342,232 @@ async def websocket_request_validation_exception_handler(
 ) -> None:
     await websocket.close(
         code=WS_1008_POLICY_VIOLATION, reason=jsonable_encoder(exc.errors())
+    )
+
+
+_DEFAULT_HTTP_EXCEPTION_HANDLER = http_exception_handler
+_DEFAULT_REQUEST_VALIDATION_EXCEPTION_HANDLER = request_validation_exception_handler
+
+
+def _try_build_fast_http_exception_parts(
+    exc: Exception,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes] | object:
+    exc_type = type(exc)
+    if (
+        (
+            exc_type is not _DEFAULT_FASTAPI_HTTP_EXCEPTION
+            and exc_type is not _DEFAULT_STARLETTE_HTTP_EXCEPTION
+        )
+        or not _CAN_FAST_RESPONSE_CALL
+        or exc_type.__getattribute__ is not BaseException.__getattribute__
+        or hasattr(exc_type, "__getattr__")
+        or hasattr(exc_type, "status_code")
+        or hasattr(exc_type, "headers")
+        or hasattr(exc_type, "detail")
+        or WebSocket is not _DEFAULT_WEBSOCKET
+        or is_body_allowed_for_status_code
+        is not _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE
+    ):
+        return _FAST_EXCEPTION_DECLINED
+    exc_dict = exc.__dict__
+    if "headers" not in exc_dict:
+        return _FAST_EXCEPTION_DECLINED
+    status_code = exc_dict.get("status_code")
+    if type(status_code) is not int or status_code == 205:
+        return _FAST_EXCEPTION_DECLINED
+    headers = exc_dict["headers"]
+    if headers is not None and type(headers) is not dict:
+        return _FAST_EXCEPTION_DECLINED
+    if status_code < 200 or status_code in (204, 304):
+        if not (
+            Response is _DEFAULT_RESPONSE
+            and Response.__new__ is object.__new__
+            and Response.__init__ is _DEFAULT_RESPONSE_INIT
+            and Response.render is _DEFAULT_RESPONSE_RENDER
+            and Response.init_headers is _DEFAULT_RESPONSE_INIT_HEADERS
+            and Response.__call__ is _DEFAULT_RESPONSE_CALL
+            and Response.media_type is None
+            and Response.charset == "utf-8"
+        ):
+            return _FAST_EXCEPTION_DECLINED
+        if headers is None:
+            return status_code, [], b""
+        raw_headers: list[tuple[bytes, bytes]] = []
+        for k, v in headers.items():
+            if type(k) is not str or type(v) is not str:
+                return _FAST_EXCEPTION_DECLINED
+            raw_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+        return status_code, raw_headers, b""
+    if "detail" not in exc_dict:
+        return _FAST_EXCEPTION_DECLINED
+    if not (
+        _CAN_FAST_VALIDATION_JSON_RESPONSE
+        and JSONResponse is _DEFAULT_JSON_RESPONSE
+        and JSONResponse.__new__ is object.__new__
+        and Response.__init__ is _DEFAULT_RESPONSE_INIT
+        and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+        and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+        and JSONResponse.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+        and JSONResponse.__call__ is _DEFAULT_RESPONSE_CALL
+        and JSONResponse.media_type == "application/json"
+        and JSONResponse.charset == "utf-8"
+        and _STARLETTE_RESPONSES_NS.get("json") is json
+        and json.dumps is _DEFAULT_JSON_DUMPS
+        and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+        and json.JSONEncoder.__new__ is object.__new__
+        and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+        and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+        and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+        and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+        and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+        and _JSON_ENCODER_NS.get("encode_basestring") is _DEFAULT_ENCODE_BASESTRING
+    ):
+        return _FAST_EXCEPTION_DECLINED
+    detail = exc_dict["detail"]
+    detail_type = type(detail)
+    if detail_type is str:
+        if _CAN_FAST_C_VALIDATION_JSON and callable(_DEFAULT_ENCODE_BASESTRING):
+            body = ('{"detail":' + _DEFAULT_ENCODE_BASESTRING(detail) + "}").encode()
+        else:
+            body = _VALIDATION_JSON_ENCODE({"detail": detail}).encode()
+    elif detail is None:
+        body = b'{"detail":null}'
+    elif _is_pure_json_validation_value(detail):
+        if _C_VALIDATION_JSON_ENCODE is not None:
+            body = "".join(_C_VALIDATION_JSON_ENCODE({"detail": detail}, 0)).encode()
+        else:
+            body = _VALIDATION_JSON_ENCODE({"detail": detail}).encode()
+    else:
+        return _FAST_EXCEPTION_DECLINED
+    body_len = len(body)
+    cl_bytes = (
+        _CONTENT_LENGTH_BYTES[body_len]
+        if body_len < 1024
+        else str(body_len).encode("latin-1")
+    )
+    if headers is None:
+        return (
+            status_code,
+            [
+                (b"content-length", cl_bytes),
+                (b"content-type", b"application/json"),
+            ],
+            body,
+        )
+    raw_headers = []
+    has_cl = False
+    has_ct = False
+    for k, v in headers.items():
+        if type(k) is not str or type(v) is not str:
+            return _FAST_EXCEPTION_DECLINED
+        kb = k.lower().encode("latin-1")
+        if kb == b"content-length":
+            has_cl = True
+        elif kb == b"content-type":
+            has_ct = True
+        raw_headers.append((kb, v.encode("latin-1")))
+    if not has_cl:
+        raw_headers.append((b"content-length", cl_bytes))
+    if not has_ct:
+        raw_headers.append((b"content-type", b"application/json"))
+    return status_code, raw_headers, body
+
+
+def _try_build_fast_validation_exception_parts(
+    exc: Exception,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes] | Response | object:
+    if not (
+        _CAN_FAST_VALIDATION_JSON_RESPONSE
+        and _CAN_FAST_RESPONSE_CALL
+        and _CAN_FAST_RVE_ERRORS
+        and type(exc) is _DEFAULT_REQUEST_VALIDATION_ERROR
+        and _DEFAULT_REQUEST_VALIDATION_ERROR.__getattribute__
+        is BaseException.__getattribute__
+        and not hasattr(_DEFAULT_REQUEST_VALIDATION_ERROR, "__getattr__")
+        and not hasattr(_DEFAULT_REQUEST_VALIDATION_ERROR, "_errors")
+        and _DEFAULT_REQUEST_VALIDATION_ERROR.errors is _DEFAULT_RVE_ERRORS
+        and JSONResponse is _DEFAULT_JSON_RESPONSE
+        and JSONResponse.__new__ is object.__new__
+        and Response.__init__ is _DEFAULT_RESPONSE_INIT
+        and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+        and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+        and JSONResponse.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+        and JSONResponse.__call__ is _DEFAULT_RESPONSE_CALL
+        and JSONResponse.media_type == "application/json"
+        and JSONResponse.charset == "utf-8"
+        and _STARLETTE_RESPONSES_NS.get("json") is json
+        and json.dumps is _DEFAULT_JSON_DUMPS
+        and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+        and json.JSONEncoder.__new__ is object.__new__
+        and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+        and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+        and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+        and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+        and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+        and _JSON_ENCODER_NS.get("encode_basestring") is _DEFAULT_ENCODE_BASESTRING
+        and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
+    ):
+        return _FAST_EXCEPTION_DECLINED
+    exc_dict = exc.__dict__
+    if "errors" in exc_dict or "_errors" not in exc_dict:
+        return _FAST_EXCEPTION_DECLINED
+    errors = exc_dict["_errors"]
+    if _is_pure_json_validation_value(errors):
+        if _C_VALIDATION_JSON_ENCODE is not None:
+            body = "".join(_C_VALIDATION_JSON_ENCODE({"detail": errors}, 0)).encode()
+        else:
+            body = _VALIDATION_JSON_ENCODE({"detail": errors}).encode()
+    else:
+        detail = _DEFAULT_JSONABLE_ENCODER(errors)
+        if not (
+            JSONResponse is _DEFAULT_JSON_RESPONSE
+            and JSONResponse.__new__ is object.__new__
+            and Response.__init__ is _DEFAULT_RESPONSE_INIT
+            and JSONResponse.__init__ is _DEFAULT_JSON_RESPONSE_INIT
+            and JSONResponse.render is _DEFAULT_JSON_RESPONSE_RENDER
+            and JSONResponse.init_headers is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
+            and JSONResponse.__call__ is _DEFAULT_RESPONSE_CALL
+            and JSONResponse.media_type == "application/json"
+            and JSONResponse.charset == "utf-8"
+            and _STARLETTE_RESPONSES_NS.get("json") is json
+            and json.dumps is _DEFAULT_JSON_DUMPS
+            and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+            and json.JSONEncoder.__new__ is object.__new__
+            and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+            and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+            and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+            and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+            and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+            and _JSON_ENCODER_NS.get("encode_basestring") is _DEFAULT_ENCODE_BASESTRING
+        ):
+            return JSONResponse(status_code=422, content={"detail": detail})
+        if _CAN_FAST_C_VALIDATION_JSON and callable(_DEFAULT_C_MAKE_ENCODER):
+            body = "".join(
+                _DEFAULT_C_MAKE_ENCODER(
+                    {},
+                    _DEFAULT_JSON_ENCODER_DEFAULT,
+                    _DEFAULT_ENCODE_BASESTRING,
+                    None,
+                    ":",
+                    ",",
+                    False,
+                    False,
+                    False,
+                )({"detail": detail}, 0)
+            ).encode()
+        else:
+            body = _VALIDATION_JSON_ENCODE({"detail": detail}).encode()
+    body_len = len(body)
+    cl_bytes = (
+        _CONTENT_LENGTH_BYTES[body_len]
+        if body_len < 1024
+        else str(body_len).encode("latin-1")
+    )
+    return (
+        422,
+        [
+            (b"content-length", cl_bytes),
+            (b"content-type", b"application/json"),
+        ],
+        body,
     )
