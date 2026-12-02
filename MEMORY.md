@@ -9,7 +9,8 @@
 - **只本地提交，暂停 `git push`**：GitHub 登录尚未恢复，**不要运行 `git push`**，等用户明确通知后再推。
 - **子代理模型规则**：派子代理一律使用 `Model: "inherit"`（Neon xhigh），**不要显式指定旧模型 key**（曾触发 `unknown model key MODEL_PLACEHOLDER_M535`）。
 - **开发流程与门禁**：严格「Step 0 语义锁测试在未改生产代码前跑绿并提交 → 实现 → 静态检查 + Gate-1 全量 `pytest` + Gate-2 `Model: "inherit"` 只读对抗 diff 审查 → 双通过后本地提交」；零作弊门禁（新增/修改代码及测试中零 `pytest.skip` / `.skip(` / `xfail` / `# type: ignore` / `# ty: ignore` / `# noqa` / `time.sleep`）；不改原生 `tests/` 断言；Windows PowerShell 5.1 命令串联用 `;` 不用 `&&`。
-- **子代理 / 后台任务**：当前常驻只读 `diff-reviewer`（Neon xhigh `inherit`）：`3eec275d-a45c-4ce8-a00c-f10517aa050b`（PR #57–#64 连续 8 个 PR 全部精准把关并 `APPROVE`，0 压缩，状态极佳）；常驻深度调研 `deep-investigator`：`c325a5fd-53d8-4ea0-a840-da48008af0af`（PR #58–#65 调研，状态清晰）；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-2412`（`*/15 * * * *`）。遵循更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`：同角色长期复用不按时间换。
+- **子代理 / 后台任务**：原常驻只读 `diff-reviewer`（`3eec275d-a45c-4ce8-a00c-f10517aa050b`，11.5h / 420K tokens / PR #57–#65 连续 9 个 PR 零漏网 `APPROVE`）已按用户要求在 PR #65 审完落盘后光荣退役交接，下个 PR 按需新建全新 `diff-reviewer`（`Model: "inherit"`）；常驻深度调研 `deep-investigator`：`c325a5fd-53d8-4ea0-a840-da48008af0af`（PR #58–#65 调研，558 行 0 压缩，状态清晰）；15 分钟守护心跳：`c649fbcf-be00-44c3-b5df-f35a825d96e4/task-3089`（`*/15 * * * *`）。遵循更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`：同角色长期复用，仅在上下文偏重/忘事时交接换新。
+- **当前硬件约束（2026-12-02 10:21 用户告知）**：宿主机可用内存紧张（仅剩 ~1+ GB），当前阶段**仅跑单 worker 定向测试**，**全量 6,200+ 测试等内存宽松后再开 1 worker 补跑**（PR #65 已过 55 文件单 worker `889 passed, 0 failed` + Gate-2 `APPROVE`，待内存宽松后补跑单 worker 全量回归）。
 
 ### 2. 近期已完成并提交（均在 `ai-lab/fastapi-hardening` 本地，双门禁全过）
 - **`5eb27ee`（PR #52）**：受约束标量 Header 快速提取 + `_PlanNode` 位置参数分发 + 惰性 `dependency_cache`（`6,108 passed`；6 层纯 async DI `-20.5%`，5 层含 yield `-9.6%`）。
@@ -46,12 +47,12 @@
 - **`162a4c1`（Step 0）+ `0eb3f7f`（PR #64）**：用户中间件友好的外层 + 内层融合快路径（单生产文件 `fastapi/applications.py`：拆分 `_handle_inner_exception` / `_handle_server_error_exception`、3 阶段 `build_middleware_stack` 捕获无 `.app` 闭包中间件 `user_mw_entry`、`_FastExceptionMiddleware` [`nlocals=23`, `co_cellvars=()`]、`FastAPI.__call__` 外壳旁路 [`nlocals=33`, `co_cellvars=()`] + Python 3.12+ `markcoroutinefunction(_StartedSend)` / 3.11 `_call_user_mw_with_coro_send`，`6,209 passed`，`diff-reviewer` `3eec275d` Pass-3 `APPROVE`）。
   - 隔离 ASGI 5 对 A/B（`162a4c1 → PR #64`）：`pure_asgi_mw_health` calls **`-32.0%`**（`1.24×–1.30×`, 4/5）、`cors_health_no_origin` calls **`-21.9%`**（`1.35×–1.36×`）、`cors_health_origin` calls **`-19.0%`**（`1.22×–1.41×`）、`cors_single_origin` calls **`-16.8%`**（`1.23×–1.28×`）、`cors_multi2_origin` calls **`-15.5%`**、`cors_post_json_origin` calls **`-12.4%`**、`gzip_json` calls **`-9.9%`**、`bhm_http_mw` calls **`-7.5%`（`-52 calls/req`）**、`cors_err_404` calls **`-6.6%`**，`no_mw_health` `+0.0%` 零回归，`gc.disable()` FastAPI 净泄漏 **`0 B`**，动态 App GC `0/20`。
   - 200 路由 `bench_uvicorn_realistic.py --profile`（`uvicorn_pr64_committed.json`）：零回归，RSS Peak **`87.18 MiB`**（`-0.05 MiB`），`tracemalloc` Peak **`0.253 MiB`**。
+- **`6879b89`（Step 0）+ `5157a4d`（PR #65）**：WebSocket 运行时融合与 O(1) 直达分发（仅 2 生产文件 `fastapi/routing.py`、`fastapi/applications.py`：`_TrackedWebSocketSend` + `_FusedAPIWebSocketApp` [零闭包 `nlocals=46`] + `_AppDispatchState` `direct_static_ws`/`direct_single_param_ws`/`ws_prior_route_dicts` + `APIRouter._resolve_direct_ws` [`nlocals=28`] + `FastAPI.__call__`/`_FastExceptionMiddleware.__call__` WS 融合；单 worker 55 文件 `889 passed, 0 failed`，`diff-reviewer` `3eec275d` Pass-2 `APPROVE`）。
+  - 200 路由隔离 5 对 ASGI A/B（`6879b89 → PR #65`）：`ws_with_cors_mw` **`2.67×`（5/5, calls `-68.2%`）**、`ws_simple_included` **`2.64×`（5/5, calls `-67.9%`）**、`ws_single_param_included` **`1.78×`（5/5, calls `-66.1%`）**、`ws_top_single_param` **`1.77×`（5/5）**、`ws_di_auth_included` **`1.64×`（5/5, calls `-62.9%`）**、`ws_top_static` **`1.64×`（5/5）**、`ws_yield_dep` **`1.64×`（5/5, calls `-62.5%`）**、`ws_burst_50msgs` **`1.57×`（4/5, `-184 calls/conn`）**、`ws_validation_1008` **`1.56×`（5/5, calls `-60.2%`）**、`http_health_control` `+0.0%` 零回归；**`gc.disable()` 1,800 次 WS 连接 FastAPI 净滞留 `3,187,200 B (3.04 MiB) → 0 B`**，动态 WS App GC `0/20`。
 
 ### 3. 下一步计划
-- **PR #65（已由 `deep-investigator` `c325a5fd` 出具完整蓝图，立即开始 Step 0 语义锁测试）**：**WebSocket 运行时融合与 O(1) 直达分发**（`26_ws_simple 137 → ~50–55 calls [-60% ~ -64%]`，`27_ws_di_auth 156 → ~68–74 calls [-53% ~ -56%]`，外加每条出站 WS 消息消除 2 层包装与 1 个协程帧）：
-  - 支柱 1：`_TrackedWebSocketSend`（`msg_type != "websocket.send"` 首分支零协程）+ `_FusedAPIWebSocketApp`（零闭包 `co_cellvars == ()`，真实 `AsyncExitStack.__new__` 0 调用入 `scope`，直调 `r_pos_plan.call_fn(session)` / `_execute_compiled_plan[_sync](..., want_pos_args=True)`，严格对齐 `scope="function"` → `BackgroundTasks` → `scope="request"` 销毁顺序与 `websocket.http.response` 拒绝语义）；
-  - 支柱 2：`_AppDispatchState` 扩展 `direct_static_ws` / `direct_single_param_ws`（HTTP-only 应用空字典零开销）+ `APIRouter._resolve_direct_ws`（含 `APIWebSocketRoute.__setattr__` 全属性失效与 `scope["route"] = eff_ws_route` 对齐）；
-  - 支柱 3：`FastAPI.__call__` 与 `_FastExceptionMiddleware.__call__` 接入 `elif scope_type == "websocket":` 直达融合（绝不改变 HTTP 热路径、DI 顺序与异常传播语义）。
+- **待宿主机内存宽松时补跑一次单 worker 全量 `pytest`（覆盖 PR #65）**；
+- **PR #66 调研与选型**：新建全新只读 `diff-reviewer`（接替已退役的 `3eec275d`），结合剩余热点画像挑下一高 ROI 优化项（例如多参 WebSocket 前缀树直达、剩余 HTTP/DI 微路径或启动/OpenAPI 进一步精简，先测现状再动）。
 
 ### 6. 常用测试与基准命令（PowerShell 5.1，严格单重任务不并发）
 ```powershell
