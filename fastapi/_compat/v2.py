@@ -2595,7 +2595,7 @@ def _is_plain_json_value(value: Any, depth: int = 0) -> bool:
     if vt is dict:
         next_depth = depth + 1
         for k, v in value.items():
-            if type(k) is not str or k.startswith("_sa"):
+            if type(k) is not str or (k and k[0] == "_" and k.startswith("_sa")):
                 return False
             if type(v) in _PLAIN_JSON_SCALAR_TYPES:
                 continue

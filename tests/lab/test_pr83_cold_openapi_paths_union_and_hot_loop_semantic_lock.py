@@ -1,14 +1,18 @@
 """PR #83 Step 0 Semantic Lock: Cold OpenAPI Paths Smart-Union Bypass & Hot-Loop Cleanup."""
 
+import cProfile
 import gc
 import json
+import pstats
 import threading
+import warnings
 import weakref
 from typing import Annotated, Any
 
 import pytest
 from fastapi import APIRouter, Cookie, Depends, FastAPI, Header, Path, Query, Security
 from fastapi.openapi import utils as openapi_utils
+from fastapi.openapi.models import OpenAPI, Reference
 from fastapi.openapi.utils import get_openapi
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -312,3 +316,249 @@ def test_pr83_concurrent_openapi_and_dynamic_app_gc() -> None:
         del da
     gc.collect()
     assert sum(1 for r in refs if r() is not None) == 0
+
+
+def test_pr83_structural_cprofile_and_path_union_bypass_verified() -> None:
+    """Structural cProfile, strict/rebuild guards, and param-bearing paths union bypass."""
+
+    def shared_dep(token: str = "t") -> str:
+        return token
+
+    app = FastAPI(title="PR83 Structural 150")
+    for r in range(3):
+        sub = APIRouter(prefix=f"/g{r}")
+        for j in range(50):
+
+            def _make(ri: int, ji: int) -> Any:
+                if ji % 2 == 0:
+
+                    async def ep_g(
+                        item_id: int,
+                        q: str | None = None,
+                        dep: Annotated[str, Depends(shared_dep)] = "",
+                    ) -> _PR83Item:
+                        return _PR83Item(id=item_id, name=f"{q or dep}-{ri}-{ji}")
+
+                    ep_g.__name__ = f"g_{ri}_{ji}"
+                    return ep_g
+
+                async def ep_p(
+                    item_id: int,
+                    body: _PR83Item,
+                    dep: Annotated[str, Depends(shared_dep)] = "",
+                ) -> _PR83Item:
+                    return _PR83Item(id=item_id, name=f"{body.name}-{dep}")
+
+                ep_p.__name__ = f"p_{ri}_{ji}"
+                return ep_p
+
+            if j % 2 == 0:
+                sub.get(f"/r_{r}_{j}/{{item_id:int}}")(_make(r, j))
+            else:
+                sub.post(f"/r_{r}_{j}/{{item_id:int}}")(_make(r, j))
+        app.include_router(sub)
+
+    assert openapi_utils._can_skip_param_path_item_validation() is True
+
+    pr = cProfile.Profile()
+    pr.enable()
+    schema = app.openapi()
+    pr.disable()
+
+    assert len(schema["paths"]) == 150
+    ref = _reference_full_openapi(app)
+    assert json.dumps(schema, sort_keys=False) == json.dumps(ref, sort_keys=False)
+
+    st: Any = pstats.Stats(pr)
+    je_calls = 0
+    plain_calls = 0
+    pm_calls = 0
+    for (fname, _ln, fn), (cc, _nc, _tt, _ct, _callers) in st.stats.items():
+        norm = fname.replace("\\", "/").lower()
+        if norm.endswith("encoders.py") and fn == "jsonable_encoder":
+            je_calls += cc
+        elif norm.endswith("_compat/v2.py") and fn == "_is_plain_json_value":
+            plain_calls += cc
+        elif (
+            norm.endswith("openapi/utils.py")
+            and fn == "_get_param_model_and_flat_fields"
+        ):
+            pm_calls += cc
+
+    assert je_calls == 0, f"jsonable_encoder called {je_calls} times"
+    assert plain_calls <= 80, f"_is_plain_json_value called {plain_calls} times"
+    assert pm_calls == 0, f"_get_param_model_and_flat_fields called {pm_calls} times"
+
+    # Guard 1: OpenAPI.model_config["strict"] = True disables param-path union skip.
+    orig_strict = OpenAPI.model_config.get("strict", False)
+    try:
+        OpenAPI.model_config["strict"] = True
+        assert openapi_utils._can_skip_param_path_item_validation() is False
+    finally:
+        if orig_strict:
+            OpenAPI.model_config["strict"] = orig_strict
+        else:
+            OpenAPI.model_config.pop("strict", None)
+
+    # Guard 2: OpenAPI.model_rebuild(force=True) invalidates validator cache and re-verifies.
+    OpenAPI.model_rebuild(force=True)
+    assert openapi_utils._can_skip_param_path_item_validation() is True
+    assert openapi_utils._VERIFIED_PARAM_PATH_SKIP[0] is OpenAPI.__pydantic_validator__
+
+
+def test_pr83_gate2_hardening_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lock all Gate-2 Pass-1 [P1]/[P2] hardening edge cases."""
+
+    # 1. [P1 #1a] Non-exact-str key (bytes) in paths mixed with param-bearing path
+    # must preserve PathItem validation (minimum=5.0 float) and emit zero warnings.
+    app_bytes = FastAPI(title="PR83 BytesPath")
+
+    @app_bytes.get("/p/{item_id:int}")
+    async def ep_p(item_id: int) -> dict[str, int]:
+        return {"id": item_id}
+
+    @app_bytes.get(
+        "/s",
+        responses={
+            200: {
+                "description": "OK",
+                "content": {
+                    "application/json": {"schema": {"type": "integer", "minimum": 5}}
+                },
+            }
+        },
+    )
+    async def ep_s() -> int:
+        return 5
+
+    route_any: Any = app_bytes.routes[-1]
+    route_any.path_format = b"/s"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        schema_b = get_openapi(
+            title=app_bytes.title, version=app_bytes.version, routes=app_bytes.routes
+        )
+    assert not caught, f"Unexpected warnings: {[str(w.message) for w in caught]}"
+    sch_b = schema_b["paths"]["/s"]["get"]["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]
+    assert type(sch_b["minimum"]) is float and sch_b["minimum"] == 5.0
+    ref_b = _reference_full_openapi(app_bytes)
+    assert schema_b == ref_b
+
+    # 1b. [P1 #1b] str subclass key in paths mixed with param-bearing path must
+    # not bypass OpenAPI validation / key normalization.
+    class _MyPathStr(str):
+        pass
+
+    app_sub = FastAPI(title="PR83 SubStrPath")
+
+    @app_sub.get("/p/{item_id:int}")
+    async def ep_sub_p(item_id: int) -> dict[str, int]:
+        return {"id": item_id}
+
+    @app_sub.get("/s")
+    async def ep_sub_s() -> dict[str, int]:
+        return {"ok": 1}
+
+    route_sub_any: Any = app_sub.routes[-1]
+    route_sub_any.path_format = _MyPathStr("/s")
+    schema_sub = get_openapi(
+        title=app_sub.title, version=app_sub.version, routes=app_sub.routes
+    )
+    assert all(type(k) is str for k in schema_sub["paths"])
+    assert schema_sub == _reference_full_openapi(app_sub)
+
+    # 2. [P2 #2a] Monkeypatching OpenAPI.__init__ must observe full paths dict.
+    app_init = FastAPI(title="PR83 InitSpy")
+
+    @app_init.get("/p/{item_id:int}")
+    async def ep_init_p(item_id: int) -> dict[str, int]:
+        return {"id": item_id}
+
+    seen_init_paths: list[dict[str, Any]] = []
+    orig_init = OpenAPI.__init__
+
+    def _spy_init(self: Any, /, **data: Any) -> None:
+        seen_init_paths.append(dict(data.get("paths") or {}))
+        orig_init(self, **data)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(OpenAPI, "__init__", _spy_init)
+        _ = get_openapi(title="t", version="1", routes=app_init.routes)
+    assert len(seen_init_paths) == 1
+    assert "/p/{item_id}" in seen_init_paths[0]
+
+    # 2b. [P2 #2b] Overriding OpenAPI.model_post_init must observe full paths & preserve mutations.
+    seen_post_paths: list[list[str]] = []
+
+    def _spy_post_init(self: Any, context: Any) -> None:
+        if isinstance(self.paths, dict):
+            seen_post_paths.append(list(self.paths.keys()))
+            self.paths["/injected"] = {"x-injected": True}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(OpenAPI, "model_post_init", _spy_post_init)
+        mp.setattr(OpenAPI, "__pydantic_post_init__", "model_post_init")
+        OpenAPI.model_rebuild(force=True)
+        try:
+            assert openapi_utils._can_skip_param_path_item_validation() is False
+            s_post = get_openapi(title="t", version="1", routes=app_init.routes)
+        finally:
+            mp.undo()
+            OpenAPI.model_rebuild(force=True)
+    assert seen_post_paths == [["/p/{item_id}"]]
+    assert s_post["paths"]["/injected"] == {"x-injected": True}
+
+    # 2c. [P2 #2c] String-mutating OpenAPI.model_config (str_to_lower=True) must
+    # still transform param-bearing path keys.
+    app_lower = FastAPI(title="PR83 Lower")
+
+    @app_lower.get("/Items/{item_id:int}")
+    async def ep_lower(item_id: int) -> dict[str, int]:
+        return {"id": item_id}
+
+    orig_lower = OpenAPI.model_config.get("str_to_lower")
+    try:
+        OpenAPI.model_config["str_to_lower"] = True
+        OpenAPI.model_rebuild(force=True)
+        s_lower = get_openapi(title="t", version="1", routes=app_lower.routes)
+        assert "/items/{item_id}" in s_lower["paths"]
+        assert "/Items/{item_id}" not in s_lower["paths"]
+    finally:
+        if orig_lower is None:
+            OpenAPI.model_config.pop("str_to_lower", None)
+        else:
+            OpenAPI.model_config["str_to_lower"] = orig_lower
+        OpenAPI.model_rebuild(force=True)
+
+    # 2d. [P2 #2d] Reference.model_config["populate_by_name"] = True must disable skip
+    # so {"ref": ..., "in": "query"} matches Reference strictly just like baseline.
+    orig_pbn = Reference.model_config.get("populate_by_name")
+    try:
+        Reference.model_config["populate_by_name"] = True
+        OpenAPI.model_rebuild(force=True)
+        assert openapi_utils._can_skip_param_path_item_validation() is False
+    finally:
+        if orig_pbn is None:
+            Reference.model_config.pop("populate_by_name", None)
+        else:
+            Reference.model_config["populate_by_name"] = orig_pbn
+        OpenAPI.model_rebuild(force=True)
+
+    # 3. [P2 #3] str subclass method overriding .lower() must be invoked.
+    class _CustomMethod(str):
+        def lower(self) -> str:
+            return "x-get"
+
+    app_meth = FastAPI(title="PR83 CustomMethod")
+
+    async def ep_meth() -> dict[str, int]:
+        return {"ok": 1}
+
+    app_meth.add_api_route("/m", ep_meth, methods=["GET"])
+    route_meth_any: Any = app_meth.routes[-1]
+    route_meth_any.methods = {_CustomMethod("GET")}
+    s_meth = app_meth.openapi()
+    assert "x-get" in s_meth["paths"]["/m"]
+    assert "get" not in s_meth["paths"]["/m"]

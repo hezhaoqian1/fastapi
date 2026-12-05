@@ -42,7 +42,13 @@ from fastapi.dependencies.utils import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import FastAPIDeprecationWarning
 from fastapi.openapi.constants import METHODS_WITH_BODY, REF_PREFIX
-from fastapi.openapi.models import OpenAPI
+from fastapi.openapi.models import (
+    OpenAPI,
+    Operation,
+    Parameter,
+    PathItem,
+    Reference,
+)
 from fastapi.params import Body, ParamTypes, Path
 from fastapi.responses import Response
 from fastapi.sse import _SSE_EVENT_SCHEMA
@@ -53,7 +59,7 @@ from fastapi.utils import (
     is_body_allowed_for_status_code,
 )
 from pydantic import AliasChoices, AliasPath, BaseModel
-from pydantic_core import SchemaSerializer
+from pydantic_core import SchemaSerializer, SchemaValidator
 from starlette.responses import JSONResponse
 from starlette.routing import BaseRoute
 
@@ -123,9 +129,21 @@ _DEFAULT_GET_COMPUTED_SCOPE = _get_computed_scope
 _DEFAULT_USES_SCOPES = _uses_scopes
 _DEFAULT_JSONABLE_ENCODER: Any = jsonable_encoder
 _DEFAULT_OPENAPI_MODEL: Any = OpenAPI
+_DEFAULT_OPENAPI_INIT: Any = OpenAPI.__init__
+_DEFAULT_BASE_MODEL_INIT: Any = BaseModel.__init__
+_DEFAULT_OPENAPI_MODEL_POST_INIT: Any = OpenAPI.model_post_init
+_DEFAULT_BASE_MODEL_POST_INIT: Any = BaseModel.model_post_init
 _DEFAULT_OPENAPI_MODEL_DUMP: Any = OpenAPI.model_dump
 _DEFAULT_BASE_MODEL_DUMP: Any = BaseModel.model_dump
 _DEFAULT_OPENAPI_SERIALIZER_TYPE: Any = SchemaSerializer
+_DEFAULT_OPENAPI_VALIDATOR_TYPE: Any = SchemaValidator
+_PATH_ITEM_GUARDED_MODELS: tuple[Any, ...] = (
+    OpenAPI,
+    PathItem,
+    Operation,
+    Parameter,
+    Reference,
+)
 _DEFAULT_JSON_LOADS: Any = json.loads
 _DEFAULT_GET_DEFINITIONS: Any = get_definitions
 _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD: Any = get_schema_from_model_field
@@ -135,6 +153,130 @@ _PARAM_IN_PATH: str = ParamTypes.path.value
 _PARAM_IN_QUERY: str = ParamTypes.query.value
 _PARAM_IN_HEADER: str = ParamTypes.header.value
 _PARAM_IN_COOKIE: str = ParamTypes.cookie.value
+_PATH_ITEM_OPERATION_KEYS: tuple[str, ...] = (
+    "get",
+    "put",
+    "post",
+    "delete",
+    "options",
+    "head",
+    "patch",
+    "trace",
+)
+_STANDARD_HTTP_METHOD_LOWER: dict[str, str] = {
+    "GET": "get",
+    "POST": "post",
+    "PUT": "put",
+    "DELETE": "delete",
+    "PATCH": "patch",
+    "OPTIONS": "options",
+    "HEAD": "head",
+    "TRACE": "trace",
+}
+_VERIFIED_PARAM_PATH_SKIP: tuple[Any, bool] = (None, False)
+
+
+def _is_unhooked_schema_validator(validator: Any) -> bool:
+    if type(validator) is _DEFAULT_OPENAPI_VALIDATOR_TYPE:
+        return True
+    inner = getattr(validator, "_schema_validator", None)
+    if type(inner) is _DEFAULT_OPENAPI_VALIDATOR_TYPE:
+        vp = getattr(validator, "validate_python", None)
+        return type(vp) is types.BuiltinMethodType and vp.__self__ is inner
+    return False
+
+
+def _can_skip_param_path_item_validation() -> bool:
+    global _VERIFIED_PARAM_PATH_SKIP
+    if (
+        OpenAPI is not _DEFAULT_OPENAPI_MODEL
+        or OpenAPI.__init__ is not _DEFAULT_OPENAPI_INIT
+        or BaseModel.__init__ is not _DEFAULT_BASE_MODEL_INIT
+        or OpenAPI.__new__ is not object.__new__
+        or OpenAPI.model_post_init is not _DEFAULT_OPENAPI_MODEL_POST_INIT
+        or BaseModel.model_post_init is not _DEFAULT_BASE_MODEL_POST_INIT
+    ):
+        return False
+    oai_cfg = OpenAPI.model_config
+    if (
+        oai_cfg.get("strict")
+        or oai_cfg.get("str_strip_whitespace")
+        or oai_cfg.get("str_to_lower")
+        or oai_cfg.get("str_to_upper")
+        or oai_cfg.get("str_min_length") is not None
+        or oai_cfg.get("str_max_length") is not None
+    ):
+        return False
+    ref_cfg = Reference.model_config
+    if ref_cfg.get("validate_by_name") or ref_cfg.get("populate_by_name"):
+        return False
+    for model_cls in _PATH_ITEM_GUARDED_MODELS:
+        if (
+            model_cls.model_post_init is not _DEFAULT_BASE_MODEL_POST_INIT
+            or getattr(model_cls, "__pydantic_post_init__", None) is not None
+        ):
+            return False
+        decs = getattr(model_cls, "__pydantic_decorators__", None)
+        if decs is not None and (
+            decs.model_validators or decs.field_validators or decs.root_validators
+        ):
+            return False
+    if not OpenAPI.__pydantic_complete__:
+        OpenAPI.model_rebuild()
+    validator = OpenAPI.__pydantic_validator__
+    if not _is_unhooked_schema_validator(validator):
+        return False
+    cached_validator, cached_ok = _VERIFIED_PARAM_PATH_SKIP
+    if cached_validator is validator:
+        return cached_ok
+    try:
+        probe_paths: dict[str, Any] = {
+            f"/{in_val}": {
+                "get": {
+                    "responses": {"200": {"description": "OK"}},
+                    "parameters": [
+                        {
+                            "name": "p",
+                            "in": in_val,
+                            "required": True,
+                            "schema": {"type": "string"},
+                        }
+                    ],
+                }
+            }
+            for in_val in ("path", "query", "header", "cookie")
+        }
+        probe_model = OpenAPI(
+            openapi="3.1.0",
+            info={"title": "", "version": ""},
+            paths=probe_paths,
+        )
+        ok = (
+            isinstance(probe_model.paths, dict)
+            and len(probe_model.paths) == 4
+            and all(
+                type(probe_model.paths.get(f"/{in_val}")) is dict
+                for in_val in ("path", "query", "header", "cookie")
+            )
+        )
+    except Exception:
+        ok = False
+    _VERIFIED_PARAM_PATH_SKIP = (validator, ok)
+    return ok
+
+
+def _is_param_bearing_path_item(path_item: Any) -> bool:
+    if type(path_item) is not dict:
+        return False
+    for method_key in _PATH_ITEM_OPERATION_KEYS:
+        op = path_item.get(method_key)
+        if type(op) is dict:
+            op_params = op.get("parameters")
+            if type(op_params) is list and op_params:
+                for p in op_params:
+                    if type(p) is dict and "$ref" not in p and type(p.get("in")) is str:
+                        return True
+    return False
 
 
 @dataclass(slots=True)
@@ -157,6 +299,7 @@ class _OpenAPIGenerationCache:
     )
     title_cache: dict[str, str] = field(default_factory=dict)
     plain_json_ok: bool = False
+    has_validation_error_defs: bool = False
 
 
 def _get_param_model_and_flat_fields(
@@ -551,6 +694,13 @@ def _get_openapi_operation_parameters(
         get_schema_from_model_field is _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
         and separate_input_output_schemas
     )
+    use_fast_param_model = (
+        _get_param_model is _DEFAULT_GET_PARAM_MODEL
+        and get_cached_model_fields is _DEFAULT_GET_CACHED_MODEL_FIELDS
+    )
+    scalar_non_model_types = _SCALAR_NON_MODEL_TYPES
+    scalar_union_arg_types = _SCALAR_UNION_ARG_TYPES
+    union_type_cls = types.UnionType
     exact_param_types = _EXACT_PARAM_TYPES
     header_type = params.Header
     for param_in, param_group in parameter_groups:
@@ -565,7 +715,23 @@ def _get_openapi_operation_parameters(
                     continue
             elif not getattr(parent_field_info, "include_in_schema", True):
                 continue
-            if param_models_cache is not None:
+            parent_ann: Any = parent_field_info.annotation
+            parent_ann_type = type(parent_ann)
+            if use_fast_param_model and (
+                (parent_ann_type is type and parent_ann in scalar_non_model_types)
+                or parent_ann is Any
+                or (
+                    parent_ann_type is union_type_cls
+                    and len(parent_ann.__args__) == 2
+                    and type(parent_ann.__args__[0]) is type
+                    and type(parent_ann.__args__[1]) is type
+                    and parent_ann.__args__[0] in scalar_union_arg_types
+                    and parent_ann.__args__[1] in scalar_union_arg_types
+                )
+            ):
+                model: type[BaseModel] | None = None
+                flat_fields: tuple[ModelField, ...] = (parent,)
+            elif param_models_cache is not None:
                 cached_pm = param_models_cache.get(id(parent))
                 if cached_pm is not None and cached_pm[0] is parent:
                     model, flat_fields = cached_pm[1], cached_pm[2]
@@ -934,6 +1100,7 @@ def _get_openapi_path(
             else False
         )
         if _cache is not None and _cache.plain_json_ok and route.methods:
+            pf = route.path_format
             if (
                 not use_fast_meta
                 or get_schema_from_model_field
@@ -942,8 +1109,8 @@ def _get_openapi_path(
                 is not _DEFAULT_GET_OPENAPI_OPERATION_REQUEST_BODY
                 or _get_openapi_security_definitions
                 is not _DEFAULT_GET_OPENAPI_SECURITY_DEFINITIONS
-                or type(route.path_format) is not str
-                or route.path_format.startswith("_sa")
+                or type(pf) is not str
+                or (pf and pf[0] == "_" and pf.startswith("_sa"))
                 or (route.summary is not None and type(route.summary) is not str)
                 or (
                     route.description is not None and type(route.description) is not str
@@ -967,10 +1134,6 @@ def _get_openapi_path(
                         type(route.tags) is list
                         and all(type(t) is str for t in route.tags)
                     )
-                )
-                or any(
-                    type(m) is not str or m.lower().startswith("_sa")
-                    for m in route.methods
                 )
             ):
                 _cache.plain_json_ok = False
@@ -1326,18 +1489,18 @@ def _get_openapi_path(
                             }
                         },
                     }
-                    if "ValidationError" not in definitions:
+                    if _cache is not None:
+                        if not _cache.has_validation_error_defs:
+                            definitions["ValidationError"] = validation_error_definition
+                            definitions["HTTPValidationError"] = (
+                                validation_error_response_definition
+                            )
+                            _cache.has_validation_error_defs = True
+                    elif "ValidationError" not in definitions:
                         definitions["ValidationError"] = validation_error_definition
                         definitions["HTTPValidationError"] = (
                             validation_error_response_definition
                         )
-                        if _cache is not None and _cache.plain_json_ok:
-                            if not _is_plain_json_value(
-                                validation_error_definition
-                            ) or not _is_plain_json_value(
-                                validation_error_response_definition
-                            ):
-                                _cache.plain_json_ok = False
             if route.openapi_extra:
                 if (
                     _cache is not None
@@ -1346,7 +1509,23 @@ def _get_openapi_path(
                 ):
                     _cache.plain_json_ok = False
                 deep_dict_update(operation, route.openapi_extra)
-            path[method.lower()] = operation
+            method_lower = (
+                _STANDARD_HTTP_METHOD_LOWER.get(method) if type(method) is str else None
+            )
+            if method_lower is None:
+                method_lower = method.lower()
+                if _cache is not None and _cache.plain_json_ok:
+                    if (
+                        type(method) is not str
+                        or type(method_lower) is not str
+                        or (
+                            method_lower
+                            and method_lower[0] == "_"
+                            and method_lower.startswith("_sa")
+                        )
+                    ):
+                        _cache.plain_json_ok = False
+            path[method_lower] = operation
     return path, security_schemes, definitions
 
 
@@ -1440,6 +1619,14 @@ def _get_fields_from_api_routes(
     request_fields_from_routes: list[ModelField] = []
     callback_flat_models: list[ModelField] = []
     param_models_cache = _cache.param_models if _cache is not None else None
+    use_fast_param_model = (
+        _cache is not None
+        and _get_param_model is _DEFAULT_GET_PARAM_MODEL
+        and get_cached_model_fields is _DEFAULT_GET_CACHED_MODEL_FIELDS
+    )
+    scalar_non_model_types = _SCALAR_NON_MODEL_TYPES
+    scalar_union_arg_types = _SCALAR_UNION_ARG_TYPES
+    union_type_cls = types.UnionType
     for api_route in api_routes:
         if api_route.include_in_schema:
             if api_route.body_field:
@@ -1480,6 +1667,23 @@ def _get_fields_from_api_routes(
                     if not group:
                         continue
                     for parent in group:
+                        if use_fast_param_model:
+                            p_ann: Any = parent.field_info.annotation
+                            p_ann_type = type(p_ann)
+                            if (
+                                (p_ann_type is type and p_ann in scalar_non_model_types)
+                                or p_ann is Any
+                                or (
+                                    p_ann_type is union_type_cls
+                                    and len(p_ann.__args__) == 2
+                                    and type(p_ann.__args__[0]) is type
+                                    and type(p_ann.__args__[1]) is type
+                                    and p_ann.__args__[0] in scalar_union_arg_types
+                                    and p_ann.__args__[1] in scalar_union_arg_types
+                                )
+                            ):
+                                request_fields_from_routes.append(parent)
+                                continue
                         if param_models_cache is not None:
                             cached_pm = param_models_cache.get(id(parent))
                             if cached_pm is not None and cached_pm[0] is parent:
@@ -1668,11 +1872,34 @@ def get_openapi(
                 components.setdefault("securitySchemes", {}).update(security_schemes)
             if path_definitions:
                 definitions.update(path_definitions)
+    if cache.has_validation_error_defs and cache.plain_json_ok:
+        if not _is_plain_json_value(
+            validation_error_definition
+        ) or not _is_plain_json_value(validation_error_response_definition):
+            cache.plain_json_ok = False
     if definitions:
         components["schemas"] = {k: definitions[k] for k in sorted(definitions)}
     if components:
         output["components"] = components
-    output["paths"] = paths
+    skipped_paths: dict[str, Any] | None = None
+    if paths and _can_skip_param_path_item_validation():
+        paths_to_validate: dict[str, Any] = {}
+        has_skipped = False
+        for pk, pv in paths.items():
+            if type(pk) is not str:
+                has_skipped = False
+                break
+            if _is_param_bearing_path_item(pv):
+                has_skipped = True
+            else:
+                paths_to_validate[pk] = pv
+        if has_skipped:
+            skipped_paths = paths
+            output["paths"] = paths_to_validate
+        else:
+            output["paths"] = paths
+    else:
+        output["paths"] = paths
     if webhook_paths:
         output["webhooks"] = webhook_paths
     if tags:
@@ -1680,6 +1907,15 @@ def get_openapi(
     if external_docs:
         output["externalDocs"] = external_docs
     oai_model = OpenAPI(**output)
+    if skipped_paths is not None:
+        validated_paths = oai_model.__dict__.get("paths")
+        if not validated_paths:
+            oai_model.__dict__["paths"] = skipped_paths
+        else:
+            oai_model.__dict__["paths"] = {
+                pk: validated_paths[pk] if pk in validated_paths else pv
+                for pk, pv in skipped_paths.items()
+            }
     if (
         cache.plain_json_ok
         and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
