@@ -1122,7 +1122,11 @@ def test_pr59_cprofile_verifies_zero_cellvars_inline_ct_and_unified_req_batch() 
         assert counts.get("utils.py:_get_header_value_fast", 0) == 0
         assert counts.get("routing.py:_call_fallback", 0) == 0
         assert counts.get("concurrency.py:_enter_direct_async_gen_batched", 0) == 0
-        assert counts.get("concurrency.py:_prepare_direct_async_gen_batch", 0) == 30
+        assert (
+            counts.get("concurrency.py:_prepare_direct_async_gen_batch", 0)
+            + counts.get("concurrency.py:_prepare_request_async_gen_batch", 0)
+            == 30
+        )
         assert counts.get("concurrency.py:_aexit_fast_no_exc", 0) == 30
 
     asyncio.run(_scenario())

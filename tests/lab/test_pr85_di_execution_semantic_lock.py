@@ -1,10 +1,12 @@
 """PR #85 Step 0 Semantic Lock: Compiled Multi-Layer DI Execution & Fast Query/Async-Gen Parity."""
 
 import asyncio
+import cProfile
 import gc
+import pstats
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import anyio
@@ -12,8 +14,10 @@ import pytest
 from fastapi import (
     BackgroundTasks,
     Body,
+    Cookie,
     Depends,
     FastAPI,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -24,7 +28,15 @@ from fastapi.dependencies import utils as dep_utils
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import SecurityScopes
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from starlette import datastructures as starlette_ds
 from starlette import requests as starlette_requests
 from starlette.datastructures import Headers, QueryParams
@@ -1169,3 +1181,230 @@ def test_gc_disabled_zero_cycle_leak_multi_layer_di() -> None:
     leaked_cycles = asyncio.run(_run_loop())
     assert open_db == 0
     assert leaked_cycles == 0, f"Detected {leaked_cycles} unreachable cyclic objects!"
+
+
+def test_pr85_structural_cprofile_specialized_di_paths() -> None:
+    """Lock #15: Structural cProfile verifying hot 3-layer DI skips monolithic extractors & 9-tuple prep."""
+    app = FastAPI()
+
+    async def auth(
+        security_scopes: SecurityScopes,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> str:
+        return authorization or "anon"
+
+    async def ctx_dep(
+        principal: Annotated[str, Depends(auth)],
+        pagination: Annotated[_PageQuery, Query()],
+        x_tenant_id: Annotated[str, Header()] = "t0",
+    ) -> dict[str, Any]:
+        return {"p": principal, "limit": pagination.limit, "t": x_tenant_id}
+
+    async def db_dep(
+        ctx: Annotated[dict[str, Any], Depends(ctx_dep)],
+    ) -> AsyncIterator[dict[str, Any]]:
+        yield ctx
+
+    @app.put("/struct/{item_id}")
+    async def ep_struct(
+        item_id: UUID,
+        payload: _ItemPayload,
+        db: Annotated[dict[str, Any], Depends(db_dep, scope="request")],
+    ) -> dict[str, Any]:
+        return {"id": str(item_id), "name": payload.name, "limit": db["limit"]}
+
+    uid = "11111111-2222-3333-4444-555555555555"
+    hdrs = [
+        (b"authorization", b"Bearer tok"),
+        (b"x-tenant-id", b"t-prod"),
+        (b"content-type", b"application/json"),
+    ]
+    body = b'{"name":"struct","qty":1}'
+
+    async def _run() -> dict[str, int]:
+        for _ in range(5):
+            st, _ = await _call_asgi(
+                app,
+                "PUT",
+                f"/struct/{uid}",
+                query_string=b"limit=15",
+                headers=hdrs,
+                body=body,
+            )
+            assert st == 200
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(50):
+            st, _ = await _call_asgi(
+                app,
+                "PUT",
+                f"/struct/{uid}",
+                query_string=b"limit=15",
+                headers=hdrs,
+                body=body,
+            )
+            assert st == 200
+        pr.disable()
+        stats_obj: Any = pstats.Stats(pr)
+        counts: dict[str, int] = {
+            "_extract_pos_call_args": 0,
+            "_extract_pos_query_model_header_args": 0,
+            "_extract_pos_path_body_args": 0,
+            "_prepare_direct_async_gen_batch": 0,
+            "_prepare_request_async_gen_batch": 0,
+            "_create_and_enter_cleanup_scope_fast": 0,
+            "_get_query_params_fast": 0,
+        }
+        for (_fn, _ln, name), (cc, _nc, _tt, _ct, _c) in stats_obj.stats.items():
+            if name in counts:
+                counts[name] += cc
+        return counts
+
+    counts = asyncio.run(_run())
+    assert counts["_extract_pos_call_args"] == 0, counts
+    assert counts["_extract_pos_query_model_header_args"] == 50, counts
+    assert counts["_extract_pos_path_body_args"] == 50, counts
+    assert counts["_prepare_direct_async_gen_batch"] == 0, counts
+    assert counts["_prepare_request_async_gen_batch"] == 50, counts
+    assert counts["_create_and_enter_cleanup_scope_fast"] == 0, counts
+    assert counts["_get_query_params_fast"] == 0, counts
+
+
+def test_pr85_four_pillar_audit_findings_param_model_inner_missing_and_proxy_cancel_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock #16: 4-pillar audit [P1] inner missing ValidationError input isolation & [P2] ProxyCancelScope."""
+
+    # [P1] Inner @field_validator missing ValidationError must NEVER overwrite or inject extras/headers
+    class _InnerMissing(BaseModel):
+        a: str
+        b: str = "ok"
+
+        @field_validator("a")
+        @classmethod
+        def _check_a(cls, v: str) -> str:
+            if v == "boom":
+                raise ValidationError.from_exception_data(
+                    "Inner",
+                    [{"type": "missing", "loc": (), "input": {"custom_inner": 1}}],
+                )
+            return v
+
+    app_pm = FastAPI()
+
+    @app_pm.get("/q")
+    async def _ep_q(q: Annotated[_InnerMissing, Query()]) -> dict[str, str]:
+        return q.model_dump()
+
+    @app_pm.get("/h")
+    async def _ep_h(h: Annotated[_InnerMissing, Header()]) -> dict[str, str]:
+        return h.model_dump()
+
+    @app_pm.get("/c")
+    async def _ep_c(c: Annotated[_InnerMissing, Cookie()]) -> dict[str, str]:
+        return c.model_dump()
+
+    @app_pm.post("/f")
+    async def _ep_f(f: Annotated[_InnerMissing, Form()]) -> dict[str, str]:
+        return f.model_dump()
+
+    with TestClient(app_pm) as client_pm:
+        # Query: zero extras & with duplicate extras -> exact inner input preserved
+        r_q0 = client_pm.get("/q?a=boom")
+        assert r_q0.status_code == 422
+        assert r_q0.json()["detail"][0]["input"] == {"custom_inner": 1}
+
+        r_q1 = client_pm.get("/q?a=boom&extra=1&extra=2")
+        assert r_q1.status_code == 422
+        assert r_q1.json()["detail"][0]["input"] == {"custom_inner": 1}
+
+        # Real top-level missing field on Query STILL preserves duplicate extras
+        r_q_miss = client_pm.get("/q?extra=1&extra=2")
+        assert r_q_miss.status_code == 422
+        assert r_q_miss.json()["detail"][0]["input"] == {"extra": ["1", "2"]}
+
+        # Header: MUST NOT leak authorization / x-secret / host headers into error["input"]
+        r_h = client_pm.get(
+            "/h",
+            headers={"a": "boom", "authorization": "Bearer topsecret", "x-secret": "s"},
+        )
+        assert r_h.status_code == 422
+        assert r_h.json()["detail"][0]["input"] == {"custom_inner": 1}
+
+        # Cookie: MUST NOT leak extra session cookie into error["input"]
+        r_c = client_pm.get("/c", headers={"cookie": "a=boom; session=secret-cookie"})
+        assert r_c.status_code == 422
+        assert r_c.json()["detail"][0]["input"] == {"custom_inner": 1}
+
+        # Form: MUST NOT leak extra form field into error["input"]
+        r_f = client_pm.post("/f", data={"a": "boom", "secret": "form-secret"})
+        assert r_f.status_code == 422
+        assert r_f.json()["detail"][0]["input"] == {"custom_inner": 1}
+
+    # [P2] CancelScope.__enter__() returning non-self ProxyHandle (single & nested request+function yields)
+    events: list[str] = []
+
+    class _ProxyHandle:
+        def __init__(self) -> None:
+            self.shield = False
+
+    class _ProxyCancelScope:
+        def __enter__(self) -> _ProxyHandle:
+            events.append("cs:enter")
+            return _ProxyHandle()
+
+        def __exit__(self, *args: Any) -> Literal[False]:
+            events.append("cs:exit")
+            return False
+
+    app_cs = FastAPI()
+
+    async def _req_outer() -> AsyncIterator[str]:
+        events.append("req:enter")
+        try:
+            yield "outer"
+        finally:
+            events.append("req:exit")
+
+    async def _fn_inner(
+        outer: Annotated[str, Depends(_req_outer, scope="request")],
+    ) -> AsyncIterator[str]:
+        events.append("fn:enter")
+        try:
+            yield f"{outer}+fn"
+        finally:
+            events.append("fn:exit")
+
+    @app_cs.get("/proxy-single")
+    async def _ep_ps(
+        v: Annotated[str, Depends(_req_outer, scope="request")],
+    ) -> dict[str, str]:
+        events.append("ep:single")
+        return {"v": v}
+
+    @app_cs.get("/proxy-nested")
+    async def _ep_pn(
+        v: Annotated[str, Depends(_fn_inner, scope="function")],
+    ) -> dict[str, str]:
+        events.append("ep:nested")
+        return {"v": v}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(anyio, "CancelScope", _ProxyCancelScope)
+        mp.setattr(fastapi_concurrency, "CancelScope", _ProxyCancelScope)
+        mp.setattr(dep_utils, "CancelScope", _ProxyCancelScope)
+        with TestClient(app_cs, raise_server_exceptions=True) as client_cs:
+            r1 = client_cs.get("/proxy-single")
+            assert r1.status_code == 200
+            assert r1.json() == {"v": "outer"}
+            assert events.count("cs:enter") == events.count("cs:exit")
+            assert events.count("cs:enter") >= 1
+            assert "req:enter" in events and "req:exit" in events
+
+            events.clear()
+            r2 = client_cs.get("/proxy-nested")
+            assert r2.status_code == 200
+            assert r2.json() == {"v": "outer+fn"}
+            assert events.count("cs:enter") == events.count("cs:exit")
+            assert events.count("cs:enter") >= 1
+            assert events.index("fn:exit") < events.index("req:exit")

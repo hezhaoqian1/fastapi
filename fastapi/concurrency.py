@@ -1029,6 +1029,7 @@ class _DirectAsyncGenBatch:
         "_task_ref",
         "_task_state",
         "_fast_asyncio",
+        "_scope_cm",
     )
 
     def __init__(
@@ -1042,6 +1043,7 @@ class _DirectAsyncGenBatch:
         task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None,
         task_state: Any,
         fast_asyncio: bool,
+        scope_cm: Any = None,
     ) -> None:
         self._entries: list[tuple[AsyncGenerator[Any, None], bool]] = []
         self._cleanup_scope: Any = cleanup_scope
@@ -1053,6 +1055,7 @@ class _DirectAsyncGenBatch:
         self._task_ref = task_ref
         self._task_state = task_state
         self._fast_asyncio = fast_asyncio
+        self._scope_cm: Any = scope_cm
 
     async def __aexit__(
         self,
@@ -1315,8 +1318,9 @@ class _DirectAsyncGenBatch:
                 task_state.cancel_scope = None
                 scope._host_task = None
             else:
+                exit_cm = self._scope_cm if self._scope_cm is not None else scope
                 try:
-                    scope.__exit__(None, None, None)
+                    exit_cm.__exit__(None, None, None)
                 finally:
                     self._cleanup_scopes = None
                     self._request_stack = None
@@ -1324,6 +1328,7 @@ class _DirectAsyncGenBatch:
                     self._host_task = None
                     self._task_ref = None
                     self._task_state = None
+                    self._scope_cm = None
                 return
 
         self._cleanup_scopes = None
@@ -1332,6 +1337,7 @@ class _DirectAsyncGenBatch:
         self._host_task = None
         self._task_ref = None
         self._task_state = None
+        self._scope_cm = None
 
     def _try_exit_empty_scope_sync(self) -> bool:
         if self._entries:
@@ -1343,6 +1349,7 @@ class _DirectAsyncGenBatch:
             self._host_task = None
             self._task_ref = None
             self._task_state = None
+            self._scope_cm = None
             return True
         if not self._fast_asyncio:
             return False
@@ -1383,6 +1390,7 @@ class _DirectAsyncGenBatch:
             self._host_task = None
             self._task_ref = None
             self._task_state = None
+            self._scope_cm = None
             return True
         return False
 
@@ -1540,11 +1548,14 @@ class _DirectAsyncGenBatch:
                 task_state.cancel_scope = None
                 scope._host_task = None
             else:
+                exit_cm = self._scope_cm if self._scope_cm is not None else scope
                 try:
                     if cur_exc is None:
-                        scope_suppress = scope.__exit__(None, None, None)
+                        scope_suppress = exit_cm.__exit__(None, None, None)
                     else:
-                        scope_suppress = scope.__exit__(type(cur_exc), cur_exc, cur_tb)
+                        scope_suppress = exit_cm.__exit__(
+                            type(cur_exc), cur_exc, cur_tb
+                        )
                     if scope_suppress:
                         suppressed_exc = True
                         pending_raise = False
@@ -1563,6 +1574,7 @@ class _DirectAsyncGenBatch:
         self._host_task = None
         self._task_ref = None
         self._task_state = None
+        self._scope_cm = None
 
         if pending_raise:
             assert cur_exc is not None
@@ -1596,6 +1608,7 @@ def _prepare_direct_async_gen_batch(
 ):
     if (
         _CAN_FAST_ASYNC_GEN_BATCH
+        and CancelScope is _DEFAULT_ANYIO_CANCEL_SCOPE
         and caller_async_exit_stack_cls is _DEFAULT_ASYNC_EXIT_STACK
         and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
         and _DEFAULT_ASYNC_EXIT_STACK.enter_async_context
@@ -1679,6 +1692,193 @@ def _prepare_direct_async_gen_batch(
                 fast_asyncio,
                 was_shielded,
             )
+    return None
+
+
+def _prepare_request_async_gen_batch(
+    request_scope: Any,
+    request_stack: AsyncExitStack,
+    caller_async_exit_stack_cls: Any = _DEFAULT_ASYNC_EXIT_STACK,
+) -> tuple[_DirectAsyncGenBatch, Any, bool] | None:
+    """Fast single-stack preparation for fresh scope='request' async yield dependencies."""
+    if (
+        _CAN_FAST_ASYNC_GEN_BATCH
+        and CancelScope is _DEFAULT_ANYIO_CANCEL_SCOPE
+        and caller_async_exit_stack_cls is _DEFAULT_ASYNC_EXIT_STACK
+        and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
+        and _DEFAULT_ASYNC_EXIT_STACK.enter_async_context
+        is _DEFAULT_ASYNC_EXIT_STACK_ENTER_ASYNC_CONTEXT
+        and _DEFAULT_ASYNC_EXIT_STACK.enter_context
+        is _DEFAULT_ASYNC_EXIT_STACK_ENTER_CONTEXT
+        and _DEFAULT_ASYNC_EXIT_STACK.__aexit__ is _DEFAULT_ASYNC_EXIT_STACK_AEXIT
+        and type(request_stack) is _DEFAULT_ASYNC_EXIT_STACK
+        and type(request_scope) is dict
+    ):
+        req_dict = request_stack.__dict__
+        if (
+            "enter_async_context" not in req_dict
+            and "enter_context" not in req_dict
+            and "__aexit__" not in req_dict
+        ):
+            req_callbacks = req_dict.get("_exit_callbacks")
+            if type(req_callbacks) is deque:
+                cleanup_scopes: Any = request_scope.get("fastapi_async_cleanup_scopes")
+                if cleanup_scopes is not None:
+                    if (
+                        type(cleanup_scopes) is not dict
+                        or request_stack in cleanup_scopes
+                    ):
+                        return None
+                cleanup_scope: Any = None
+                scope_cm: Any = None
+                host_task: asyncio.Task[Any] | None = None
+                task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None
+                task_state: Any = None
+                fast_asyncio = False
+                if _CAN_FAST_ASYNCIO_CANCEL_SCOPE_LIFECYCLE:
+                    try:
+                        try:
+                            lb_ok = (
+                                _ANYIO_LOADED_BACKENDS["asyncio"]
+                                is _ANYIO_ASYNCIO_BACKEND
+                            )
+                        except KeyError:
+                            lb_ok = True
+                        if (
+                            lb_ok
+                            and _DEFAULT_ANYIO_CANCEL_SCOPE.__new__
+                            is _DEFAULT_ANYIO_CANCEL_SCOPE_NEW
+                            and _ANYIO_TASKS_DICT["get_async_backend"]
+                            is _DEFAULT_ANYIO_GET_ASYNC_BACKEND
+                            and _ANYIO_EVENTLOOP_DICT["current_async_library"]
+                            is _DEFAULT_EVENTLOOP_CURRENT_ASYNC_LIBRARY
+                            and _ANYIO_EVENTLOOP_DICT["loaded_backends"]
+                            is _ANYIO_LOADED_BACKENDS
+                            and _ANYIO_EVENTLOOP_DICT["sniffio"]
+                            is _DEFAULT_EVENTLOOP_SNIFFIO
+                            and _ANYIO_ASYNCIO_MODULE_DICT["backend_class"]
+                            is _ANYIO_ASYNCIO_BACKEND
+                            and _ANYIO_ASYNCIO_MODULE_DICT["CancelScope"]
+                            is _ANYIO_ASYNCIO_CANCEL_SCOPE
+                            and _ANYIO_ASYNCIO_MODULE_DICT["TaskState"]
+                            is _ANYIO_ASYNCIO_TASK_STATE
+                            and _ANYIO_ASYNCIO_MODULE_DICT["_task_states"]
+                            is _ANYIO_ASYNCIO_TASK_STATES
+                            and _ANYIO_ASYNCIO_MODULE_DICT["current_task"]
+                            is _DEFAULT_ASYNCIO_CURRENT_TASK
+                            and _ANYIO_ASYNCIO_BACKEND_DICT["create_cancel_scope"]
+                            is _DEFAULT_ASYNCIO_CREATE_CANCEL_SCOPE_ATTR
+                            and _ANYIO_ASYNCIO_CANCEL_SCOPE.__new__
+                            is _DEFAULT_ASYNCIO_CS_NEW
+                            and _ANYIO_ASYNCIO_CANCEL_SCOPE.__init__
+                            is _DEFAULT_ASYNCIO_CS_INIT
+                            and _ANYIO_ASYNCIO_CANCEL_SCOPE.__enter__
+                            is _DEFAULT_ASYNCIO_CS_ENTER
+                            and _ANYIO_ASYNCIO_TASK_STATE.__init__
+                            is _DEFAULT_ASYNCIO_TASK_STATE_INIT
+                            and (
+                                not _HAS_SNIFFIO
+                                or (
+                                    _SNIFFIO_MODULE_DICT["current_async_library"]
+                                    is _DEFAULT_SNIFFIO_CURRENT_ASYNC_LIBRARY
+                                    and (
+                                        (tl_name := _SNIFFIO_THREAD_LOCAL.name) is None
+                                        or tl_name == "asyncio"
+                                    )
+                                    and (
+                                        (cvar_val := _SNIFFIO_CVAR.get()) is None
+                                        or cvar_val == "asyncio"
+                                    )
+                                )
+                            )
+                        ):
+                            host_task = _DEFAULT_ASYNCIO_CURRENT_TASK()
+                            if host_task is not None:
+                                task_ref = weakref.ref(host_task)
+                                try:
+                                    task_state = _ANYIO_ASYNCIO_TASK_STATES_DATA[
+                                        task_ref
+                                    ]
+                                except KeyError:
+                                    task_state = None
+                                if task_state is None or (
+                                    task_state.cancel_scope is None
+                                    or type(task_state.cancel_scope)
+                                    is _ANYIO_ASYNCIO_CANCEL_SCOPE
+                                ):
+                                    scope_obj: Any = object.__new__(
+                                        _ANYIO_ASYNCIO_CANCEL_SCOPE
+                                    )
+                                    scope_obj._deadline = _MATH_INF
+                                    scope_obj._shield = False
+                                    scope_obj._parent_scope = None
+                                    scope_obj._child_scopes = set()
+                                    scope_obj._cancel_called = False
+                                    scope_obj._cancel_reason = None
+                                    scope_obj._cancelled_caught = False
+                                    scope_obj._active = True
+                                    scope_obj._timeout_handle = None
+                                    scope_obj._cancel_handle = None
+                                    scope_obj._tasks = {host_task}
+                                    scope_obj._host_task = host_task
+                                    scope_obj._pending_uncancellations = (
+                                        _CS_INITIAL_PENDING_UNCANCELLATIONS
+                                    )
+                                    if task_state is None:
+                                        task_state = _ANYIO_ASYNCIO_TASK_STATE(
+                                            None, scope_obj
+                                        )
+                                        _ANYIO_ASYNCIO_TASK_STATES[host_task] = (
+                                            task_state
+                                        )
+                                    else:
+                                        parent = task_state.cancel_scope
+                                        scope_obj._parent_scope = parent
+                                        task_state.cancel_scope = scope_obj
+                                        if parent is not None:
+                                            parent._child_scopes.add(scope_obj)
+                                            parent._tasks.discard(host_task)
+                                    cleanup_scope = scope_obj
+                                    fast_asyncio = True
+                    except (KeyError, RuntimeError):
+                        pass
+                if cleanup_scope is None:
+                    scope_fb = _create_cancel_scope_fast()
+                    cleanup_scope = scope_fb.__enter__()
+                    scope_cm = scope_fb if scope_fb is not cleanup_scope else None
+                    host_task = None
+                    task_ref = None
+                    task_state = None
+                    fast_asyncio = False
+                if cleanup_scopes is None:
+                    cleanup_scopes = {request_stack: cleanup_scope}
+                    request_scope["fastapi_async_cleanup_scopes"] = cleanup_scopes
+                else:
+                    cleanup_scopes[request_stack] = cleanup_scope
+                root_batch = _DirectAsyncGenBatch(
+                    cleanup_scope,
+                    True,
+                    cleanup_scopes,
+                    request_stack,
+                    req_callbacks,
+                    host_task,
+                    task_ref,
+                    task_state,
+                    fast_asyncio,
+                    scope_cm,
+                )
+                root_entry = (False, root_batch.__aexit__)
+                req_callbacks.append(root_entry)
+                was_shielded: bool = (
+                    False
+                    if (
+                        fast_asyncio
+                        and _ANYIO_ASYNCIO_CANCEL_SCOPE.shield
+                        is _DEFAULT_ASYNCIO_CS_SHIELD
+                    )
+                    else cleanup_scope.shield
+                )
+                return root_batch, root_entry, was_shielded
     return None
 
 

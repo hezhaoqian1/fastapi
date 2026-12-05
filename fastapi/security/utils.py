@@ -12,6 +12,7 @@ _DEFAULT_QUERY_PARAMS = QueryParams
 _DEFAULT_QUERY_PARAMS_INIT: Any = QueryParams.__init__
 _DEFAULT_QUERY_PARAMS_GET: Any = QueryParams.get
 _DEFAULT_QUERY_PARAMS_GETITEM: Any = QueryParams.__getitem__
+_DEFAULT_QUERY_PARAMS_GETLIST: Any = QueryParams.getlist
 _DEFAULT_HTTP_CONN_QUERY_PARAMS: Any = HTTPConnection.query_params
 _DEFAULT_PARSE_QSL: Any = parse_qsl
 _STARLETTE_DS_NS: dict[str, Any] = (
@@ -362,14 +363,22 @@ def _get_query_params_fast(request: HTTPConnection) -> QueryParams:
                         qs_str = qs.decode("latin-1")
                         if b"+" in qs:
                             qs_str = qs_str.replace("+", " ")
-                        pairs: list[tuple[str, str]] = []
-                        d: dict[str, str] = {}
                         if qs_str:
-                            for part in qs_str.split("&"):
-                                if part:
-                                    k, _, v = part.partition("=")
-                                    pairs.append((k, v))
-                                    d[k] = v
+                            if "&" not in qs_str:
+                                k, _, v = qs_str.partition("=")
+                                pairs = [(k, v)]
+                                d = {k: v}
+                            else:
+                                pairs = []
+                                d = {}
+                                for part in qs_str.split("&"):
+                                    if part:
+                                        k, _, v = part.partition("=")
+                                        pairs.append((k, v))
+                                        d[k] = v
+                        else:
+                            pairs = []
+                            d = {}
                         qp = _DEFAULT_QUERY_PARAMS.__new__(_DEFAULT_QUERY_PARAMS)
                         qp._list = pairs
                         qp._dict = d
@@ -412,17 +421,25 @@ def _get_query_dict_fast(request: HTTPConnection) -> dict[str, str] | None:
                 ):
                     qs = request.scope["query_string"]
                     if type(qs) is bytes and b"%" not in qs:
-                        pairs: list[tuple[str, str]] = []
-                        d: dict[str, str] = {}
                         if qs:
                             qs_str = qs.decode("latin-1")
                             if b"+" in qs:
                                 qs_str = qs_str.replace("+", " ")
-                            for part in qs_str.split("&"):
-                                if part:
-                                    k, _, v = part.partition("=")
-                                    pairs.append((k, v))
-                                    d[k] = v
+                            if "&" not in qs_str:
+                                k, _, v = qs_str.partition("=")
+                                pairs = [(k, v)]
+                                d = {k: v}
+                            else:
+                                pairs = []
+                                d = {}
+                                for part in qs_str.split("&"):
+                                    if part:
+                                        k, _, v = part.partition("=")
+                                        pairs.append((k, v))
+                                        d[k] = v
+                        else:
+                            pairs = []
+                            d = {}
                         qp = _DEFAULT_QUERY_PARAMS.__new__(_DEFAULT_QUERY_PARAMS)
                         qp._list = pairs
                         qp._dict = d
@@ -440,6 +457,70 @@ def _get_query_dict_fast(request: HTTPConnection) -> dict[str, str] | None:
         and "__getitem__" not in qp_fb.__dict__
     ):
         return qp_fb._dict
+    return None
+
+
+def _get_query_params_obj_fast(request: HTTPConnection) -> QueryParams | None:
+    req_type = type(request)
+    if (
+        (req_type is not Request and req_type is not WebSocket)
+        or not _CAN_FAST_QUERY_PARAMS
+        or req_type.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
+        or _DEFAULT_QUERY_PARAMS.get is not _DEFAULT_QUERY_PARAMS_GET
+        or _DEFAULT_QUERY_PARAMS.__getitem__ is not _DEFAULT_QUERY_PARAMS_GETITEM
+        or _DEFAULT_QUERY_PARAMS.getlist is not _DEFAULT_QUERY_PARAMS_GETLIST
+    ):
+        return None
+    req_dict = request.__dict__
+    if "_query_params" in req_dict:
+        qp = req_dict["_query_params"]
+    else:
+        if (
+            QueryParams is _DEFAULT_QUERY_PARAMS
+            and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
+        ):
+            try:
+                if (
+                    _STARLETTE_REQ_QP_NS["QueryParams"] is _DEFAULT_QUERY_PARAMS
+                    and _STARLETTE_DS_NS["parse_qsl"] is _DEFAULT_PARSE_QSL
+                    and type(request.scope) is dict
+                ):
+                    qs = request.scope["query_string"]
+                    if type(qs) is bytes and b"%" not in qs:
+                        if qs:
+                            qs_str = qs.decode("latin-1")
+                            if b"+" in qs:
+                                qs_str = qs_str.replace("+", " ")
+                            if "&" not in qs_str:
+                                k, _, v = qs_str.partition("=")
+                                pairs = [(k, v)]
+                                d = {k: v}
+                            else:
+                                pairs = []
+                                d = {}
+                                for part in qs_str.split("&"):
+                                    if part:
+                                        k, _, v = part.partition("=")
+                                        pairs.append((k, v))
+                                        d[k] = v
+                        else:
+                            pairs = []
+                            d = {}
+                        qp_new = _DEFAULT_QUERY_PARAMS.__new__(_DEFAULT_QUERY_PARAMS)
+                        qp_new._list = pairs
+                        qp_new._dict = d
+                        req_dict["_query_params"] = qp_new
+                        return qp_new
+            except KeyError:
+                pass
+        qp = request.query_params
+    if (
+        type(qp) is _DEFAULT_QUERY_PARAMS
+        and "get" not in qp.__dict__
+        and "__getitem__" not in qp.__dict__
+        and "getlist" not in qp.__dict__
+    ):
+        return qp
     return None
 
 

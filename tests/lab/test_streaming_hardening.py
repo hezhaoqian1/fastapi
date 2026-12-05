@@ -326,7 +326,10 @@ def test_sse_sync_keepalive_ping_and_early_disconnect_ordering(
                 body: bytes = message.get("body", b"")
                 if body:
                     received.append(body)
-                    if KEEPALIVE_COMMENT in body:
+                    if (
+                        KEEPALIVE_COMMENT in body
+                        and b'data: {"step":0}\n\n' in received
+                    ):
                         ping_seen.set()
 
         with anyio.fail_after(5):
@@ -334,10 +337,16 @@ def test_sse_sync_keepalive_ping_and_early_disconnect_ordering(
         return received
 
     chunks_ok = anyio.run(_run_ok, backend="asyncio")
-    assert chunks_ok[0] == b'data: {"step":0}\n\n'
-    assert any(KEEPALIVE_COMMENT in chunk for chunk in chunks_ok[1:-1])
+    data_chunks = [c for c in chunks_ok if c != KEEPALIVE_COMMENT]
+    assert data_chunks == [b'data: {"step":0}\n\n', b'data: {"step":1}\n\n']
+    step0_idx = chunks_ok.index(b'data: {"step":0}\n\n')
+    assert any(KEEPALIVE_COMMENT in chunk for chunk in chunks_ok[step0_idx + 1 : -1])
     assert chunks_ok[-1] == b'data: {"step":1}\n\n'
     assert ok_events == ["gen_closed", "dep_closed"]
+
+    # Restore default ping interval before Sub-case B so a 20ms keepalive ping
+    # cannot fire and trigger disconnect before sse_sync_disc even starts under load.
+    monkeypatch.undo()
 
     # Sub-case B: Sync SSE early disconnect closes generator once before yield dep
     app_disc = FastAPI()
