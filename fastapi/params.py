@@ -129,6 +129,13 @@ class Param(FieldInfo):  # type: ignore[misc]  # ty: ignore[subclass-of-final-cl
             and deprecated is _Unset
             and json_schema_extra is _Unset
         ):
+            if (
+                _CAN_FAST_BARE_FIELD_INFO
+                and type(self) in _EXACT_PARAM_CLASSES
+                and FieldInfo.__init__ is _DEFAULT_FIELD_INFO_INIT
+            ):
+                _init_bare_field_info_slots(self, annotation, default)
+                return
             super().__init__(default=default, annotation=annotation)
             return
 
@@ -657,6 +664,13 @@ class Body(FieldInfo):  # type: ignore[misc]  # ty: ignore[subclass-of-final-cla
             and deprecated is _Unset
             and json_schema_extra is _Unset
         ):
+            if (
+                _CAN_FAST_BARE_FIELD_INFO
+                and type(self) in _EXACT_PARAM_CLASSES
+                and FieldInfo.__init__ is _DEFAULT_FIELD_INFO_INIT
+            ):
+                _init_bare_field_info_slots(self, annotation, default)
+                return
             super().__init__(default=default, annotation=annotation)
             return
 
@@ -932,3 +946,301 @@ class Depends:
 @dataclass(frozen=True)
 class Security(Depends):
     scopes: Sequence[str] | None = None
+
+
+_DEFAULT_FIELD_INFO_INIT: Any = FieldInfo.__init__
+_DEFAULT_FIELD_INFO_NEW: Any = FieldInfo.__new__
+_DEFAULT_PARAM_INIT: Any = Param.__init__
+_DEFAULT_PATH_INIT: Any = Path.__init__
+_DEFAULT_QUERY_INIT: Any = Query.__init__
+_DEFAULT_BODY_INIT: Any = Body.__init__
+_DEFAULT_FORM_INIT: Any = Form.__init__
+_DEFAULT_FILE_INIT: Any = File.__init__
+_DEFAULT_PATH_CLS: Any = Path
+_DEFAULT_QUERY_CLS: Any = Query
+_DEFAULT_BODY_CLS: Any = Body
+_DEFAULT_FILE_CLS: Any = File
+_EXACT_PARAM_CLASSES: frozenset[type[Any]] = frozenset(
+    {Param, Path, Query, Header, Cookie, Body, Form, File}
+)
+_IMMUTABLE_SLOT_VALUE_TYPES: frozenset[type[Any]] = frozenset(
+    {bool, int, str, type(None)}
+)
+_DYNAMIC_FIELD_INFO_SLOTS: frozenset[str] = frozenset(
+    {"annotation", "default", "metadata", "_qualifiers", "_attributes_set"}
+)
+_FIELD_INFO_FIXED_SETTERS: tuple[tuple[Callable[[Any, Any], None], Any], ...] = ()
+_SET_FI_ANNOTATION: Any = None
+_SET_FI_DEFAULT: Any = None
+_SET_FI_METADATA: Any = None
+_SET_FI_QUALIFIERS: Any = None
+_SET_FI_ATTRIBUTES_SET: Any = None
+_CAN_FAST_BARE_FIELD_INFO: bool = False
+
+
+def _init_bare_field_info_slots(obj: Any, annotation: Any, default: Any) -> None:
+    for setter, val in _FIELD_INFO_FIXED_SETTERS:
+        setter(obj, val)
+    _SET_FI_METADATA(obj, [])
+    _SET_FI_QUALIFIERS(obj, set())
+    attrs: dict[str, Any] = {}
+    if annotation is Undefined:
+        _SET_FI_ANNOTATION(obj, None)
+    else:
+        _SET_FI_ANNOTATION(obj, annotation)
+        attrs["annotation"] = annotation
+    if default is Undefined or default is ...:
+        _SET_FI_DEFAULT(obj, Undefined)
+    else:
+        _SET_FI_DEFAULT(obj, default)
+        attrs["default"] = default
+    _SET_FI_ATTRIBUTES_SET(obj, attrs)
+
+
+def _setup_fast_bare_field_info() -> bool:
+    global _FIELD_INFO_FIXED_SETTERS
+    global _SET_FI_ANNOTATION
+    global _SET_FI_DEFAULT
+    global _SET_FI_METADATA
+    global _SET_FI_QUALIFIERS
+    global _SET_FI_ATTRIBUTES_SET
+    try:
+        slots = getattr(FieldInfo, "__slots__", ())
+        if not slots or not _DYNAMIC_FIELD_INFO_SLOTS.issubset(slots):
+            return False
+        probe = FieldInfo(annotation=int)
+        fi_dict = FieldInfo.__dict__
+        fixed: list[tuple[Callable[[Any, Any], None], Any]] = []
+        for slot_name in slots:
+            descr = fi_dict.get(slot_name)
+            if descr is None or not hasattr(descr, "__set__"):
+                return False
+            if slot_name in _DYNAMIC_FIELD_INFO_SLOTS:
+                continue
+            val = getattr(probe, slot_name)
+            if type(val) not in _IMMUTABLE_SLOT_VALUE_TYPES and val is not Undefined:
+                return False
+            fixed.append((descr.__set__, val))
+        _FIELD_INFO_FIXED_SETTERS = tuple(fixed)
+        _SET_FI_ANNOTATION = fi_dict["annotation"].__set__
+        _SET_FI_DEFAULT = fi_dict["default"].__set__
+        _SET_FI_METADATA = fi_dict["metadata"].__set__
+        _SET_FI_QUALIFIERS = fi_dict["_qualifiers"].__set__
+        _SET_FI_ATTRIBUTES_SET = fi_dict["_attributes_set"].__set__
+
+        checks: list[tuple[Any, Any, Any, dict[str, Any]]] = [
+            (
+                Path(annotation=int),
+                int,
+                Undefined,
+                {
+                    "in_": ParamTypes.path,
+                    "example": _Unset,
+                    "include_in_schema": True,
+                    "openapi_examples": None,
+                },
+            ),
+            (
+                Query(annotation=int),
+                int,
+                Undefined,
+                {
+                    "example": _Unset,
+                    "include_in_schema": True,
+                    "openapi_examples": None,
+                },
+            ),
+            (
+                Query(annotation=int, default=...),
+                int,
+                ...,
+                {
+                    "example": _Unset,
+                    "include_in_schema": True,
+                    "openapi_examples": None,
+                },
+            ),
+            (
+                Query(annotation=int, default=None),
+                int,
+                None,
+                {
+                    "example": _Unset,
+                    "include_in_schema": True,
+                    "openapi_examples": None,
+                },
+            ),
+            (
+                Query(annotation=Undefined),
+                Undefined,
+                Undefined,
+                {
+                    "example": _Unset,
+                    "include_in_schema": True,
+                    "openapi_examples": None,
+                },
+            ),
+            (
+                Body(annotation=int),
+                int,
+                Undefined,
+                {
+                    "embed": None,
+                    "media_type": "application/json",
+                    "example": _Unset,
+                    "include_in_schema": True,
+                    "openapi_examples": None,
+                },
+            ),
+            (
+                File(annotation=bytes),
+                bytes,
+                Undefined,
+                {
+                    "embed": None,
+                    "media_type": "multipart/form-data",
+                    "example": _Unset,
+                    "include_in_schema": True,
+                    "openapi_examples": None,
+                },
+            ),
+        ]
+        for ref_obj, ann, dflt, exp_dict in checks:
+            fast_obj = object.__new__(type(ref_obj))
+            _init_bare_field_info_slots(fast_obj, ann, dflt)
+            fast_obj.__dict__ = dict(exp_dict)
+            if fast_obj.__dict__ != ref_obj.__dict__:
+                return False
+            for slot_name in slots:
+                fv = getattr(fast_obj, slot_name)
+                rv = getattr(ref_obj, slot_name)
+                if type(fv) is not type(rv) or fv != rv:
+                    return False
+                if slot_name == "_attributes_set" and list(fv.keys()) != list(
+                    rv.keys()
+                ):
+                    return False
+        fi_ref = FieldInfo(annotation=int, default=Undefined, alias=None)
+        fi_fast = object.__new__(FieldInfo)
+        _init_bare_field_info_slots(fi_fast, int, Undefined)
+        fi_fast._attributes_set["alias"] = None
+        for slot_name in slots:
+            fv = getattr(fi_fast, slot_name)
+            rv = getattr(fi_ref, slot_name)
+            if type(fv) is not type(rv) or fv != rv:
+                return False
+            if slot_name == "_attributes_set" and list(fv.keys()) != list(rv.keys()):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+_CAN_FAST_BARE_FIELD_INFO = _setup_fast_bare_field_info()
+
+
+def _new_default_path(annotation: Any) -> Path:
+    if (
+        _CAN_FAST_BARE_FIELD_INFO
+        and annotation is not _Unset
+        and Path is _DEFAULT_PATH_CLS
+        and Path.__init__ is _DEFAULT_PATH_INIT
+        and Param.__init__ is _DEFAULT_PARAM_INIT
+        and FieldInfo.__init__ is _DEFAULT_FIELD_INFO_INIT
+        and Path.__new__ is _DEFAULT_FIELD_INFO_NEW
+    ):
+        obj = object.__new__(Path)
+        _init_bare_field_info_slots(obj, annotation, Undefined)
+        obj.__dict__ = {
+            "in_": Path.in_,
+            "example": _Unset,
+            "include_in_schema": True,
+            "openapi_examples": None,
+        }
+        return obj
+    return Path(annotation=annotation)
+
+
+def _new_default_query(annotation: Any, default: Any) -> Query:
+    if (
+        _CAN_FAST_BARE_FIELD_INFO
+        and annotation is not _Unset
+        and default is not _Unset
+        and Query is _DEFAULT_QUERY_CLS
+        and Query.__init__ is _DEFAULT_QUERY_INIT
+        and Param.__init__ is _DEFAULT_PARAM_INIT
+        and FieldInfo.__init__ is _DEFAULT_FIELD_INFO_INIT
+        and Query.__new__ is _DEFAULT_FIELD_INFO_NEW
+    ):
+        obj = object.__new__(Query)
+        _init_bare_field_info_slots(obj, annotation, default)
+        obj.__dict__ = {
+            "example": _Unset,
+            "include_in_schema": True,
+            "openapi_examples": None,
+        }
+        return obj
+    return Query(annotation=annotation, default=default)
+
+
+def _new_default_body(annotation: Any, default: Any) -> Body:
+    if (
+        _CAN_FAST_BARE_FIELD_INFO
+        and annotation is not _Unset
+        and default is not _Unset
+        and Body is _DEFAULT_BODY_CLS
+        and Body.__init__ is _DEFAULT_BODY_INIT
+        and FieldInfo.__init__ is _DEFAULT_FIELD_INFO_INIT
+        and Body.__new__ is _DEFAULT_FIELD_INFO_NEW
+    ):
+        obj = object.__new__(Body)
+        _init_bare_field_info_slots(obj, annotation, default)
+        obj.__dict__ = {
+            "embed": None,
+            "media_type": "application/json",
+            "example": _Unset,
+            "include_in_schema": True,
+            "openapi_examples": None,
+        }
+        return obj
+    return Body(annotation=annotation, default=default)
+
+
+def _new_default_file(annotation: Any, default: Any) -> File:
+    if (
+        _CAN_FAST_BARE_FIELD_INFO
+        and annotation is not _Unset
+        and default is not _Unset
+        and File is _DEFAULT_FILE_CLS
+        and File.__init__ is _DEFAULT_FILE_INIT
+        and Form.__init__ is _DEFAULT_FORM_INIT
+        and Body.__init__ is _DEFAULT_BODY_INIT
+        and FieldInfo.__init__ is _DEFAULT_FIELD_INFO_INIT
+        and File.__new__ is _DEFAULT_FIELD_INFO_NEW
+    ):
+        obj = object.__new__(File)
+        _init_bare_field_info_slots(obj, annotation, default)
+        obj.__dict__ = {
+            "embed": None,
+            "media_type": "multipart/form-data",
+            "example": _Unset,
+            "include_in_schema": True,
+            "openapi_examples": None,
+        }
+        return obj
+    return File(annotation=annotation, default=default)
+
+
+def _new_default_field_info(annotation: Any, default: Any) -> FieldInfo:
+    if (
+        _CAN_FAST_BARE_FIELD_INFO
+        and annotation is not _Unset
+        and default is not _Unset
+        and FieldInfo.__init__ is _DEFAULT_FIELD_INFO_INIT
+        and FieldInfo.__new__ is _DEFAULT_FIELD_INFO_NEW
+    ):
+        obj = object.__new__(FieldInfo)
+        _init_bare_field_info_slots(obj, annotation, default)
+        obj._attributes_set["alias"] = None
+        return obj
+    return FieldInfo(annotation=annotation, default=default, alias=None)

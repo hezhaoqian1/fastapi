@@ -876,7 +876,11 @@ def _get_cacheable_base_model(
         return None
     annotation = field_dict["annotation"]
     if (
-        not lenient_issubclass(annotation, BaseModel)
+        (
+            not issubclass(annotation, BaseModel)
+            if type(annotation) is _PYDANTIC_MODEL_METACLASS
+            else not lenient_issubclass(annotation, BaseModel)
+        )
         or annotation is BaseModel
         or annotation is RootModel
     ):
@@ -956,6 +960,15 @@ def _is_bare_field_info(field_info: FieldInfo) -> bool:
     return _is_bare_non_default_field_info(field_info)
 
 
+_PYDANTIC_MODEL_METACLASS = type(BaseModel)
+_BARE_BUILTIN_SCALAR_TYPES: frozenset[type[Any]] = frozenset(
+    {int, str, float, bool, bytes}
+)
+# Bounded lock-free cache of at most ~30 built-in scalar / Optional[scalar] adapters
+# (zero user types or objects, populated under _scalar_type_adapter_lock).
+_bare_builtin_scalar_adapters: dict[tuple[Any, bool], TypeAdapter[Any]] = {}
+
+
 def _validate_cacheable_inner_model(
     inner: Any,
 ) -> tuple[type[BaseModel], dict[str, Any]] | None:
@@ -963,7 +976,11 @@ def _validate_cacheable_inner_model(
     if inner_type is type or inner_type is types.UnionType:
         return None
     if (
-        not lenient_issubclass(inner, BaseModel)
+        (
+            not issubclass(inner, BaseModel)
+            if inner_type is _PYDANTIC_MODEL_METACLASS
+            else not lenient_issubclass(inner, BaseModel)
+        )
         or inner is BaseModel
         or inner is RootModel
     ):
@@ -1076,7 +1093,11 @@ def _get_cacheable_base_model_from_field_info(
     if ann_type is type or ann_type is types.UnionType:
         return None
     if (
-        not lenient_issubclass(annotation, BaseModel)
+        (
+            not issubclass(annotation, BaseModel)
+            if ann_type is _PYDANTIC_MODEL_METACLASS
+            else not lenient_issubclass(annotation, BaseModel)
+        )
         or annotation is BaseModel
         or annotation is RootModel
     ):
@@ -1237,18 +1258,60 @@ class ModelField:
     def __post_init__(self) -> None:
         # TODO: remove after setting the min Pydantic to v2.12.3
         # that adds asdict(), and use self.field_info.asdict() instead
+        self._type_adapter: TypeAdapter[Any]
         field_info = self.field_info
         use_direct_field_info = (
             _CAN_FAST_FIELD_INFO_ATTRS
             and asdict is _DEFAULT_ASDICT
             and type(field_info) in _get_fast_field_info_types()
         )
+        ann: Any = field_info.annotation
+        ann_type = type(ann)
+        bare_scalar_fast_key: tuple[Any, bool] | None = None
+        if (
+            use_direct_field_info
+            and self.config is None
+            and not field_info.metadata
+            and TypeAdapter is _DEFAULT_TYPE_ADAPTER
+            and Field is _DEFAULT_FIELD
+        ):
+            if ann_type is type:
+                is_builtin_scalar_ann = ann in _BARE_BUILTIN_SCALAR_TYPES
+            elif ann_type is types.UnionType and len(ann.__args__) == 2:
+                a0, a1 = ann.__args__
+                is_builtin_scalar_ann = (
+                    a1 is type(None)
+                    and type(a0) is type
+                    and a0 in _BARE_BUILTIN_SCALAR_TYPES
+                ) or (
+                    a0 is type(None)
+                    and type(a1) is type
+                    and a1 in _BARE_BUILTIN_SCALAR_TYPES
+                )
+            else:
+                is_builtin_scalar_ann = False
+            if is_builtin_scalar_ann:
+                def_val = field_info.default
+                if (
+                    def_val is Undefined or def_val is None
+                ) and _is_bare_non_default_field_info(field_info):
+                    bare_scalar_fast_key = (
+                        ann if ann_type is type else ann.__args__,
+                        def_val is None,
+                    )
+                    fast_hit = _bare_builtin_scalar_adapters.get(bare_scalar_fast_key)
+                    if fast_hit is not None:
+                        self._type_adapter = fast_hit
+                        return
         field_dict: dict[str, Any] | None = None
         if use_direct_field_info:
-            cacheable = _get_cacheable_base_model_from_field_info(
-                config=self.config,
-                field_info=field_info,
-            )
+            if ann_type is type or ann_type is types.UnionType:
+                cacheable = None
+            else:
+                cacheable = _get_cacheable_base_model_from_field_info(
+                    config=self.config,
+                    field_info=field_info,
+                )
         else:
             field_dict = asdict(field_info)
             cacheable = _get_cacheable_base_model(
@@ -1263,9 +1326,13 @@ class ModelField:
                 and cached.schema is current_schema
                 and cached.adapter is not None
             ):
-                self._type_adapter: TypeAdapter[Any] = cached.adapter
+                self._type_adapter = cached.adapter
                 return
-        if cacheable is not None:
+        if (
+            cacheable is not None
+            or TypeAdapter is not _DEFAULT_TYPE_ADAPTER
+            or Field is not _DEFAULT_FIELD
+        ):
             scalar_cache_key = None
         elif use_direct_field_info:
             scalar_cache_key = _get_scalar_type_adapter_cache_key_from_field_info(
@@ -1283,6 +1350,10 @@ class ModelField:
                 cached_scalar = _scalar_type_adapter_cache.get(scalar_cache_key)
                 if cached_scalar is not None:
                     _scalar_type_adapter_cache.move_to_end(scalar_cache_key)
+                    if bare_scalar_fast_key is not None:
+                        _bare_builtin_scalar_adapters[bare_scalar_fast_key] = (
+                            cached_scalar
+                        )
                     self._type_adapter = cached_scalar
                     return
         container_cacheable: (
@@ -1443,6 +1514,10 @@ class ModelField:
                         > _SCALAR_TYPE_ADAPTER_CACHE_MAXSIZE
                     ):
                         _scalar_type_adapter_cache.popitem(last=False)
+                if bare_scalar_fast_key is not None:
+                    _bare_builtin_scalar_adapters[bare_scalar_fast_key] = (
+                        self._type_adapter
+                    )
 
     def get_default(self) -> Any:
         if self.field_info.is_required():

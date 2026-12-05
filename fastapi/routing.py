@@ -14800,10 +14800,17 @@ _DEFAULT_VALIDATE_MAX_BODY_SIZE = validate_max_body_size
 _DEFAULT_IS_BODY_ALLOWED_FOR_STATUS_CODE = is_body_allowed_for_status_code
 _DEFAULT_GET_PATH_PARAM_NAMES = get_path_param_names
 _DEFAULT_RE_SUB = re.sub
+_DEFAULT_RE_ESCAPE = re.escape
 _DEFAULT_PARAM_REGEX: re.Pattern[str] | None = getattr(routing, "PARAM_REGEX", None)
 _UNIQUE_ID_NON_WORD_RE = re.compile(r"\W")
+# Exact ASCII path chars where Python re.escape(c) == c (excludes '-' which escapes to '\-');
+# anchor with \A...\Z because '$' matches before a trailing '\n'.
+_SAFE_NO_ESCAPE_PATH_RE = re.compile(r"\A[A-Za-z0-9/_]+\Z")
 _DEFAULT_CONVERTOR_BY_ID: dict[int, tuple[str, Any, str]] = {
     id(v): (k, v, v.regex) for k, v in _STARLETTE_CONVERTOR_TYPES.items()
+}
+_DEFAULT_CONVERTOR_BY_NAME: dict[str, tuple[Any, str]] = {
+    k: (v, v.regex) for k, v in _STARLETTE_CONVERTOR_TYPES.items()
 }
 _CAN_FAST_CLONE_MODEL_FIELD: bool = getattr(ModelField, "__copy__", None) is None and (
     all(not base.__dict__.get("__slots__") for base in ModelField.__mro__)
@@ -14846,7 +14853,12 @@ def _parse_path_lazy(
     bool,
     tuple[tuple[str, str, Any, str], ...],
 ]:
+    use_fast_escape = re.escape is _DEFAULT_RE_ESCAPE
     if "{" not in path:
+        if use_fast_escape and (
+            not path or _SAFE_NO_ESCAPE_PATH_RE.match(path) is not None
+        ):
+            return None, f"^{path}$", path, {}, True, ()
         return None, "^" + re.escape(path) + "$", path, {}, True, ()
     assert _DEFAULT_PARAM_REGEX is not None
     path_regex = "^"
@@ -14856,17 +14868,24 @@ def _parse_path_lazy(
     param_convertors: dict[str, Any] = {}
     used_conv_pairs: list[tuple[str, str, Any, str]] = []
     all_builtin = True
+    safe_re_match = _SAFE_NO_ESCAPE_PATH_RE.match
+    conv_types = _STARLETTE_CONVERTOR_TYPES
+    default_conv_by_name = _DEFAULT_CONVERTOR_BY_NAME
     for match in _DEFAULT_PARAM_REGEX.finditer(path):
         param_name, convertor_type = match.groups("str")
         convertor_type = convertor_type.lstrip(":")
-        assert convertor_type in _STARLETTE_CONVERTOR_TYPES, (
+        assert convertor_type in conv_types, (
             f"Unknown path convertor '{convertor_type}'"
         )
-        convertor = _STARLETTE_CONVERTOR_TYPES[convertor_type]
+        convertor = conv_types[convertor_type]
         seg = path[idx : match.start()]
-        path_regex += re.escape(seg)
+        if seg:
+            if use_fast_escape and safe_re_match(seg) is not None:
+                path_regex += seg
+            else:
+                path_regex += re.escape(seg)
+            path_format += seg
         path_regex += f"(?P<{param_name}>{convertor.regex})"
-        path_format += seg
         path_format += f"{{{param_name}}}"
         if param_name in param_convertors:
             if duplicated_params is None:
@@ -14874,24 +14893,31 @@ def _parse_path_lazy(
             duplicated_params.add(param_name)
         param_convertors[param_name] = convertor
         if all_builtin:
-            builtin = _DEFAULT_CONVERTOR_BY_ID.get(id(convertor))
+            builtin = default_conv_by_name.get(convertor_type)
             if (
                 builtin is None
-                or builtin[0] != convertor_type
-                or builtin[1] is not convertor
-                or convertor.regex != builtin[2]
+                or builtin[0] is not convertor
+                or convertor.regex != builtin[1]
             ):
                 all_builtin = False
             else:
-                used_conv_pairs.append((param_name, builtin[0], convertor, builtin[2]))
+                used_conv_pairs.append(
+                    (param_name, convertor_type, convertor, builtin[1])
+                )
         idx = match.end()
     if duplicated_params:
         names = ", ".join(sorted(duplicated_params))
         ending = "s" if len(duplicated_params) > 1 else ""
         raise ValueError(f"Duplicated param name{ending} {names} at path {path}")
     tail = path[idx:]
-    path_regex += re.escape(tail) + "$"
-    path_format += tail
+    if tail:
+        if use_fast_escape and safe_re_match(tail) is not None:
+            path_regex += tail + "$"
+        else:
+            path_regex += re.escape(tail) + "$"
+        path_format += tail
+    else:
+        path_regex += "$"
     if all_builtin:
         return (
             None,

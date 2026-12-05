@@ -1,4 +1,5 @@
 import re
+import types
 import warnings
 from typing import (
     TYPE_CHECKING,
@@ -15,6 +16,7 @@ from fastapi._compat import (
 )
 from fastapi.datastructures import DefaultPlaceholder, DefaultType
 from fastapi.exceptions import FastAPIDeprecationWarning, PydanticV1NotSupportedError
+from fastapi.params import _new_default_field_info
 from pydantic.fields import FieldInfo
 
 from ._compat import v2
@@ -55,6 +57,26 @@ _invalid_args_message = (
 )
 
 
+_DEFAULT_ANNOTATION_IS_PYDANTIC_V1: Any = annotation_is_pydantic_v1
+_DEFAULT_FIELD_INFO_CLS: Any = FieldInfo
+_BUILTIN_NON_V1_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        int,
+        str,
+        float,
+        bool,
+        bytes,
+        dict,
+        list,
+        set,
+        frozenset,
+        tuple,
+        object,
+        type(None),
+    }
+)
+
+
 def create_model_field(
     name: str,
     type_: Any,
@@ -63,12 +85,30 @@ def create_model_field(
     alias: str | None = None,
     mode: Literal["validation", "serialization"] = "validation",
 ) -> ModelField:
-    if annotation_is_pydantic_v1(type_):
+    t_type = type(type_)
+    if not (
+        annotation_is_pydantic_v1 is _DEFAULT_ANNOTATION_IS_PYDANTIC_V1
+        and (
+            (t_type is type and type_ in _BUILTIN_NON_V1_TYPES)
+            or (
+                t_type is types.UnionType
+                and len(type_.__args__) == 2
+                and type(type_.__args__[0]) is type
+                and type(type_.__args__[1]) is type
+                and type_.__args__[0] in _BUILTIN_NON_V1_TYPES
+                and type_.__args__[1] in _BUILTIN_NON_V1_TYPES
+            )
+        )
+    ) and annotation_is_pydantic_v1(type_):
         raise PydanticV1NotSupportedError(
             "pydantic.v1 models are no longer supported by FastAPI."
             f" Please update the response model {type_!r}."
         )
-    field_info = field_info or FieldInfo(annotation=type_, default=default, alias=alias)
+    if not field_info:
+        if alias is None and FieldInfo is _DEFAULT_FIELD_INFO_CLS:
+            field_info = _new_default_field_info(type_, default)
+        else:
+            field_info = FieldInfo(annotation=type_, default=default, alias=alias)
     try:
         return v2.ModelField(mode=mode, name=name, field_info=field_info)
     except PydanticSchemaGenerationError:

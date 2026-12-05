@@ -64,6 +64,7 @@ from fastapi._compat import (
     serialize_sequence_value,
     value_is_sequence,
 )
+from fastapi._compat import shared as _compat_shared
 from fastapi._compat.v2 import (
     _ANNOTATED_ALIAS_TYPE,
     _ENUM_METACLASS,
@@ -2653,6 +2654,14 @@ def get_typed_return_annotation(call: Callable[..., Any]) -> Any:
 
 _DEFAULT_GET_TYPED_RETURN_ANNOTATION: Any = get_typed_return_annotation
 _DEFAULT_LENIENT_ISSUBCLASS: Any = lenient_issubclass
+_DEFAULT_IS_UPLOADFILE_OR_NONABLE: Any = is_uploadfile_or_nonable_uploadfile_annotation
+_DEFAULT_IS_UPLOADFILE_SEQUENCE: Any = is_uploadfile_sequence_annotation
+_DEFAULT_FIELD_ANNOTATION_IS_SCALAR: Any = field_annotation_is_scalar
+_DEFAULT_IS_SCALAR_FIELD: Any = is_scalar_field
+_BUILTIN_SCALAR_TYPES: frozenset[type[Any]] = frozenset({int, str, float, bool, bytes})
+_BUILTIN_SCALAR_OR_NONE_TYPES: frozenset[type[Any]] = frozenset(
+    {int, str, float, bool, bytes, type(None)}
+)
 _INSPECT_EMPTY: Any = inspect.Parameter.empty
 _CO_VARARGS: int = inspect.CO_VARARGS
 _CO_VARKEYWORDS: int = inspect.CO_VARKEYWORDS
@@ -3720,26 +3729,61 @@ def analyze_param(
             ),
         )
     )
+    # Handle default assignations, neither field_info nor depends was not found in Annotated nor default value
+    known_scalar_field = False
     if is_special_type:
         assert field_info is None, (
             f"Cannot specify FastAPI annotation for type {type_annotation!r}"
         )
-    # Handle default assignations, neither field_info nor depends was not found in Annotated nor default value
     elif field_info is None and depends is None:
         default_value = value if value is not inspect.Signature.empty else RequiredParam
+        is_builtin_scalar_ann = (
+            type_ann_type is type and type_annotation in _BUILTIN_SCALAR_TYPES
+        )
+        if not is_builtin_scalar_ann and type_ann_type is types.UnionType:
+            u_args = type_annotation.__args__
+            if len(u_args) == 2:
+                a0, a1 = u_args
+                is_builtin_scalar_ann = (
+                    type(a0) is type
+                    and type(a1) is type
+                    and a0 in _BUILTIN_SCALAR_OR_NONE_TYPES
+                    and a1 in _BUILTIN_SCALAR_OR_NONE_TYPES
+                )
+            else:
+                is_builtin_scalar_ann = True
+                for ua in u_args:
+                    if type(ua) is not type or ua not in _BUILTIN_SCALAR_OR_NONE_TYPES:
+                        is_builtin_scalar_ann = False
+                        break
         if is_path_param:
             # We might check here that `default_value is RequiredParam`, but the fact is that the same
             # parameter might sometimes be a path parameter and sometimes not. See
             # `tests/test_infer_param_optionality.py` for an example.
-            field_info = params.Path(annotation=use_annotation)
+            field_info = params._new_default_path(use_annotation)
+            known_scalar_field = is_builtin_scalar_ann and not is_annotated
+        elif (
+            is_builtin_scalar_ann
+            and is_uploadfile_or_nonable_uploadfile_annotation
+            is _DEFAULT_IS_UPLOADFILE_OR_NONABLE
+            and is_uploadfile_sequence_annotation is _DEFAULT_IS_UPLOADFILE_SEQUENCE
+            and field_annotation_is_scalar is _DEFAULT_FIELD_ANNOTATION_IS_SCALAR
+            and _compat_shared.field_annotation_is_scalar
+            is _compat_shared._DEFAULT_FIELD_ANNOTATION_IS_SCALAR
+            and _compat_shared.field_annotation_is_complex
+            is _compat_shared._DEFAULT_FIELD_ANNOTATION_IS_COMPLEX
+        ):
+            field_info = params._new_default_query(use_annotation, default_value)
+            known_scalar_field = not is_annotated
         elif is_uploadfile_or_nonable_uploadfile_annotation(
             type_annotation
         ) or is_uploadfile_sequence_annotation(type_annotation):
-            field_info = params.File(annotation=use_annotation, default=default_value)
+            field_info = params._new_default_file(use_annotation, default_value)
         elif not field_annotation_is_scalar(annotation=type_annotation):
-            field_info = params.Body(annotation=use_annotation, default=default_value)
+            field_info = params._new_default_body(use_annotation, default_value)
         else:
-            field_info = params.Query(annotation=use_annotation, default=default_value)
+            field_info = params._new_default_query(use_annotation, default_value)
+            known_scalar_field = not is_annotated
         if is_annotated:
             inferred_default = field_info.default
             field_info = copy_field_info(
@@ -3807,16 +3851,28 @@ def analyze_param(
             alias=alias,
             field_info=field_info,
         )
-        if is_path_param:
-            assert is_scalar_field(field=field), (
-                "Path params must be of one of the supported types"
-            )
-        elif isinstance(field_info, params.Query):
-            assert (
-                is_scalar_field(field)
-                or field_annotation_is_scalar_sequence(field.field_info.annotation)
-                or _get_model_type(field.field_info.annotation) is not None
-            ), f"Query parameter {param_name!r} must be one of the supported types"
+        if not (
+            known_scalar_field
+            and is_scalar_field is _DEFAULT_IS_SCALAR_FIELD
+            and field_annotation_is_scalar is _DEFAULT_FIELD_ANNOTATION_IS_SCALAR
+            and _compat_shared.field_annotation_is_scalar
+            is _compat_shared._DEFAULT_FIELD_ANNOTATION_IS_SCALAR
+            and _compat_shared.field_annotation_is_complex
+            is _compat_shared._DEFAULT_FIELD_ANNOTATION_IS_COMPLEX
+            and field.field_info is field_info
+            and not isinstance(field_info, params.Body)
+            and field.field_info.annotation is type_annotation
+        ):
+            if is_path_param:
+                assert is_scalar_field(field=field), (
+                    "Path params must be of one of the supported types"
+                )
+            elif isinstance(field_info, params.Query):
+                assert (
+                    is_scalar_field(field)
+                    or field_annotation_is_scalar_sequence(field.field_info.annotation)
+                    or _get_model_type(field.field_info.annotation) is not None
+                ), f"Query parameter {param_name!r} must be one of the supported types"
 
     return ParamDetails(type_annotation=type_annotation, depends=depends, field=field)
 
