@@ -1,6 +1,8 @@
 """PR #86 Step 0 Semantic Lock: _FusedAPIRouteApp._call_from_fastapi & Exact BaseModel Response Fast Path."""
 
 import asyncio
+import cProfile
+import dis
 import gc
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, MutableMapping
@@ -12,12 +14,13 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     FastAPI,
+    Header,
     HTTPException,
     Request,
     Response,
 )
 from fastapi import routing as fastapi_routing
-from fastapi.exceptions import ResponseValidationError
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.middleware import asyncexitstack as fastapi_mw_astack
 from fastapi.responses import (
     HTMLResponse,
@@ -45,6 +48,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.testclient import TestClient
 
 _T = TypeVar("_T")
@@ -341,6 +345,12 @@ def test_pr86_toctou_non_dict_scope_and_monkeypatch_guards(
         _ = request.headers.get("x-test")
         return item
 
+    @app.post("/echo-lazy")
+    async def ep_echo_lazy(
+        item: _SimpleOut, x_test: Annotated[str | None, Header()] = None
+    ) -> dict[str, Any]:
+        return {"id": item.id, "x_test": x_test}
+
     @app.get("/model", response_model=_SimpleOut)
     async def ep_model() -> _SimpleOut:
         return _SimpleOut(id=7, name="m")
@@ -352,28 +362,47 @@ def test_pr86_toctou_non_dict_scope_and_monkeypatch_guards(
     with TestClient(app) as client:
         # Warm up fused route apps
         assert client.post("/echo", json={"id": 1, "name": "a"}).status_code == 200
+        assert client.post(
+            "/echo-lazy", json={"id": 1, "name": "a"}, headers={"x-test": "warm"}
+        ).json() == {"id": 1, "x_test": "warm"}
         assert client.get("/model").json() == {"id": 7, "name": "m", "opt": None}
         assert client.get("/unann").json() == {"v": 3}
 
-        # 1. Monkeypatch json.loads to mutate Request.headers mid-body-parse (TOCTOU)
+        # 1. Monkeypatch json.loads to mutate Request.headers mid-body-parse (lazy-stack TOCTOU)
         orig_loads = json.loads
         orig_req_headers = Request.headers
         loads_hits = 0
+        patched_hdr_hits = 0
+
+        from starlette.datastructures import Headers
+
+        def _patched_headers(req_self: Request) -> Headers:
+            nonlocal patched_hdr_hits
+            patched_hdr_hits += 1
+            return Headers({"x-test": "patched-mid-parse"})
 
         def _mutating_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal loads_hits
             loads_hits += 1
+            req_cls_any: Any = Request
+            req_cls_any.headers = property(_patched_headers)
             return orig_loads(s, *args, **kwargs)
 
         with monkeypatch.context() as mp:
             mp.setattr(json, "loads", _mutating_loads)
-            r = client.post(
-                "/echo",
-                json={"id": 2, "name": "b"},
-                headers={"x-test": "1"},
-            )
-            assert r.status_code == 200
-            assert loads_hits >= 1
+            try:
+                r = client.post(
+                    "/echo-lazy",
+                    json={"id": 2, "name": "b"},
+                    headers={"x-test": "original"},
+                )
+                assert r.status_code == 200
+                assert r.json() == {"id": 2, "x_test": "patched-mid-parse"}
+                assert loads_hits >= 1
+                assert patched_hdr_hits >= 1
+            finally:
+                req_cls_restore: Any = Request
+                req_cls_restore.headers = orig_req_headers
             assert Request.headers is orig_req_headers
 
         # 2. Monkeypatch fastapi.routing.serialize_response
@@ -1112,3 +1141,609 @@ def test_pr86_realistic_200_route_app_parity_and_gc_zero_cycles() -> None:
         return leaked
 
     assert asyncio.run(_run_gc()) == 0
+
+
+def test_pr86_structural_bytecode_and_cprofile_fast_path_lock() -> None:
+    """Lock #6: Slimmed _call_from_fastapi bytecode, cProfile validate_python=0 fast paths, malformed receive parity."""
+    from fastapi.routing import _FusedAPIRouteApp
+
+    # 1. Bytecode frame slimming invariants (baseline: nlocals=100, names=274, code=25964B, EXTENDED_ARG=627)
+    code = _FusedAPIRouteApp._call_from_fastapi.__code__
+    insns = list(dis.get_instructions(code))
+    ext_arg_count = sum(1 for ins in insns if ins.opname == "EXTENDED_ARG")
+    assert code.co_cellvars == ()
+    assert code.co_freevars == ()
+    assert code.co_nlocals <= 86, f"co_nlocals regressed: {code.co_nlocals}"
+    assert len(code.co_names) < 256, f"co_names overflowed 255: {len(code.co_names)}"
+    assert len(code.co_code) <= 17000, f"co_code regressed: {len(code.co_code)}"
+    assert ext_arg_count <= 320, f"EXTENDED_ARG regressed: {ext_arg_count}"
+
+    # 2. cProfile deterministic call-count verification of exact response_model & zero-dep inline paths
+    app = FastAPI()
+    prebuilt_simple = _SimpleOut(id=1, name="exact")
+    prebuilt_sub = _SimpleSub(id=2, name="sub", secret="drop")
+    prebuilt_one = _SimpleOut(id=3, name="one")
+    prebuilt_many = [
+        _SimpleOut(id=1, name="a"),
+        _SimpleOut(id=2, name="b"),
+        _SimpleOut(id=3, name="c"),
+    ]
+
+    @app.get("/health")
+    async def ep_health() -> dict[str, str]:
+        return {"ok": "1"}
+
+    @app.get("/simple", response_model=_SimpleOut)
+    async def ep_simple() -> _SimpleOut:
+        return prebuilt_simple
+
+    @app.get("/sub", response_model=_SimpleOut)
+    async def ep_sub() -> _SimpleOut:
+        return prebuilt_sub
+
+    @app.get("/list-empty", response_model=list[_SimpleOut])
+    async def ep_list_empty() -> list[_SimpleOut]:
+        return []
+
+    @app.get("/list-one", response_model=list[_SimpleOut])
+    async def ep_list_one() -> list[_SimpleOut]:
+        return [prebuilt_one]
+
+    @app.get("/list-many", response_model=list[_SimpleOut])
+    async def ep_list_many() -> list[_SimpleOut]:
+        return list(prebuilt_many)
+
+    @app.post("/post-model", response_model=_SimpleOut)
+    async def ep_post_model(item: _SimpleOut) -> _SimpleOut:
+        return item
+
+    def _profile_route(path: str, n: int = 20) -> tuple[dict[str, int], bytes]:
+        async def _run() -> tuple[dict[str, int], bytes]:
+            sc = _http_scope("GET", path)
+            st0, _, b0 = await _call_asgi(app, dict(sc))
+            assert st0 == 200
+            prof = cProfile.Profile()
+            prof.enable()
+            last_body = b0
+            for _ in range(n):
+                st, _, last_body = await _call_asgi(app, dict(sc))
+                assert st == 200
+            prof.disable()
+            counts: dict[str, int] = {}
+            for entry in prof.getstats():
+                c_obj = entry.code
+                name = c_obj if isinstance(c_obj, str) else c_obj.co_name
+                if "validate_python" in name:
+                    counts["validate_python"] = (
+                        counts.get("validate_python", 0) + entry.callcount
+                    )
+                elif "to_json" in name:
+                    counts["to_json"] = counts.get("to_json", 0) + entry.callcount
+                elif name == "_invoke_endpoint_slow":
+                    counts["_invoke_endpoint_slow"] = (
+                        counts.get("_invoke_endpoint_slow", 0) + entry.callcount
+                    )
+            return counts, last_body
+
+        return asyncio.run(_run())
+
+    n_runs = 20
+    c_health, b_health = _profile_route("/health", n_runs)
+    assert json.loads(b_health) == {"ok": "1"}
+    assert c_health.get("_invoke_endpoint_slow", 0) == 0
+
+    c_simple, b_simple = _profile_route("/simple", n_runs)
+    assert json.loads(b_simple) == {"id": 1, "name": "exact", "opt": None}
+    assert c_simple.get("validate_python", 0) == 0
+    assert c_simple.get("to_json", 0) == n_runs
+    assert c_simple.get("_invoke_endpoint_slow", 0) == 0
+
+    c_empty, b_empty = _profile_route("/list-empty", n_runs)
+    assert b_empty == b"[]"
+    assert c_empty.get("validate_python", 0) == 0
+    assert c_empty.get("to_json", 0) == 0
+
+    c_one, b_one = _profile_route("/list-one", n_runs)
+    assert json.loads(b_one) == [{"id": 3, "name": "one", "opt": None}]
+    assert c_one.get("validate_python", 0) == 0
+    assert c_one.get("to_json", 0) == n_runs
+
+    c_many, b_many = _profile_route("/list-many", n_runs)
+    assert len(json.loads(b_many)) == 3
+    assert c_many.get("validate_python", 0) == n_runs
+    assert c_many.get("to_json", 0) == n_runs
+
+    c_sub, b_sub = _profile_route("/sub", n_runs)
+    assert json.loads(b_sub) == {"id": 2, "name": "sub", "opt": None}
+    assert c_sub.get("validate_python", 0) == n_runs
+
+    # 3. Malformed first_msg in single-chunk body fast path maps to HTTP 400 (not unhandled KeyError/TypeError)
+    async def _run_malformed_receive() -> tuple[int, bytes]:
+        sc = _http_scope(
+            "POST", "/post-model", headers=[(b"content-type", b"application/json")]
+        )
+        status = 0
+        chunks: list[bytes] = []
+
+        async def bad_receive() -> Any:
+            return {"missing_type_key": True}
+
+        async def send(msg: MutableMapping[str, Any]) -> None:
+            nonlocal status
+            if msg["type"] == "http.response.start":
+                status = msg["status"]
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+
+        await app(sc, bad_receive, send)
+        return status, b"".join(chunks)
+
+    bad_status, bad_body = asyncio.run(_run_malformed_receive())
+    assert bad_status == 400
+    assert json.loads(bad_body) == {"detail": "There was an error parsing the body"}
+
+    # 4. Deterministic PluggableSchemaValidator passthrough activation & runtime mutation fallback
+    from pydantic.plugin import SchemaTypePath
+    from pydantic.plugin._schema_validator import PluggableSchemaValidator
+
+    app_plug = FastAPI()
+
+    @app_plug.get("/plug", response_model=_SimpleOut)
+    async def ep_plug() -> _SimpleOut:
+        return prebuilt_simple
+
+    plug_route = next(
+        r for r in app_plug.routes if isinstance(r, APIRoute) and r.path == "/plug"
+    )
+    assert plug_route.response_field is not None
+    plug_ta: Any = plug_route.response_field._type_adapter
+    passthrough_pv = PluggableSchemaValidator(
+        plug_ta.core_schema,
+        _SimpleOut,
+        SchemaTypePath(__name__, "_SimpleOut"),
+        "TypeAdapter",
+        None,
+        plugins=(),
+        plugin_settings={},
+    )
+    # Assign before first request so lazy _FusedAPIRouteApp.__init__ inspects passthrough_pv
+    plug_ta.validator = passthrough_pv
+
+    async def _run_plug_profile() -> int:
+        sc = _http_scope("GET", "/plug")
+        st0, _, _ = await _call_asgi(app_plug, dict(sc))
+        assert st0 == 200
+        prof = cProfile.Profile()
+        prof.enable()
+        for _ in range(10):
+            st, _, _ = await _call_asgi(app_plug, dict(sc))
+            assert st == 200
+        prof.disable()
+        vp_count = 0
+        for entry in prof.getstats():
+            c_obj = entry.code
+            name = c_obj if isinstance(c_obj, str) else c_obj.co_name
+            if "validate_python" in name:
+                vp_count += entry.callcount
+        return vp_count
+
+    assert asyncio.run(_run_plug_profile()) == 0
+
+    pv_any: Any = passthrough_pv
+    orig_vp = pv_any.validate_python
+    vp_hits = 0
+
+    def _spy_vp(value: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal vp_hits
+        vp_hits += 1
+        return orig_vp(value, *args, **kwargs)
+
+    pv_any.validate_python = _spy_vp
+    try:
+        with TestClient(app_plug) as client:
+            assert client.get("/plug").json() == {
+                "id": 1,
+                "name": "exact",
+                "opt": None,
+            }
+        assert vp_hits >= 1
+    finally:
+        pv_any.validate_python = orig_vp
+
+
+def test_pr86_gate2_pass1_audit_repros() -> None:
+    """Lock #7: RED->GREEN reproducers for all 5 Gate-2 Pass-1 findings ([P0 #1], [P1 #2..#4], [P2 #5])."""
+    from pydantic_core import core_schema
+
+    # --- Finding #1 [P0]: _solve_deps_slow lost lazy_stacks_box on exception ---
+    # Repro 1A: sync endpoint with compiled deps, mid-request override to yield dep + exception
+    app1a = FastAPI()
+    yield_closed = False
+    trigger_override = False
+
+    def dep_a() -> str:
+        if trigger_override:
+            app1a.dependency_overrides[dep_b] = dep_b_yield
+        return "a"
+
+    def dep_b() -> str:
+        return "b"
+
+    def dep_b_yield() -> Iterator[str]:
+        nonlocal yield_closed
+        try:
+            yield "b-yield"
+        finally:
+            yield_closed = True
+
+    def dep_c() -> str:
+        if trigger_override:
+            raise HTTPException(status_code=418, detail="teapot")
+        return "c"
+
+    @app1a.get("/repro1a")
+    def ep_1a(
+        a: Annotated[str, Depends(dep_a)],
+        b: Annotated[str, Depends(dep_b)],
+        c: Annotated[str, Depends(dep_c)],
+    ) -> dict[str, str]:
+        return {"a": a, "b": b, "c": c}
+
+    async def _run_1a() -> tuple[int, dict[str, Any]]:
+        nonlocal trigger_override
+        sc_warm = _http_scope("GET", "/repro1a")
+        st0, _, _ = await _call_asgi(app1a, sc_warm)
+        assert st0 == 200
+        trigger_override = True
+        sc = _http_scope("GET", "/repro1a")
+        st, _, _ = await _call_asgi(app1a, sc)
+        return st, sc
+
+    st_1a, sc_1a = asyncio.run(_run_1a())
+    assert st_1a == 418
+    assert yield_closed is True
+    assert "fastapi_inner_astack" not in sc_1a
+    assert "fastapi_function_astack" not in sc_1a
+    assert "fastapi_middleware_astack" not in sc_1a
+
+    # Repro 1B: zero overrides / zero monkeypatching — sync endpoint validation error + RuntimeError
+    app1b = FastAPI()
+    raise_in_dep_err = False
+
+    def dep_hdr(x: Annotated[int, Header()]) -> int:
+        return x
+
+    def dep_err() -> str:
+        if raise_in_dep_err:
+            raise RuntimeError("boom-1b")
+        return "ok"
+
+    @app1b.get("/repro1b")
+    def ep_1b(
+        a: Annotated[int, Depends(dep_hdr)],
+        b: Annotated[str, Depends(dep_err)],
+    ) -> dict[str, Any]:
+        return {"a": a, "b": b}
+
+    async def _run_1b() -> dict[str, Any]:
+        nonlocal raise_in_dep_err
+        sc_warm = _http_scope("GET", "/repro1b", headers=[(b"x", b"1")])
+        st0, _, _ = await _call_asgi(app1b, sc_warm)
+        assert st0 == 200
+        raise_in_dep_err = True
+        sc = _http_scope("GET", "/repro1b", headers=[])
+        with pytest.raises(RuntimeError, match="boom-1b"):
+            await _call_asgi(app1b, sc)
+        return sc
+
+    sc_1b = asyncio.run(_run_1b())
+    assert "fastapi_inner_astack" not in sc_1b
+    assert "fastapi_function_astack" not in sc_1b
+    assert "fastapi_middleware_astack" not in sc_1b
+
+    # --- Finding #2 [P1]: _parse_single_chunk_json_body lost body_read_without_headers & lazy_stacks_box ---
+    # Repro 2A: malformed JSON & invalid UTF-8 must materialize request._headers before exception handler
+    app2a = FastAPI()
+    rve_had_headers: list[bool] = []
+    http_exc_had_headers: list[bool] = []
+
+    @app2a.exception_handler(RequestValidationError)
+    async def handle_rve(request: Request, exc: RequestValidationError) -> JSONResponse:
+        rve_had_headers.append("_headers" in request.__dict__)
+        return JSONResponse({"detail": "rve"}, status_code=422)
+
+    @app2a.exception_handler(StarletteHTTPException)
+    async def handle_http(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        http_exc_had_headers.append("_headers" in request.__dict__)
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+    @app2a.post("/items2a", response_model=_SimpleOut)
+    async def ep_2a(item: _SimpleOut) -> _SimpleOut:
+        return item
+
+    with TestClient(app2a) as client:
+        assert client.post("/items2a", json={"id": 1, "name": "ok"}).status_code == 200
+        r_bad_json = client.post(
+            "/items2a",
+            content=b"{bad",
+            headers={"content-type": "application/json"},
+        )
+        assert r_bad_json.status_code == 422
+        assert rve_had_headers == [True]
+        r_bad_utf8 = client.post(
+            "/items2a",
+            content=b"\x80\x81",
+            headers={"content-type": "application/json"},
+        )
+        assert r_bad_utf8.status_code == 400
+        assert http_exc_had_headers == [True]
+
+    # Repro 2B: missing "headers" (400) & iterator "headers" + bad JSON (422) via b_flag==3 must not leak stacks
+    app2b = FastAPI(strict_content_type=False)
+
+    @app2b.post("/items2b", response_model=_SimpleOut)
+    async def ep_2b(item: _SimpleOut) -> _SimpleOut:
+        return item
+
+    async def _run_2b() -> tuple[int, dict[str, Any], int, dict[str, Any]]:
+        sc_warm = _http_scope(
+            "POST", "/items2b", headers=[(b"content-type", b"application/json")]
+        )
+        st0, _, _ = await _call_asgi(app2b, sc_warm, body=b'{"id":1,"name":"ok"}')
+        assert st0 == 200
+        sc_no_hdr = _http_scope("POST", "/items2b")
+        sc_no_hdr.pop("headers", None)
+        st_no_hdr, _, _ = await _call_asgi(app2b, sc_no_hdr, body=b"{bad")
+        sc_iter_hdr = _http_scope("POST", "/items2b")
+        sc_iter_hdr["headers"] = iter([(b"content-type", b"application/json")])
+        st_iter_hdr, _, _ = await _call_asgi(app2b, sc_iter_hdr, body=b"{bad")
+        return st_no_hdr, sc_no_hdr, st_iter_hdr, sc_iter_hdr
+
+    st_2b_no, sc_2b_no, st_2b_iter, sc_2b_iter = asyncio.run(_run_2b())
+    assert st_2b_no == 400
+    assert st_2b_iter == 422
+    for sc_chk in (sc_2b_no, sc_2b_iter):
+        assert "fastapi_inner_astack" not in sc_chk
+        assert "fastapi_function_astack" not in sc_chk
+        assert "fastapi_middleware_astack" not in sc_chk
+
+    # Repro 2C: patched json.loads mutates Request.headers AND then raises JSONDecodeError (b_flag == 4)
+    app2c = FastAPI()
+    patched_hdr_2c_calls = 0
+
+    @app2c.post("/items2c", response_model=_SimpleOut)
+    async def ep_2c(item: _SimpleOut) -> _SimpleOut:
+        return item
+
+    async def _run_2c() -> tuple[int, dict[str, Any]]:
+        nonlocal patched_hdr_2c_calls
+        sc_warm = _http_scope(
+            "POST", "/items2c", headers=[(b"content-type", b"application/json")]
+        )
+        st0, _, _ = await _call_asgi(app2c, sc_warm, body=b'{"id":1,"name":"ok"}')
+        assert st0 == 200
+        orig_loads_2c = json.loads
+        orig_hdr_2c = Request.headers
+        from starlette.datastructures import Headers
+
+        def _custom_hdr_2c(req_self: Request) -> Headers:
+            nonlocal patched_hdr_2c_calls
+            patched_hdr_2c_calls += 1
+            return Headers(scope=req_self.scope)
+
+        def _patch_then_fail_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+            req_any: Any = Request
+            req_any.headers = property(_custom_hdr_2c)
+            return orig_loads_2c(s, *args, **kwargs)
+
+        json_any: Any = json
+        json_any.loads = _patch_then_fail_loads
+        sc_fail = _http_scope(
+            "POST", "/items2c", headers=[(b"content-type", b"application/json")]
+        )
+        try:
+            st, _, _ = await _call_asgi(app2c, sc_fail, body=b"{bad")
+            return st, sc_fail
+        finally:
+            json_any.loads = orig_loads_2c
+            req_restore: Any = Request
+            req_restore.headers = orig_hdr_2c
+
+    st_2c, sc_2c = asyncio.run(_run_2c())
+    assert st_2c == 422
+    assert patched_hdr_2c_calls == 1
+    assert "fastapi_inner_astack" not in sc_2c
+    assert "fastapi_function_astack" not in sc_2c
+    assert "fastapi_middleware_astack" not in sc_2c
+
+    # Repro 2D: patched Request.headers raising HTTPException(401) in b_flag==4 must return 401 (not 500)
+    async def _run_2d() -> tuple[int, dict[str, Any]]:
+        orig_loads_2d = json.loads
+        orig_hdr_2d = Request.headers
+
+        def _deny_hdr(req_self: Request) -> Any:
+            raise HTTPException(status_code=401, detail="hdr-denied")
+
+        def _patch_deny_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+            req_any: Any = Request
+            req_any.headers = property(_deny_hdr)
+            return orig_loads_2d(s, *args, **kwargs)
+
+        json_any: Any = json
+        json_any.loads = _patch_deny_loads
+        sc_deny = _http_scope(
+            "POST", "/items2c", headers=[(b"content-type", b"application/json")]
+        )
+        try:
+            st, _, _ = await _call_asgi(app2c, sc_deny, body=b"{bad")
+            return st, sc_deny
+        finally:
+            json_any.loads = orig_loads_2d
+            req_restore: Any = Request
+            req_restore.headers = orig_hdr_2d
+
+    st_2d, sc_2d = asyncio.run(_run_2d())
+    assert st_2d == 401
+    assert "fastapi_inner_astack" not in sc_2d
+    assert "fastapi_function_astack" not in sc_2d
+    assert "fastapi_middleware_astack" not in sc_2d
+
+    # --- Finding #3 [P1]: _send_response_object lost mw_stack/request_stack on exception ---
+    app3 = FastAPI()
+    resp_inner_cleaned = False
+    resp_mw_cleaned = False
+    should_fail_resp = False
+
+    class _FailingResp(Response):
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            nonlocal resp_inner_cleaned, resp_mw_cleaned
+            if should_fail_resp:
+
+                def _mark_inner() -> None:
+                    nonlocal resp_inner_cleaned
+                    resp_inner_cleaned = True
+
+                def _mark_mw() -> None:
+                    nonlocal resp_mw_cleaned
+                    resp_mw_cleaned = True
+
+                scope["fastapi_inner_astack"].callback(_mark_inner)
+                scope["fastapi_middleware_astack"].callback(_mark_mw)
+                raise RuntimeError("boom-resp")
+            await super().__call__(scope, receive, send)
+
+    @app3.get("/fail-resp")
+    async def ep_3() -> Response:
+        return _FailingResp(content=b"ok")
+
+    async def _run_3() -> dict[str, Any]:
+        nonlocal should_fail_resp
+        sc_warm = _http_scope("GET", "/fail-resp")
+        st0, _, _ = await _call_asgi(app3, sc_warm)
+        assert st0 == 200
+        should_fail_resp = True
+        sc = _http_scope("GET", "/fail-resp")
+        with pytest.raises(RuntimeError, match="boom-resp"):
+            await _call_asgi(app3, sc)
+        return sc
+
+    sc_3 = asyncio.run(_run_3())
+    assert resp_inner_cleaned is True
+    assert resp_mw_cleaned is True
+    assert "fastapi_inner_astack" not in sc_3
+    assert "fastapi_middleware_astack" not in sc_3
+
+    # --- Finding #4 [P1]: ResponseValidationError.__context__ must be None & single Request reuse ---
+    app4 = FastAPI()
+
+    @app4.get("/bad-json", response_model=_SimpleOut)
+    async def ep_4_json() -> Any:
+        return {"id": "not-an-int", "name": "bad"}
+
+    @app4.get("/bad-plain", response_class=PlainTextResponse, response_model=int)
+    async def ep_4_plain() -> Any:
+        return "not-an-int"
+
+    with TestClient(app4, raise_server_exceptions=True) as client4:
+        with pytest.raises(ResponseValidationError) as exc_json:
+            client4.get("/bad-json")
+        assert exc_json.value.__context__ is None
+
+        with pytest.raises(ResponseValidationError) as exc_plain:
+            client4.get("/bad-plain")
+        assert exc_plain.value.__context__ is None
+
+    # Also verify single Request object construction when custom ResponseValidationError handler runs (warm zero-dep route)
+    app4_single = FastAPI()
+    created_req_ids: list[int] = []
+    handler_req_ids: list[int] = []
+    fail_single = False
+    orig_create_req = fastapi_routing._create_request_obj
+
+    def _spy_create_req(*args: Any, **kwargs: Any) -> Request:
+        req = orig_create_req(*args, **kwargs)
+        created_req_ids.append(id(req))
+        return req
+
+    @app4_single.exception_handler(ResponseValidationError)
+    async def handle_rve_4(
+        request: Request, exc: ResponseValidationError
+    ) -> JSONResponse:
+        assert exc.__context__ is None
+        handler_req_ids.append(id(request))
+        return JSONResponse({"err": "resp"}, status_code=500)
+
+    @app4_single.get("/bad-single", response_model=_SimpleOut)
+    async def ep_4_single() -> Any:
+        if fail_single:
+            return {"id": "bad", "name": "x"}
+        return _SimpleOut(id=1, name="ok")
+
+    routing_any4: Any = fastapi_routing
+    routing_any4._create_request_obj = _spy_create_req
+    try:
+        with TestClient(app4_single) as client4s:
+            assert client4s.get("/bad-single").status_code == 200
+            fail_single = True
+            assert client4s.get("/bad-single").status_code == 500
+    finally:
+        routing_any4._create_request_obj = orig_create_req
+    assert len(created_req_ids) == 1
+    assert handler_req_ids == created_req_ids
+
+    # --- Finding #5 [P2]: model_config revalidate_instances='always' with custom __get_pydantic_core_schema__ + non-dict ta._config ---
+    class _CustomAlways(BaseModel):
+        model_config = ConfigDict(revalidate_instances="always")
+        x: int
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+            return core_schema.model_schema(
+                cls,
+                core_schema.model_fields_schema(
+                    {"x": core_schema.model_field(core_schema.int_schema())}
+                ),
+            )
+
+    app5 = FastAPI()
+
+    @app5.get("/custom-always", response_model=_CustomAlways)
+    async def ep_5_one() -> Any:
+        bad_x: Any = "not-an-int"
+        return _CustomAlways.model_construct(x=bad_x)
+
+    @app5.get("/custom-always-list", response_model=list[_CustomAlways])
+    async def ep_5_list() -> Any:
+        bad_x: Any = "not-an-int"
+        return [_CustomAlways.model_construct(x=bad_x)]
+
+    with TestClient(app5, raise_server_exceptions=False) as client5:
+        assert client5.get("/custom-always").status_code == 500
+        assert client5.get("/custom-always-list").status_code == 500
+
+    # Non-dict ta._config must cause _extract_exact_response_model_fast_spec to decline fast path
+    app5_cfg = FastAPI()
+
+    @app5_cfg.get("/cfg", response_model=_SimpleOut)
+    async def ep_5_cfg() -> _SimpleOut:
+        return _SimpleOut(id=1, name="cfg")
+
+    cfg_route = next(
+        r for r in app5_cfg.routes if isinstance(r, APIRoute) and r.path == "/cfg"
+    )
+    assert cfg_route.response_field is not None
+    cfg_ta: Any = cfg_route.response_field._type_adapter
+    orig_cfg = cfg_ta._config
+    try:
+
+        class _LegacyCfg:
+            revalidate_instances = "always"
+
+        cfg_ta._config = _LegacyCfg
+        assert fastapi_routing._extract_exact_response_model_fast_spec(
+            cfg_route.response_field
+        ) == (0, None, None, None, None, None)
+    finally:
+        cfg_ta._config = orig_cfg
