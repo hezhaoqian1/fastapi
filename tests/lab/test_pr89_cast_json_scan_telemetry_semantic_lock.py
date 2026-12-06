@@ -320,7 +320,13 @@ def test_pr89_json_body_scan_once_decoding_and_error_parity() -> None:
     assert st_empty == 422
 
     # 3. Exact JSON syntax error & Extra data error fidelity (loc=("body", pos) + msg)
-    for bad_json in (b"{", b'{"full_name":}', b'{"full_name":"Ada","age":36} extra'):
+    for bad_json in (
+        b"{",
+        b'{"full_name":}',
+        b'{"full_name":"Ada","age":36} extra',
+        b"{\x00}",
+        b'{"full_name":"Ada","age":36}\x00',
+    ):
         try:
             json.loads(bad_json)
             pytest.fail(f"Expected JSONDecodeError for {bad_json!r}")
@@ -338,7 +344,7 @@ def test_pr89_json_body_scan_once_decoding_and_error_parity() -> None:
         assert detail["loc"] == ["body", expected_pos]
         assert detail["ctx"]["error"] == expected_msg
 
-    # 4. Invalid UTF-8 bytes (small, mid-string, truncated multibyte, large 128KB) -> HTTP 400 exact detail
+    # 4. Invalid UTF-8 bytes (small, mid-string, truncated multibyte, large 128KB) -> exact HTTP 400 payload
     for bad_utf8 in (
         b"{\xff}",
         b'{"full_name":"\x80\x81","age":1}',
@@ -353,13 +359,19 @@ def test_pr89_json_body_scan_once_decoding_and_error_parity() -> None:
         assert st_u == 400, (
             f"Expected 400 for invalid UTF-8 len={len(bad_utf8)}, got {st_u}"
         )
-        assert json.loads(out_u) == {"detail": "There was an error parsing the body"}
+        assert out_u == b'{"detail":"There was an error parsing the body"}'
 
-    # 4b. Oversized body (> max_body_size) -> exact HTTP 413 status & detail, plus large 256KB valid JSON -> 200
+    # 4b. Oversized body (> max_body_size at app & route level, including invalid UTF-8 & multi-chunk) -> exact 413 b'Content Too Large'
     app_limit = FastAPI(max_body_size=64)
 
     @app_limit.post("/user")
     async def ep_user_limit(payload: _UserPayload) -> dict[str, Any]:
+        return {"len": len(payload.full_name), "age": payload.age}
+
+    app_route_limit = FastAPI()
+
+    @app_route_limit.post("/route-lim", max_body_size=32)
+    async def ep_route_limit(payload: _UserPayload) -> dict[str, Any]:
         return {"len": len(payload.full_name), "age": payload.age}
 
     oversized_body = b'{"full_name":"' + (b"x" * 200) + b'","age":1}'
@@ -368,15 +380,73 @@ def test_pr89_json_body_scan_once_decoding_and_error_parity() -> None:
             app_limit, _http_scope("POST", "/user", headers=ct_json), oversized_body
         )
     )
-    assert st_over == 413, (
-        f"Expected 413 for oversized body, got {st_over} {out_over!r}"
+    assert st_over == 413 and out_over == b'{"detail":"Content Too Large"}'
+
+    # With Content-Length header, AppBodyLimitMiddleware rejects directly with plain text
+    st_over_cl, _, out_over_cl = asyncio.run(
+        _call_asgi(
+            app_limit,
+            _http_scope(
+                "POST",
+                "/user",
+                headers=[
+                    *ct_json,
+                    (b"content-length", str(len(oversized_body)).encode("ascii")),
+                ],
+            ),
+            oversized_body,
+        )
     )
-    assert (
-        b"413" in out_over
-        or b"large" in out_over.lower()
-        or b"body" in out_over.lower()
-        or b"exceed" in out_over.lower()
+    assert st_over_cl == 413 and out_over_cl == b"Content Too Large"
+
+    oversized_bad_utf8 = b'{"full_name":"' + (b"x" * 200) + b'\xff","age":1}'
+    st_over_u, _, out_over_u = asyncio.run(
+        _call_asgi(
+            app_limit, _http_scope("POST", "/user", headers=ct_json), oversized_bad_utf8
+        )
     )
+    assert st_over_u == 413 and out_over_u == b'{"detail":"Content Too Large"}'
+
+    st_rlim, _, out_rlim = asyncio.run(
+        _call_asgi(
+            app_route_limit,
+            _http_scope("POST", "/route-lim", headers=ct_json),
+            b'{"full_name":"' + (b"y" * 40) + b'","age":1}',
+        )
+    )
+    assert st_rlim == 413 and out_rlim == b'{"detail":"Content Too Large"}'
+
+    async def _call_multichunk_over() -> tuple[int, bytes]:
+        chunks_in = [b'{"full_name":"' + (b"z" * 30), (b"z" * 30) + b'","age":1}']
+        idx = 0
+        status = 0
+        out_chunks: list[bytes] = []
+
+        async def recv() -> dict[str, Any]:
+            nonlocal idx
+            if idx < len(chunks_in):
+                c = chunks_in[idx]
+                idx += 1
+                return {
+                    "type": "http.request",
+                    "body": c,
+                    "more_body": idx < len(chunks_in),
+                }
+            await asyncio.Future()
+            return {"type": "http.disconnect"}
+
+        async def snd(msg: MutableMapping[str, Any]) -> None:
+            nonlocal status
+            if msg["type"] == "http.response.start":
+                status = int(msg["status"])
+            elif msg["type"] == "http.response.body" and msg.get("body"):
+                out_chunks.append(msg["body"])
+
+        await app_limit(_http_scope("POST", "/user", headers=ct_json), recv, snd)
+        return status, b"".join(out_chunks)
+
+    st_mc, out_mc = asyncio.run(_call_multichunk_over())
+    assert st_mc == 413 and out_mc == b'{"detail":"Content Too Large"}'
 
     large_valid = b'{"full_name":"' + (b"A" * 262144) + b'","age":42}'
     st_big, _, out_big = asyncio.run(
@@ -871,3 +941,187 @@ def test_pr89_slice1_zero_cast_cprofile_lock() -> None:
     assert post_hits.get("typing.py:cast", 0) == 0, (
         f"POST still called cast: {post_hits}"
     )
+    assert post_hits.get("abc.py:__class_getitem__", 0) == 0, (
+        f"POST still called __class_getitem__: {post_hits}"
+    )
+
+
+def test_pr89_slice2_direct_json_scan_cprofile_lock() -> None:
+    """Lock #5b (Slice 2): Deterministic cProfile verification of 0 json.loads/detect_encoding/decode/raw_decode on 200-route POST."""
+    from benchmarks.lab.bench_uvicorn_realistic import (
+        _REQ_HEADERS,
+        WORKLOAD_MANIFEST,
+        build_realistic_app,
+    )
+
+    real_app = build_realistic_app()
+    req_hdrs = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in _REQ_HEADERS.items()
+    ]
+    w_post = WORKLOAD_MANIFEST[1]
+    post_hdrs = [*req_hdrs, (b"content-type", b"application/json")]
+    post_body = json.dumps(w_post.json_body).encode("utf-8")
+
+    async def _prof_post() -> dict[str, int]:
+        st0, _, _ = await _call_asgi(
+            real_app,
+            _http_scope(w_post.method, w_post.path, b"", post_hdrs),
+            post_body,
+        )
+        assert st0 in (200, 201)
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(20):
+            st, _, _ = await _call_asgi(
+                real_app,
+                _http_scope(w_post.method, w_post.path, b"", post_hdrs),
+                post_body,
+            )
+            assert st in (200, 201)
+        pr.disable()
+        hits: dict[str, int] = {}
+        for entry in pr.getstats():
+            c_obj = entry.code
+            if not isinstance(c_obj, str):
+                fn = c_obj.co_filename.replace("\\", "/").rsplit("/", 1)[-1]
+                qual = f"{fn}:{c_obj.co_name}"
+                if qual in (
+                    "__init__.py:loads",
+                    "__init__.py:detect_encoding",
+                    "decoder.py:decode",
+                    "decoder.py:raw_decode",
+                ):
+                    hits[qual] = hits.get(qual, 0) + entry.callcount
+        return hits
+
+    hits = asyncio.run(_prof_post())
+    assert hits.get("__init__.py:loads", 0) == 0, f"POST called json.loads: {hits}"
+    assert hits.get("__init__.py:detect_encoding", 0) == 0, (
+        f"POST called detect_encoding: {hits}"
+    )
+    assert hits.get("decoder.py:decode", 0) == 0, (
+        f"POST called JSONDecoder.decode: {hits}"
+    )
+    assert hits.get("decoder.py:raw_decode", 0) == 0, (
+        f"POST called JSONDecoder.raw_decode: {hits}"
+    )
+
+
+def test_pr89_slice2_gate2_toctou_json_loads_and_decoder_class_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock #6 (Slice 2 Gate-2): Mid-json.loads Request.headers/Headers TOCTOU mutation & _default_decoder.__class__ swap."""
+    from fastapi import HTTPException
+
+    app = FastAPI()
+
+    @app.post("/echo-lazy")
+    async def ep_echo_lazy(
+        payload: _UserPayload,
+        x_test: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        return {"name": payload.full_name, "x_test": x_test}
+
+    ct_json = [(b"content-type", b"application/json")]
+    raw = b'{"full_name":"Ada","age":36}'
+
+    # Warm route first
+    st0, _, out0 = asyncio.run(
+        _call_asgi(app, _http_scope("POST", "/echo-lazy", headers=ct_json), raw)
+    )
+    assert st0 == 200 and json.loads(out0) == {"name": "Ada", "x_test": None}
+
+    # 1. Mid-json.loads Request.headers patch raising HTTPException(401) must return 401 with calls == 1 & stacks materialized!
+    orig_loads = json.loads
+    hdr_calls = 0
+    seen_stacks: list[tuple[bool, bool, bool]] = []
+
+    with monkeypatch.context() as mp:
+
+        def _raising_headers(req_self: StarletteRequest) -> Headers:
+            nonlocal hdr_calls
+            hdr_calls += 1
+            seen_stacks.append(
+                (
+                    "fastapi_inner_astack" in req_self.scope,
+                    "fastapi_function_astack" in req_self.scope,
+                    "fastapi_middleware_astack" in req_self.scope,
+                )
+            )
+            raise HTTPException(status_code=401, detail="hdr-denied")
+
+        def _loads_patches_headers(data: Any, *a: Any, **kw: Any) -> Any:
+            mp.setattr(StarletteRequest, "headers", property(_raising_headers))
+            return orig_loads(data, *a, **kw)
+
+        mp.setattr(json, "loads", _loads_patches_headers)
+        st_401, _, out_401 = asyncio.run(
+            _call_asgi(app, _http_scope("POST", "/echo-lazy", headers=ct_json), raw)
+        )
+    assert st_401 == 401, f"Expected 401, got {st_401} {out_401!r}"
+    assert json.loads(out_401) == {"detail": "hdr-denied"}
+    assert hdr_calls == 1, f"Expected single Request.headers call, got {hdr_calls}"
+    assert seen_stacks == [(True, True, True)], (
+        f"Lazy stacks were NOT materialized before patched Request.headers: {seen_stacks}"
+    )
+
+    # 2. Mid-json.loads Request.headers patch on 422 validation error (no double call) + stacks materialized
+    hdr_calls_422 = 0
+    seen_stacks_422: list[tuple[bool, bool, bool]] = []
+    bad_age_raw = b'{"full_name":"Ada","age":"not-an-int"}'
+
+    with monkeypatch.context() as mp:
+
+        def _custom_headers_422(req_self: StarletteRequest) -> Headers:
+            nonlocal hdr_calls_422
+            hdr_calls_422 += 1
+            seen_stacks_422.append(
+                (
+                    "fastapi_inner_astack" in req_self.scope,
+                    "fastapi_function_astack" in req_self.scope,
+                    "fastapi_middleware_astack" in req_self.scope,
+                )
+            )
+            return Headers({"x-test": "patched"})
+
+        def _loads_patches_headers_422(data: Any, *a: Any, **kw: Any) -> Any:
+            mp.setattr(StarletteRequest, "headers", property(_custom_headers_422))
+            return orig_loads(data, *a, **kw)
+
+        mp.setattr(json, "loads", _loads_patches_headers_422)
+        st_422, _, _ = asyncio.run(
+            _call_asgi(
+                app, _http_scope("POST", "/echo-lazy", headers=ct_json), bad_age_raw
+            )
+        )
+    assert st_422 == 422
+    assert seen_stacks_422 == [(True, True, True), (True, True, True)], (
+        f"Lazy stacks unmaterialized on 422: {seen_stacks_422}"
+    )
+    # 1 call for body content-type materialization + 1 call for x_test Header() extraction (0 extra calls in 422 handler!)
+    assert hdr_calls_422 == 2, (
+        f"Unexpected Request.headers call count on 422: {hdr_calls_422}"
+    )
+
+    # 3. Runtime json._default_decoder.__class__ swap must NOT be bypassed by direct C scan_once
+    json_mod: Any = json
+    default_decoder: Any = json_mod._default_decoder
+    orig_cls = default_decoder.__class__
+    swap_hits = 0
+
+    class _SwappedJSONDecoder(json.JSONDecoder):
+        def decode(self, s: str, _w: Any = None) -> Any:
+            nonlocal swap_hits
+            swap_hits += 1
+            return super().decode(s)
+
+    try:
+        default_decoder.__class__ = _SwappedJSONDecoder
+        st_sw, _, out_sw = asyncio.run(
+            _call_asgi(app, _http_scope("POST", "/echo-lazy", headers=ct_json), raw)
+        )
+    finally:
+        default_decoder.__class__ = orig_cls
+    assert st_sw == 200 and json.loads(out_sw)["name"] == "Ada"
+    assert swap_hits == 1, f"_default_decoder.__class__ swap bypassed: {swap_hits}"

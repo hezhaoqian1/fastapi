@@ -968,6 +968,44 @@ _JSON_ENCODER_NS: dict[str, Any] = (
 _DEFAULT_C_MAKE_ENCODER: Any = _JSON_ENCODER_NS.get("c_make_encoder")
 _DEFAULT_ENCODE_BASESTRING: Any = _JSON_ENCODER_NS.get("encode_basestring")
 _DEFAULT_ENCODE_BASESTRING_ASCII: Any = _JSON_ENCODER_NS.get("encode_basestring_ascii")
+_APP_JSON_BYTES: bytes = b"application/json"
+_JSON_MOD_NS: dict[str, Any] = json.__dict__
+_DEFAULT_JSON_LOADS: Any = json.loads
+_DEFAULT_JSON_DETECT_ENCODING: Any = _JSON_MOD_NS.get("detect_encoding")
+_DEFAULT_JSON_DECODER_CLS: type[json.JSONDecoder] = json.JSONDecoder
+_DEFAULT_JSON_DECODER_INST: Any = _JSON_MOD_NS.get("_default_decoder")
+_DEFAULT_JSON_DECODER_DECODE: Any = _DEFAULT_JSON_DECODER_CLS.decode
+_DEFAULT_JSON_DECODER_RAW_DECODE: Any = _DEFAULT_JSON_DECODER_CLS.raw_decode
+_DEFAULT_JSON_SCAN_ONCE: Any = getattr(_DEFAULT_JSON_DECODER_INST, "scan_once", None)
+_CAN_FAST_C_JSON_DECODE: bool = False
+try:
+    _CAN_FAST_C_JSON_DECODE = (
+        isinstance(_DEFAULT_JSON_LOADS, types.FunctionType)
+        and _DEFAULT_JSON_LOADS.__module__ == "json"
+        and _DEFAULT_JSON_LOADS.__qualname__ == "loads"
+        and not hasattr(_DEFAULT_JSON_LOADS, "__wrapped__")
+        and isinstance(_DEFAULT_JSON_DETECT_ENCODING, types.FunctionType)
+        and _DEFAULT_JSON_DETECT_ENCODING.__module__ == "json"
+        and _DEFAULT_JSON_DETECT_ENCODING.__qualname__ == "detect_encoding"
+        and not hasattr(_DEFAULT_JSON_DETECT_ENCODING, "__wrapped__")
+        and type(_DEFAULT_JSON_DECODER_INST) is _DEFAULT_JSON_DECODER_CLS
+        and "decode" not in _DEFAULT_JSON_DECODER_INST.__dict__
+        and "raw_decode" not in _DEFAULT_JSON_DECODER_INST.__dict__
+        and isinstance(_DEFAULT_JSON_DECODER_DECODE, types.FunctionType)
+        and _DEFAULT_JSON_DECODER_DECODE.__module__ == "json.decoder"
+        and _DEFAULT_JSON_DECODER_DECODE.__qualname__ == "JSONDecoder.decode"
+        and not hasattr(_DEFAULT_JSON_DECODER_DECODE, "__wrapped__")
+        and isinstance(_DEFAULT_JSON_DECODER_RAW_DECODE, types.FunctionType)
+        and _DEFAULT_JSON_DECODER_RAW_DECODE.__module__ == "json.decoder"
+        and _DEFAULT_JSON_DECODER_RAW_DECODE.__qualname__ == "JSONDecoder.raw_decode"
+        and not hasattr(_DEFAULT_JSON_DECODER_RAW_DECODE, "__wrapped__")
+        and _DEFAULT_JSON_SCAN_ONCE is not None
+        and getattr(type(_DEFAULT_JSON_SCAN_ONCE), "__module__", None) == "_json"
+        and getattr(type(_DEFAULT_JSON_SCAN_ONCE), "__qualname__", None) == "Scanner"
+        and _DEFAULT_JSON_SCAN_ONCE('{"a":1}', 0) == ({"a": 1}, 7)
+    )
+except Exception:  # pragma: no cover
+    _CAN_FAST_C_JSON_DECODE = False
 _CAN_FAST_C_JSON_HTTP: bool = (
     isinstance(_DEFAULT_C_MAKE_ENCODER, type)
     and getattr(_DEFAULT_C_MAKE_ENCODER, "__module__", None) == "_json"
@@ -13101,18 +13139,25 @@ class _FusedAPIRouteApp:
                         else _SCOPE_MISSING
                     )
                     inline_ct_ok = False
-                    ct_val: str | None = None
+                    ct_bytes: bytes | None = None
                     if type(raw_h_ct) is list or type(raw_h_ct) is tuple:
                         inline_ct_ok = True
                         for h_pair in raw_h_ct:
-                            if (
-                                type(h_pair) is tuple
-                                and len(h_pair) == 2
-                                and type(hk := h_pair[0]) is bytes
-                                and type(hv := h_pair[1]) is bytes
-                            ):
-                                if hk == _CONTENT_TYPE_HEADER_BYTES:
-                                    ct_val = hv.decode("latin-1")
+                            if type(h_pair) is tuple:
+                                try:
+                                    hk, hv = h_pair
+                                except ValueError:
+                                    inline_ct_ok = False
+                                    break
+                                if type(hk) is bytes:
+                                    if hk == _CONTENT_TYPE_HEADER_BYTES:
+                                        if type(hv) is bytes:
+                                            ct_bytes = hv
+                                        else:
+                                            inline_ct_ok = False
+                                        break
+                                else:
+                                    inline_ct_ok = False
                                     break
                             else:
                                 inline_ct_ok = False
@@ -13120,19 +13165,38 @@ class _FusedAPIRouteApp:
                     if not inline_ct_ok:
                         return 3, Undefined, False
                     body_read_without_headers = True
+                    if ct_bytes is None:
+                        should_parse_json = not self.actual_strict_content_type
+                    elif ct_bytes == _APP_JSON_BYTES:
+                        should_parse_json = True
+                    else:
+                        ct_val_b = ct_bytes.decode("latin-1")
+                        should_parse_json = (
+                            not self.actual_strict_content_type
+                            if not ct_val_b
+                            else _is_json_content_type(ct_val_b)
+                        )
                 else:
                     ct_val = _get_header_value_fast(
                         request,
                         _CONTENT_TYPE_HEADER_BYTES,
                         "content-type",
                     )
+                    should_parse_json = (
+                        not self.actual_strict_content_type
+                        if not ct_val
+                        else (
+                            ct_val == "application/json"
+                            or _is_json_content_type(ct_val)
+                        )
+                    )
             else:
                 ct_val = request.headers.get("content-type")
-            should_parse_json = (
-                not self.actual_strict_content_type
-                if not ct_val
-                else (ct_val == "application/json" or _is_json_content_type(ct_val))
-            )
+                should_parse_json = (
+                    not self.actual_strict_content_type
+                    if not ct_val
+                    else (ct_val == "application/json" or _is_json_content_type(ct_val))
+                )
             if should_parse_json:
                 try:
                     fast_json_ok = (
@@ -13147,12 +13211,58 @@ class _FusedAPIRouteApp:
                 except KeyError:
                     fast_json_ok = False
                 if fast_json_ok:
+                    used_loads = False
                     if "_json" in req_dict:
                         body: Any = req_dict["_json"]
                     else:
-                        body = json.loads(body_bytes)
+                        use_direct_scan = False
+                        if _CAN_FAST_C_JSON_DECODE:
+                            b0 = body_bytes[0]
+                            if (b0 == 123 or b0 == 91) and (
+                                len(body_bytes) == 1 or body_bytes[1] != 0
+                            ):
+                                try:
+                                    use_direct_scan = (
+                                        json.loads is _DEFAULT_JSON_LOADS
+                                        and _JSON_MOD_NS["detect_encoding"]
+                                        is _DEFAULT_JSON_DETECT_ENCODING
+                                        and _JSON_MOD_NS["_default_decoder"]
+                                        is _DEFAULT_JSON_DECODER_INST
+                                        and _DEFAULT_JSON_DECODER_INST.scan_once
+                                        is _DEFAULT_JSON_SCAN_ONCE
+                                        and type(_DEFAULT_JSON_DECODER_INST)
+                                        is _DEFAULT_JSON_DECODER_CLS
+                                        and "decode"
+                                        not in _DEFAULT_JSON_DECODER_INST.__dict__
+                                        and "raw_decode"
+                                        not in _DEFAULT_JSON_DECODER_INST.__dict__
+                                        and _DEFAULT_JSON_DECODER_CLS.decode
+                                        is _DEFAULT_JSON_DECODER_DECODE
+                                        and _DEFAULT_JSON_DECODER_CLS.raw_decode
+                                        is _DEFAULT_JSON_DECODER_RAW_DECODE
+                                    )
+                                except KeyError:
+                                    use_direct_scan = False
+                        if use_direct_scan:
+                            s_json = body_bytes.decode("utf-8", "surrogatepass")
+                            try:
+                                body, end_idx = _DEFAULT_JSON_SCAN_ONCE(s_json, 0)
+                            except StopIteration:
+                                used_loads = True
+                                body = json.loads(body_bytes)
+                            else:
+                                if end_idx != len(s_json):
+                                    used_loads = True
+                                    body = json.loads(body_bytes)
+                        else:
+                            used_loads = True
+                            body = json.loads(body_bytes)
                         req_dict["_json"] = body
-                    return 0, body, body_read_without_headers
+                    return (
+                        (5 if used_loads else 0),
+                        body,
+                        body_read_without_headers,
+                    )
                 return 1, Undefined, body_read_without_headers
             return 0, body_bytes, body_read_without_headers
         except HTTPException as e:
@@ -13925,6 +14035,7 @@ class _FusedAPIRouteApp:
                                     if body_field is not None:
                                         assert request is not None
                                         req_dict = request.__dict__
+                                        b_flag = -1
                                         if self.is_body_form:
                                             if (
                                                 not need_all_stacks
@@ -14043,19 +14154,29 @@ class _FusedAPIRouteApp:
                                                             request_stack,
                                                             function_stack,
                                                         ]
-                                                    (
-                                                        request_stack,
-                                                        function_stack,
-                                                    ) = _materialize_lazy_stacks(
-                                                        request,
-                                                        lazy_stacks_box,
-                                                        lazy_mw_ctx_name,
-                                                        active_started_box,
-                                                        body_read_without_headers,
-                                                    )
-                                                    mw_stack = lazy_stacks_box[0]
-                                                    need_all_stacks = True
-                                                    body_read_without_headers = False
+                                                    try:
+                                                        (
+                                                            request_stack,
+                                                            function_stack,
+                                                        ) = _materialize_lazy_stacks(
+                                                            request,
+                                                            lazy_stacks_box,
+                                                            lazy_mw_ctx_name,
+                                                            active_started_box,
+                                                            body_read_without_headers,
+                                                        )
+                                                    finally:
+                                                        mw_stack = lazy_stacks_box[0]
+                                                        request_stack = lazy_stacks_box[
+                                                            1
+                                                        ]
+                                                        function_stack = (
+                                                            lazy_stacks_box[2]
+                                                        )
+                                                        need_all_stacks = True
+                                                        body_read_without_headers = (
+                                                            False
+                                                        )
                                                 try:
                                                     body = await request.json()
                                                 except Exception as e:
@@ -14192,14 +14313,25 @@ class _FusedAPIRouteApp:
                                                         "QueryParams"
                                                     ]
                                                     is not _DEFAULT_QUERY_PARAMS
-                                                    or Request.headers
-                                                    is not _DEFAULT_HTTP_CONN_HEADERS
-                                                    or not _CAN_FAST_HEADERS
-                                                    or Headers is not _DEFAULT_HEADERS
-                                                    or _DEFAULT_HEADERS.__init__
-                                                    is not _DEFAULT_HEADERS_INIT
-                                                    or _STARLETTE_REQ_QP_NS["Headers"]
-                                                    is not _DEFAULT_HEADERS
+                                                    or (
+                                                        not (
+                                                            b_flag == 0
+                                                            and body_read_without_headers
+                                                        )
+                                                        and (
+                                                            Request.headers
+                                                            is not _DEFAULT_HTTP_CONN_HEADERS
+                                                            or not _CAN_FAST_HEADERS
+                                                            or Headers
+                                                            is not _DEFAULT_HEADERS
+                                                            or _DEFAULT_HEADERS.__init__
+                                                            is not _DEFAULT_HEADERS_INIT
+                                                            or _STARLETTE_REQ_QP_NS[
+                                                                "Headers"
+                                                            ]
+                                                            is not _DEFAULT_HEADERS
+                                                        )
+                                                    )
                                                 )
                                             except KeyError:
                                                 toctou_dirty = True
@@ -14212,19 +14344,29 @@ class _FusedAPIRouteApp:
                                                             request_stack,
                                                             function_stack,
                                                         ]
-                                                    (
-                                                        request_stack,
-                                                        function_stack,
-                                                    ) = _materialize_lazy_stacks(
-                                                        request,
-                                                        lazy_stacks_box,
-                                                        lazy_mw_ctx_name,
-                                                        active_started_box,
-                                                        body_read_without_headers,
-                                                    )
-                                                    mw_stack = lazy_stacks_box[0]
-                                                    need_all_stacks = True
-                                                    body_read_without_headers = False
+                                                    try:
+                                                        (
+                                                            request_stack,
+                                                            function_stack,
+                                                        ) = _materialize_lazy_stacks(
+                                                            request,
+                                                            lazy_stacks_box,
+                                                            lazy_mw_ctx_name,
+                                                            active_started_box,
+                                                            body_read_without_headers,
+                                                        )
+                                                    finally:
+                                                        mw_stack = lazy_stacks_box[0]
+                                                        request_stack = lazy_stacks_box[
+                                                            1
+                                                        ]
+                                                        function_stack = (
+                                                            lazy_stacks_box[2]
+                                                        )
+                                                        need_all_stacks = True
+                                                        body_read_without_headers = (
+                                                            False
+                                                        )
 
                                     errors: list[Any] | None = None
                                     solved_values: dict[str, Any] | None = None
