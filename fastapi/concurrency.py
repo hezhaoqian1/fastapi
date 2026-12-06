@@ -34,6 +34,8 @@ _DEFAULT_ASYNCIO_CURRENT_TASK = asyncio.current_task
 _CAN_FAST_ASYNCIO_CHECKPOINT = False
 _CAN_FAST_ASYNCIO_CANCEL_SCOPE = False
 _CAN_FAST_ASYNCIO_CANCEL_SCOPE_LIFECYCLE = False
+_CAN_FAST_TASK_STATE_NEW = False
+_CAN_FAST_TASK_STATES_DIRECT_SET = False
 _HAS_SNIFFIO = False
 _MATH_INF = math.inf
 _CS_INITIAL_PENDING_UNCANCELLATIONS: int | None = (
@@ -71,6 +73,8 @@ _ANYIO_ASYNCIO_BACKEND: Any = None
 _ANYIO_ASYNCIO_BACKEND_DICT: Mapping[str, Any] = {}
 _ANYIO_ASYNCIO_TASK_STATES: Any = None
 _ANYIO_ASYNCIO_TASK_STATES_DATA: dict[Any, Any] = {}
+_ANYIO_ASYNCIO_TASK_STATES_REMOVE: Any = None
+_DEFAULT_WKD_SETITEM: Any = weakref.WeakKeyDictionary.__setitem__
 _ANYIO_ASYNCIO_TASK_STATE: type[Any] = object
 _ANYIO_ASYNCIO_CANCEL_SCOPE: type[Any] = object
 _DEFAULT_ANYIO_GET_ASYNC_BACKEND: Any = None
@@ -293,6 +297,32 @@ try:
                 _DEFAULT_ASYNCIO_CS_CANCEL_CALLED = _probe_cs_cancel_called
                 _DEFAULT_ASYNCIO_TASK_STATE_INIT = _probe_ts_init
                 _CAN_FAST_ASYNCIO_CANCEL_SCOPE_LIFECYCLE = True
+                _probe_ts_slots = frozenset(getattr(_probe_task_state, "__slots__", ()))
+                _probe_ts_sample = _probe_task_state(None, _probe_cs_instance)
+                _CAN_FAST_TASK_STATE_NEW = (
+                    _probe_task_state.__bases__ == (object,)
+                    and _probe_task_state.__new__ is object.__new__
+                    and {"parent_id", "cancel_scope"} <= _probe_ts_slots
+                    and _probe_ts_slots
+                    <= frozenset(("parent_id", "cancel_scope", "__weakref__"))
+                    and _probe_ts_sample.parent_id is None
+                    and _probe_ts_sample.cancel_scope is _probe_cs_instance
+                )
+                del _probe_ts_slots, _probe_ts_sample
+                _probe_wkd_remove = getattr(_probe_task_states, "_remove", None)
+                if (
+                    type(_probe_task_states) is weakref.WeakKeyDictionary
+                    and "__setitem__" not in _probe_task_states.__dict__
+                    and callable(_probe_wkd_remove)
+                    and isinstance(_DEFAULT_WKD_SETITEM, types.FunctionType)
+                    and _DEFAULT_WKD_SETITEM.__module__ == "weakref"
+                    and _DEFAULT_WKD_SETITEM.__qualname__
+                    == "WeakKeyDictionary.__setitem__"
+                    and not hasattr(_DEFAULT_WKD_SETITEM, "__wrapped__")
+                ):
+                    _ANYIO_ASYNCIO_TASK_STATES_REMOVE = _probe_wkd_remove
+                    _CAN_FAST_TASK_STATES_DIRECT_SET = True
+                del _probe_wkd_remove
             del (
                 _probe_cs_new,
                 _probe_cs_init,
@@ -329,6 +359,8 @@ except Exception:  # pragma: no cover
     _CAN_FAST_ASYNCIO_CHECKPOINT = False
     _CAN_FAST_ASYNCIO_CANCEL_SCOPE = False
     _CAN_FAST_ASYNCIO_CANCEL_SCOPE_LIFECYCLE = False
+    _CAN_FAST_TASK_STATE_NEW = False
+    _CAN_FAST_TASK_STATES_DIRECT_SET = False
 
 
 def _create_cancel_scope_fast() -> CancelScope:
@@ -434,10 +466,11 @@ def _create_and_enter_cleanup_scope_fast() -> tuple[
                 host_task = _DEFAULT_ASYNCIO_CURRENT_TASK()
                 if host_task is not None:
                     task_ref = weakref.ref(host_task)
-                    try:
-                        task_state: Any = _ANYIO_ASYNCIO_TASK_STATES_DATA[task_ref]
-                    except KeyError:
-                        task_state = None
+                    task_state: Any = (
+                        _ANYIO_ASYNCIO_TASK_STATES_DATA[task_ref]
+                        if task_ref in _ANYIO_ASYNCIO_TASK_STATES_DATA
+                        else None
+                    )
                     if task_state is None or (
                         task_state.cancel_scope is None
                         or type(task_state.cancel_scope) is _ANYIO_ASYNCIO_CANCEL_SCOPE
@@ -459,8 +492,33 @@ def _create_and_enter_cleanup_scope_fast() -> tuple[
                             _CS_INITIAL_PENDING_UNCANCELLATIONS
                         )
                         if task_state is None:
-                            task_state = _ANYIO_ASYNCIO_TASK_STATE(None, scope)
-                            _ANYIO_ASYNCIO_TASK_STATES[host_task] = task_state
+                            if (
+                                _CAN_FAST_TASK_STATE_NEW
+                                and _ANYIO_ASYNCIO_TASK_STATE.__new__ is object.__new__
+                            ):
+                                task_state = object.__new__(_ANYIO_ASYNCIO_TASK_STATE)
+                                task_state.parent_id = None
+                                task_state.cancel_scope = scope
+                            else:
+                                task_state = _ANYIO_ASYNCIO_TASK_STATE(None, scope)
+                            if (
+                                _CAN_FAST_TASK_STATES_DIRECT_SET
+                                and weakref.WeakKeyDictionary.__setitem__
+                                is _DEFAULT_WKD_SETITEM
+                                and "__setitem__"
+                                not in _ANYIO_ASYNCIO_TASK_STATES.__dict__
+                                and _ANYIO_ASYNCIO_TASK_STATES.data
+                                is _ANYIO_ASYNCIO_TASK_STATES_DATA
+                                and _ANYIO_ASYNCIO_TASK_STATES._remove
+                                is _ANYIO_ASYNCIO_TASK_STATES_REMOVE
+                            ):
+                                _ANYIO_ASYNCIO_TASK_STATES_DATA[
+                                    weakref.ref(
+                                        host_task, _ANYIO_ASYNCIO_TASK_STATES_REMOVE
+                                    )
+                                ] = task_state
+                            else:
+                                _ANYIO_ASYNCIO_TASK_STATES[host_task] = task_state
                         else:
                             parent = task_state.cancel_scope
                             scope._parent_scope = parent
@@ -661,9 +719,12 @@ def _asyncio_checkpoint_is_noop(
                     task_ref = cached_task_ref
                     if task_ref is None or task_ref() is not task:
                         task_ref = weakref.ref(task)
-                    try:
-                        state = _ANYIO_ASYNCIO_TASK_STATES_DATA[task_ref]
-                    except KeyError:
+                    state = (
+                        _ANYIO_ASYNCIO_TASK_STATES_DATA[task_ref]
+                        if task_ref in _ANYIO_ASYNCIO_TASK_STATES_DATA
+                        else None
+                    )
+                    if state is None:
                         return True, task_ref
                     cancel_scope = state.cancel_scope
                     while cancel_scope is not None:
@@ -1208,6 +1269,8 @@ class _DirectAsyncGenBatch:
                             try:
                                 state = _ANYIO_ASYNCIO_TASK_STATES_DATA[task_ref]
                             except KeyError:
+                                state = None
+                            if state is None:
                                 cp_noop = True
                             else:
                                 cs = state.cancel_scope
@@ -1795,12 +1858,11 @@ def _prepare_request_async_gen_batch(
                             host_task = _DEFAULT_ASYNCIO_CURRENT_TASK()
                             if host_task is not None:
                                 task_ref = weakref.ref(host_task)
-                                try:
-                                    task_state = _ANYIO_ASYNCIO_TASK_STATES_DATA[
-                                        task_ref
-                                    ]
-                                except KeyError:
-                                    task_state = None
+                                task_state = (
+                                    _ANYIO_ASYNCIO_TASK_STATES_DATA[task_ref]
+                                    if task_ref in _ANYIO_ASYNCIO_TASK_STATES_DATA
+                                    else None
+                                )
                                 if task_state is None or (
                                     task_state.cancel_scope is None
                                     or type(task_state.cancel_scope)
@@ -1825,12 +1887,41 @@ def _prepare_request_async_gen_batch(
                                         _CS_INITIAL_PENDING_UNCANCELLATIONS
                                     )
                                     if task_state is None:
-                                        task_state = _ANYIO_ASYNCIO_TASK_STATE(
-                                            None, scope_obj
-                                        )
-                                        _ANYIO_ASYNCIO_TASK_STATES[host_task] = (
-                                            task_state
-                                        )
+                                        if (
+                                            _CAN_FAST_TASK_STATE_NEW
+                                            and _ANYIO_ASYNCIO_TASK_STATE.__new__
+                                            is object.__new__
+                                        ):
+                                            task_state = object.__new__(
+                                                _ANYIO_ASYNCIO_TASK_STATE
+                                            )
+                                            task_state.parent_id = None
+                                            task_state.cancel_scope = scope_obj
+                                        else:
+                                            task_state = _ANYIO_ASYNCIO_TASK_STATE(
+                                                None, scope_obj
+                                            )
+                                        if (
+                                            _CAN_FAST_TASK_STATES_DIRECT_SET
+                                            and weakref.WeakKeyDictionary.__setitem__
+                                            is _DEFAULT_WKD_SETITEM
+                                            and "__setitem__"
+                                            not in _ANYIO_ASYNCIO_TASK_STATES.__dict__
+                                            and _ANYIO_ASYNCIO_TASK_STATES.data
+                                            is _ANYIO_ASYNCIO_TASK_STATES_DATA
+                                            and _ANYIO_ASYNCIO_TASK_STATES._remove
+                                            is _ANYIO_ASYNCIO_TASK_STATES_REMOVE
+                                        ):
+                                            _ANYIO_ASYNCIO_TASK_STATES_DATA[
+                                                weakref.ref(
+                                                    host_task,
+                                                    _ANYIO_ASYNCIO_TASK_STATES_REMOVE,
+                                                )
+                                            ] = task_state
+                                        else:
+                                            _ANYIO_ASYNCIO_TASK_STATES[host_task] = (
+                                                task_state
+                                            )
                                     else:
                                         parent = task_state.cancel_scope
                                         scope_obj._parent_scope = parent
@@ -1855,18 +1946,18 @@ def _prepare_request_async_gen_batch(
                     request_scope["fastapi_async_cleanup_scopes"] = cleanup_scopes
                 else:
                     cleanup_scopes[request_stack] = cleanup_scope
-                root_batch = _DirectAsyncGenBatch(
-                    cleanup_scope,
-                    True,
-                    cleanup_scopes,
-                    request_stack,
-                    req_callbacks,
-                    host_task,
-                    task_ref,
-                    task_state,
-                    fast_asyncio,
-                    scope_cm,
-                )
+                root_batch = object.__new__(_DirectAsyncGenBatch)
+                root_batch._entries = []
+                root_batch._cleanup_scope = cleanup_scope
+                root_batch._owns_scope = True
+                root_batch._cleanup_scopes = cleanup_scopes
+                root_batch._request_stack = request_stack
+                root_batch._owner_callbacks = req_callbacks
+                root_batch._host_task = host_task
+                root_batch._task_ref = task_ref
+                root_batch._task_state = task_state
+                root_batch._fast_asyncio = fast_asyncio
+                root_batch._scope_cm = scope_cm
                 root_entry = (False, root_batch.__aexit__)
                 req_callbacks.append(root_entry)
                 was_shielded: bool = (

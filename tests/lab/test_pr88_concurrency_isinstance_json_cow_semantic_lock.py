@@ -1,6 +1,8 @@
 """PR #88 Step 0 Semantic Lock: _prepare_request_async_gen_batch, hot isinstance guards, & JSON COW/list short-circuit."""
 
+import abc
 import asyncio
+import cProfile
 import datetime
 import gc
 import json
@@ -27,8 +29,21 @@ class _OutModel(BaseModel):
 
 
 class _ModelAndResponse(BaseModel, Response):
-    model_config = {"arbitrary_types_allowed": True}
+    model_config = {"arbitrary_types_allowed": True, "extra": "allow"}
     id: int = 1
+
+    def __init__(self, **data: Any) -> None:
+        BaseModel.__init__(self, **data)
+        Response.__init__(
+            self,
+            content=f"dual-{self.id}".encode(),
+            status_code=202,
+            media_type="text/plain",
+        )
+
+
+class _ModelAndSSE(ServerSentEvent):
+    id_num: int = 1
 
 
 def _http_scope(
@@ -500,3 +515,319 @@ def test_pr88_200_route_parity_and_gc_zero_cycles() -> None:
         return leaked
 
     assert asyncio.run(_run_gc()) == 0
+
+
+def test_pr88_structural_cprofile_lock() -> None:
+    """Lock #5: Deterministic cProfile verification of Slices A-C (zero TaskState/WKD/Batch __init__ & 1x prepare on LARGE_REPORT_DICT)."""
+    from fastapi.routing import _prepare_json_response_value
+
+    from benchmarks.lab.bench_uvicorn_realistic import LARGE_REPORT_DICT
+
+    # 1. Verify Slice B: zero TaskState.__init__, WeakKeyDictionary.__setitem__, _DirectAsyncGenBatch.__init__ on fresh Tasks
+    app = FastAPI()
+
+    async def get_db() -> AsyncIterator[str]:
+        yield "db"
+
+    @app.get("/y", response_model=_OutModel)
+    async def ep_y(_db: Annotated[str, Depends(get_db)]) -> _OutModel:
+        return _OutModel(id=1, name="y")
+
+    async def _prof_fresh_tasks() -> dict[str, int]:
+        st0, _, _ = await _call_asgi(app, _http_scope("GET", "/y"))
+        assert st0 == 200
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(10):
+            t = asyncio.create_task(_call_asgi(app, _http_scope("GET", "/y")))
+            st, _, _ = await t
+            assert st == 200
+        pr.disable()
+        hits: dict[str, int] = {}
+        for entry in pr.getstats():
+            c_obj = entry.code
+            if not isinstance(c_obj, str):
+                fn = c_obj.co_filename.replace("\\", "/")
+                qual = f"{fn.rsplit('/', 1)[-1]}:{c_obj.co_name}"
+                if qual in (
+                    "_asyncio.py:__init__",
+                    "weakref.py:__setitem__",
+                    "concurrency.py:__init__",
+                ):
+                    hits[qual] = hits.get(qual, 0) + entry.callcount
+        return hits
+
+    task_hits = asyncio.run(_prof_fresh_tasks())
+    assert task_hits.get("_asyncio.py:__init__", 0) == 0
+    assert task_hits.get("weakref.py:__setitem__", 0) == 0
+    assert task_hits.get("concurrency.py:__init__", 0) == 0
+
+    # 2. Verify Slice C: LARGE_REPORT_DICT invokes _prepare_json_response_value only ONCE (zero recursive sub-dict rescan!)
+    pr_json = cProfile.Profile()
+    pr_json.enable()
+    for _ in range(20):
+        res = _prepare_json_response_value(LARGE_REPORT_DICT, 0, [None, None, False])
+        assert res is not None
+    pr_json.disable()
+    prep_calls = sum(
+        e.callcount
+        for e in pr_json.getstats()
+        if not isinstance(e.code, str)
+        and e.code.co_name == "_prepare_json_response_value"
+    )
+    assert prep_calls == 20, f"Expected 20 top-level calls (1/req), got {prep_calls}"
+
+
+def test_pr88_gate2_response_sse_guards_and_slice_c_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock #6 (Gate-2): Response/ServerSentEvent monkeypatch guards & Slice C boundary parity."""
+    import fastapi.routing as fastapi_routing
+
+    # 1a. Dual BaseModel + Response warmed while fastapi.routing.Response is patched, then restored
+    class _UnrelatedResponse:
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+            return Response(*args, **kwargs)
+
+    app_dual_resp = FastAPI()
+
+    @app_dual_resp.get("/dual", response_model=_ModelAndResponse)
+    async def ep_dual(as_raw: bool = True) -> Any:
+        if as_raw:
+            return _ModelAndResponse(id=7)
+        return {"id": 7}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fastapi_routing, "Response", _UnrelatedResponse)
+        # First request builds & caches _FusedAPIRouteApp while Response is patched
+        st_warm, _, body_warm = asyncio.run(
+            _call_asgi(app_dual_resp, _http_scope("GET", "/dual", b"as_raw=false"))
+        )
+        assert st_warm == 200
+        assert json.loads(body_warm)["id"] == 7
+
+    # After Response is restored, returning _ModelAndResponse MUST be handled as a Response (202, b"dual-7")
+    st_dual, _, body_dual = asyncio.run(
+        _call_asgi(app_dual_resp, _http_scope("GET", "/dual", b"as_raw=true"))
+    )
+    assert st_dual == 202, f"Expected 202 Response, got {st_dual} body={body_dual!r}"
+    assert body_dual == b"dual-7"
+
+    # 1b. Runtime monkeypatch of fastapi.routing.Response to ABC matching dict must NOT be bypassed
+    seen_response_checks: list[type[Any]] = []
+
+    class _SpyResponseMeta(abc.ABCMeta):
+        def __instancecheck__(cls, instance: Any) -> bool:
+            seen_response_checks.append(type(instance))
+            return False
+
+    class _SpyResponse(metaclass=_SpyResponseMeta):
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+            return Response(*args, **kwargs)
+
+    app_dict = FastAPI()
+
+    @app_dict.get("/d", response_model=None)
+    async def ep_d() -> dict[str, int]:
+        return {"ok": 1}
+
+    # Warm up first under default Response
+    st_d0, _, body_d0 = asyncio.run(_call_asgi(app_dict, _http_scope("GET", "/d")))
+    assert st_d0 == 200 and json.loads(body_d0) == {"ok": 1}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fastapi_routing, "Response", _SpyResponse)
+        st_d1, _, body_d1 = asyncio.run(_call_asgi(app_dict, _http_scope("GET", "/d")))
+        assert st_d1 == 200 and json.loads(body_d1) == {"ok": 1}
+    assert dict in seen_response_checks, (
+        f"_NON_RESPONSE_TYPES bypassed monkeypatched Response.__instancecheck__: {seen_response_checks}"
+    )
+
+    # 2a. Runtime monkeypatch of fastapi.routing.ServerSentEvent must NOT be bypassed on warmed SSE route
+    seen_sse_checks: list[type[Any]] = []
+
+    class _SpySSEMeta(abc.ABCMeta):
+        def __instancecheck__(cls, instance: Any) -> bool:
+            seen_sse_checks.append(type(instance))
+            return False
+
+    class _SpySSE(metaclass=_SpySSEMeta):
+        pass
+
+    app_sse = FastAPI()
+
+    @app_sse.get("/sse-spy", response_class=EventSourceResponse)
+    async def ep_sse_spy() -> AsyncIterator[_OutModel]:
+        yield _OutModel(id=3, name="spy")
+
+    st_s0, _, body_s0 = asyncio.run(_call_asgi(app_sse, _http_scope("GET", "/sse-spy")))
+    assert st_s0 == 200 and b'"name":"spy"' in body_s0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fastapi_routing, "ServerSentEvent", _SpySSE)
+        st_s1, _, body_s1 = asyncio.run(
+            _call_asgi(app_sse, _http_scope("GET", "/sse-spy"))
+        )
+        assert st_s1 == 200 and b'"name":"spy"' in body_s1
+    assert _OutModel in seen_sse_checks, (
+        f"_FastSSEItemSerializer bypassed monkeypatched ServerSentEvent.__instancecheck__: {seen_sse_checks}"
+    )
+
+    # 2b. Dual BaseModel + ServerSentEvent warmed under patched ServerSentEvent, then restored
+    class _UnrelatedSSE:
+        pass
+
+    app_dual_sse = FastAPI()
+
+    @app_dual_sse.get("/dual-sse", response_class=EventSourceResponse)
+    async def ep_dual_sse(as_sse: bool = True) -> AsyncIterator[_ModelAndSSE]:
+        if as_sse:
+            yield _ModelAndSSE(raw_data="dual-sse-9", event="dual", id_num=9)
+        else:
+            yield _ModelAndSSE(raw_data="dual-sse-0", event="dual", id_num=0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fastapi_routing, "ServerSentEvent", _UnrelatedSSE)
+        st_ds0, _, _ = asyncio.run(
+            _call_asgi(app_dual_sse, _http_scope("GET", "/dual-sse", b"as_sse=false"))
+        )
+        assert st_ds0 == 200
+
+    st_ds1, _, body_ds1 = asyncio.run(
+        _call_asgi(app_dual_sse, _http_scope("GET", "/dual-sse", b"as_sse=true"))
+    )
+    assert st_ds1 == 200
+    assert b"event: dual\r\ndata: dual-sse-9\r\n\r\n" == body_ds1 or (
+        b"event: dual\ndata: dual-sse-9\n\n" == body_ds1
+    ), f"Dual BaseModel+ServerSentEvent mis-serialized: {body_ds1!r}"
+
+    # 3. Slice C boundary cases: Decimal special values, rich subclasses, BaseModel inside sub-dict, depth 30/31/32
+    class _SubDecimal(Decimal):
+        pass
+
+    class _SubDatetime(datetime.datetime):
+        pass
+
+    class _SubUUID(uuid.UUID):
+        pass
+
+    app_bounds = FastAPI()
+
+    @app_bounds.get("/sub-types", response_model=None)
+    async def ep_sub_types() -> dict[str, Any]:
+        return {
+            "sub": {
+                "d": _SubDecimal("3.25"),
+                "dt": _SubDatetime(2026, 6, 1, 12, 0, 0),
+                "u": _SubUUID("12345678-1234-5678-1234-567812345678"),
+            },
+            "rows": [
+                {
+                    "sub": {
+                        "d": _SubDecimal("4.5"),
+                        "dt": _SubDatetime(2026, 6, 2, 8, 30, 0),
+                        "u": _SubUUID("12345678-1234-5678-1234-567812345679"),
+                    }
+                }
+            ],
+        }
+
+    @app_bounds.get("/sub-model", response_model=None)
+    async def ep_sub_model() -> dict[str, Any]:
+        return {
+            "meta": {"owner": _OutModel(id=11, name="alice")},
+            "rows": [{"nested": {"item": _OutModel(id=12, name="bob")}}],
+        }
+
+    @app_bounds.get("/dec-special/{kind}", response_model=None)
+    async def ep_dec_special(kind: str) -> dict[str, Any]:
+        val = {
+            "inf": Decimal("Infinity"),
+            "ninf": Decimal("-Infinity"),
+            "nan": Decimal("NaN"),
+            "snan": Decimal("sNaN"),
+        }[kind]
+        return {"sub": {"x": val}}
+
+    @app_bounds.get("/depth/{n}", response_model=None)
+    async def ep_depth(n: int) -> dict[str, Any]:
+        leaf: Any = [{"v": Decimal("1.5")}]
+        cur: Any = leaf
+        for _ in range(n):
+            cur = {"child": cur}
+        return {"root": cur}
+
+    client = TestClient(app_bounds, raise_server_exceptions=False)
+
+    # Subclasses in sub-dict & list[dict] match jsonable_encoder (NOT coerced as exact Decimal!)
+    sub_expected = jsonable_encoder(
+        {
+            "sub": {
+                "d": _SubDecimal("3.25"),
+                "dt": _SubDatetime(2026, 6, 1, 12, 0, 0),
+                "u": _SubUUID("12345678-1234-5678-1234-567812345678"),
+            },
+            "rows": [
+                {
+                    "sub": {
+                        "d": _SubDecimal("4.5"),
+                        "dt": _SubDatetime(2026, 6, 2, 8, 30, 0),
+                        "u": _SubUUID("12345678-1234-5678-1234-567812345679"),
+                    }
+                }
+            ],
+        }
+    )
+    r_sub = client.get("/sub-types")
+    assert r_sub.status_code == 200
+    assert r_sub.json() == sub_expected
+    assert r_sub.json()["sub"]["d"] == sub_expected["sub"]["d"]
+
+    # BaseModel inside sub-dict with default and temporarily mutated ENCODERS_BY_TYPE
+    r_mod = client.get("/sub-model")
+    assert r_mod.status_code == 200
+    assert r_mod.json() == {
+        "meta": {"owner": {"id": 11, "name": "alice"}},
+        "rows": [{"nested": {"item": {"id": 12, "name": "bob"}}}],
+    }
+    orig_dec_enc = fastapi_encoders.ENCODERS_BY_TYPE[Decimal]
+    try:
+        fastapi_encoders.ENCODERS_BY_TYPE[Decimal] = lambda v: f"DEC:{v}"
+        r_mod2 = client.get("/sub-model")
+        assert r_mod2.status_code == 200
+        assert r_mod2.json() == r_mod.json()
+    finally:
+        fastapi_encoders.ENCODERS_BY_TYPE[Decimal] = orig_dec_enc
+
+    # Decimal Infinity / -Infinity / NaN / sNaN match standard json.dumps(allow_nan=False) error behavior
+    for kind in ("inf", "ninf", "nan", "snan"):
+        r_sp = client.get(f"/dec-special/{kind}")
+        assert r_sp.status_code == 500, (
+            f"Expected 500 for Decimal({kind}), got {r_sp.status_code}"
+        )
+
+    # Depth 28, 29, 30, 31, 32 nested list[dict] parity with jsonable_encoder
+    for depth_n in (28, 29, 30, 31, 32):
+        r_dp = client.get(f"/depth/{depth_n}")
+        assert r_dp.status_code == 200
+        expected_leaf: Any = [{"v": 1.5}]
+        expected_cur: Any = expected_leaf
+        for _ in range(depth_n):
+            expected_cur = {"child": expected_cur}
+        assert r_dp.json() == {"root": expected_cur}
+
+    # 4. deep-investigator [P1]: _is_pure_json_response_value MUST stay True on pure nested containers inside sub-dicts
+    assert (
+        fastapi_routing._is_pure_json_response_value({"outer": {"tags": ["a", "b"]}})
+        is True
+    )
+    assert (
+        fastapi_routing._is_pure_json_response_value([{"outer": {"nested": {"x": 1}}}])
+        is True
+    )
+    assert (
+        fastapi_routing._is_pure_json_response_value(
+            [{"outer": {"tags": ["a", "b"], "inner": {"k": [1, 2, 3]}}}]
+        )
+        is True
+    )

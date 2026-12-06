@@ -635,6 +635,7 @@ def _classify_form_content_type(ct_bytes: bytes | None) -> int:
 
 _RESPONSE_LOC: tuple[str, ...] = ("response",)
 _DEFAULT_FORMAT_SSE_EVENT = format_sse_event
+_DEFAULT_SERVER_SENT_EVENT = ServerSentEvent
 _DEFAULT_BASE_MODEL_DUMP: Any = BaseModel.model_dump
 _DEFAULT_BASE_MODEL_DUMP_JSON: Any = BaseModel.model_dump_json
 _DEFAULT_JSONABLE_ENCODER = jsonable_encoder
@@ -1416,12 +1417,13 @@ def _prepare_dict_list_json_value(
                         continue
                     lv = _len(v)
                     if _type(v[0]) in pure and (
-                        lv == 1
+                        (lv > 3 and _issuperset(_map(_type, v)))
+                        or lv == 1
                         or (
-                            _type(v[1]) in pure
-                            and (lv == 2 or (_type(v[2]) in pure and lv == 3))
+                            lv <= 3
+                            and _type(v[1]) in pure
+                            and (lv == 2 or _type(v[2]) in pure)
                         )
-                        or (lv > 3 and _issuperset(_map(_type, v)))
                     ):
                         continue
                     if isinstance(v[0], BaseModel):
@@ -1433,19 +1435,49 @@ def _prepare_dict_list_json_value(
                     if not v:
                         continue
                     if can_sub_dict:
-                        flat_pure = True
+                        sub_d_out: dict[str, Any] | None = None
+                        sub_d_ok = True
                         for sk, sv in v.items():
-                            if (
-                                _type(sk) is not _str
-                                or (sk and sk[0] == "_" and sk.startswith("_sa"))
-                                or _type(sv) not in pure
+                            if _type(sk) is not _str or (
+                                sk and sk[0] == "_" and sk.startswith("_sa")
                             ):
-                                flat_pure = False
+                                return _JSON_PREP_BAILOUT
+                            svt = _type(sv)
+                            if svt in pure:
+                                continue
+                            if svt is _dt_cls or svt is _uuid_cls or svt is _dec_cls:
+                                if allow_rich is None:
+                                    allow_rich = _encoders_by_type_is_default()
+                                    ctx[0] = allow_rich
+                                if not allow_rich:
+                                    return _JSON_PREP_BAILOUT
+                                if svt is _dt_cls:
+                                    snv_d: Any = _dt_iso(sv)
+                                elif svt is _uuid_cls:
+                                    snv_d = _str(sv)
+                                else:
+                                    sexp_d = sv.as_tuple().exponent
+                                    snv_d = (
+                                        _int(sv)
+                                        if _type(sexp_d) is _int and sexp_d >= 0
+                                        else _float(sv)
+                                    )
+                            else:
+                                sub_d_ok = False
                                 break
-                        if flat_pure:
-                            continue
-                    nv = _prepare_json_response_value(v, sub_next_depth, ctx)
-                    allow_rich = ctx[0]
+                            if sub_d_out is None:
+                                sub_d_out = v.copy()
+                            sub_d_out[sk] = snv_d
+                        if sub_d_ok:
+                            if sub_d_out is None:
+                                continue
+                            nv = sub_d_out
+                        else:
+                            nv = _prepare_json_response_value(v, sub_next_depth, ctx)
+                            allow_rich = ctx[0]
+                    else:
+                        nv = _prepare_json_response_value(v, sub_next_depth, ctx)
+                        allow_rich = ctx[0]
                 else:
                     if allow_rich is None:
                         allow_rich = _encoders_by_type_is_default()
@@ -1597,12 +1629,13 @@ def _prepare_dataclass_list_json_value(
                             continue
                         lv = _len(v)
                         if _type(v[0]) in pure and (
-                            lv == 1
+                            (lv > 3 and _issuperset(_map(_type, v)))
+                            or lv == 1
                             or (
-                                _type(v[1]) in pure
-                                and (lv == 2 or (_type(v[2]) in pure and lv == 3))
+                                lv <= 3
+                                and _type(v[1]) in pure
+                                and (lv == 2 or _type(v[2]) in pure)
                             )
-                            or (lv > 3 and _issuperset(_map(_type, v)))
                         ):
                             dc_built[k] = v
                             continue
@@ -1783,12 +1816,13 @@ def _prepare_dataclass_list_json_value(
                             continue
                         lv = _len(v)
                         if _type(v[0]) in pure and (
-                            lv == 1
+                            (lv > 3 and _issuperset(_map(_type, v)))
+                            or lv == 1
                             or (
-                                _type(v[1]) in pure
-                                and (lv == 2 or (_type(v[2]) in pure and lv == 3))
+                                lv <= 3
+                                and _type(v[1]) in pure
+                                and (lv == 2 or _type(v[2]) in pure)
                             )
-                            or (lv > 3 and _issuperset(_map(_type, v)))
                         ):
                             continue
                         nv = _prepare_json_response_value(v, dc_next_depth, ctx)
@@ -1878,35 +1912,75 @@ def _prepare_json_response_value(
                 if not v:
                     continue
                 lv = len(v)
-                if type(v[0]) in pure and (
-                    lv == 1
+                v0 = v[0]
+                v0_t = type(v0)
+                if v0_t in pure and (
+                    (lv > 3 and _PURE_JSON_ISSUPERSET(map(type, v)))
+                    or lv == 1
                     or (
-                        type(v[1]) in pure
-                        and (lv == 2 or (type(v[2]) in pure and lv == 3))
+                        lv <= 3
+                        and type(v[1]) in pure
+                        and (lv == 2 or type(v[2]) in pure)
                     )
-                    or (lv > 3 and _PURE_JSON_ISSUPERSET(map(type, v)))
                 ):
                     continue
-                if isinstance(v[0], BaseModel):
+                if v0_t is dict and next_depth < 31:
+                    nv = _prepare_dict_list_json_value(v, next_depth + 1, ctx)
+                elif isinstance(v0, BaseModel):
                     ctx[2] = True
                     return _JSON_PREP_BAILOUT
-                nv = _prepare_json_response_value(v, next_depth, ctx)
+                else:
+                    nv = _prepare_json_response_value(v, next_depth, ctx)
             elif vt is dict:
                 if not v:
                     continue
                 if next_depth < 32:
-                    flat_pure = True
+                    sub_d_out: dict[str, Any] | None = None
+                    sub_d_ok = True
+                    allow_rich = ctx[0]
                     for sk, sv in v.items():
-                        if (
-                            type(sk) is not str
-                            or (sk and sk[0] == "_" and sk.startswith("_sa"))
-                            or type(sv) not in pure
+                        if type(sk) is not str or (
+                            sk and sk[0] == "_" and sk.startswith("_sa")
                         ):
-                            flat_pure = False
+                            return _JSON_PREP_BAILOUT
+                        svt = type(sv)
+                        if svt in pure:
+                            continue
+                        if (
+                            svt is _DATETIME_CLS
+                            or svt is _UUID_CLS
+                            or svt is _DECIMAL_CLS
+                        ):
+                            if allow_rich is None:
+                                allow_rich = _encoders_by_type_is_default()
+                                ctx[0] = allow_rich
+                            if not allow_rich:
+                                return _JSON_PREP_BAILOUT
+                            if svt is _DATETIME_CLS:
+                                snv_d: Any = _DATETIME_ISOFORMAT(sv)
+                            elif svt is _UUID_CLS:
+                                snv_d = str(sv)
+                            else:
+                                sexp_d = sv.as_tuple().exponent
+                                snv_d = (
+                                    int(sv)
+                                    if type(sexp_d) is int and sexp_d >= 0
+                                    else float(sv)
+                                )
+                        else:
+                            sub_d_ok = False
                             break
-                    if flat_pure:
-                        continue
-                nv = _prepare_json_response_value(v, next_depth, ctx)
+                        if sub_d_out is None:
+                            sub_d_out = v.copy()
+                        sub_d_out[sk] = snv_d
+                    if sub_d_ok:
+                        if sub_d_out is None:
+                            continue
+                        nv = sub_d_out
+                    else:
+                        nv = _prepare_json_response_value(v, next_depth, ctx)
+                else:
+                    nv = _prepare_json_response_value(v, next_depth, ctx)
             else:
                 conv = _RICH_JSON_CONVERTER_GET(vt)
                 if conv is not None:
@@ -1938,12 +2012,13 @@ def _prepare_json_response_value(
         if first_t in pure:
             lobj = len(obj)
             if (
-                lobj == 1
+                (lobj > 3 and _PURE_JSON_ISSUPERSET(map(type, obj)))
+                or lobj == 1
                 or (
-                    type(obj[1]) in pure
-                    and (lobj == 2 or (type(obj[2]) in pure and lobj == 3))
+                    lobj <= 3
+                    and type(obj[1]) in pure
+                    and (lobj == 2 or type(obj[2]) in pure)
                 )
-                or (lobj > 3 and _PURE_JSON_ISSUPERSET(map(type, obj)))
             ):
                 return obj
         elif first_t is dict and next_depth < 32:
@@ -2028,11 +2103,9 @@ def _prepare_json_response_value(
             return obj
         lt = len(obj)
         if type(obj[0]) in pure and (
-            lt == 1
-            or (
-                type(obj[1]) in pure and (lt == 2 or (type(obj[2]) in pure and lt == 3))
-            )
-            or (lt > 3 and _PURE_JSON_ISSUPERSET(map(type, obj)))
+            (lt > 3 and _PURE_JSON_ISSUPERSET(map(type, obj)))
+            or lt == 1
+            or (lt <= 3 and type(obj[1]) in pure and (lt == 2 or type(obj[2]) in pure))
         ):
             return obj
         out_t: list[Any] | None = None
@@ -2169,12 +2242,13 @@ def _prepare_json_response_value(
                         continue
                     lv = len(v)
                     if type(v[0]) in pure and (
-                        lv == 1
+                        (lv > 3 and _PURE_JSON_ISSUPERSET(map(type, v)))
+                        or lv == 1
                         or (
-                            type(v[1]) in pure
-                            and (lv == 2 or (type(v[2]) in pure and lv == 3))
+                            lv <= 3
+                            and type(v[1]) in pure
+                            and (lv == 2 or type(v[2]) in pure)
                         )
-                        or (lv > 3 and _PURE_JSON_ISSUPERSET(map(type, v)))
                     ):
                         continue
                     nv = _prepare_json_response_value(v, next_depth, ctx)
@@ -9536,7 +9610,12 @@ class _FastSSEItemSerializer:
         return req
 
     def __call__(self, item: Any) -> bytes:
-        if isinstance(item, ServerSentEvent):
+        exact_cls = self._exact_cls
+        if (
+            exact_cls is None
+            or type(item) is not exact_cls
+            or ServerSentEvent is not _DEFAULT_SERVER_SENT_EVENT
+        ) and isinstance(item, ServerSentEvent):
             raw_data = item.raw_data
             data = item.data
             event = item.event
@@ -9996,6 +10075,8 @@ def _unwrap_exact_model_schema(
     cls = schema.get("cls")
     if not (isinstance(cls, type) and issubclass(cls, BaseModel)):
         return None
+    if issubclass(cls, _DEFAULT_STARLETTE_RESPONSE):
+        return None
     cls_cfg = getattr(cls, "model_config", None)
     if not isinstance(cls_cfg, dict) or (
         cls_cfg.get("revalidate_instances") not in _REVALIDATE_EXACT_SAFE
@@ -10142,6 +10223,9 @@ _CAN_FAST_REQ_AND_ACCESSORS: bool = (
 )
 _CAN_FAST_DUMP_JSON_RESPONSE: bool = (
     _CAN_FAST_STREAM_ITEM_FIELD and _CAN_FAST_STARLETTE_RESPONSE
+)
+_NON_RESPONSE_TYPES: frozenset[type[Any]] = frozenset(
+    (dict, list, str, int, float, bool, type(None))
 )
 
 
@@ -10375,7 +10459,13 @@ class _FusedAPIRouteApp:
                 _extract_exact_response_model_fast_spec(stream_item_field)
             )
             self._fast_stream_exact_cls: type[BaseModel] | None = (
-                s_exact_cls if s_exact_mode == _EXACT_RESP_MODE_MODEL else None
+                s_exact_cls
+                if (
+                    s_exact_mode == _EXACT_RESP_MODE_MODEL
+                    and s_exact_cls is not None
+                    and not issubclass(s_exact_cls, _DEFAULT_SERVER_SENT_EVENT)
+                )
+                else None
             )
         else:
             self._fast_stream_ta = None
@@ -10815,15 +10905,16 @@ class _FusedAPIRouteApp:
                                         )
 
                                     if pos_or_solved is not None:
-                                        if isinstance(pos_or_solved, tuple):
+                                        pos_val: Any = pos_or_solved
+                                        if type(pos_val) is tuple:
                                             (
                                                 solved_pos_args,
                                                 _,
                                                 solved_bg,
                                                 dep_response,
-                                            ) = pos_or_solved
+                                            ) = pos_val
                                         else:
-                                            solved_result = pos_or_solved
+                                            solved_result = pos_val
                                     if solved_result is not None:
                                         solved_values = solved_result.values
                                         errors = solved_result.errors
@@ -14356,15 +14447,16 @@ class _FusedAPIRouteApp:
                                         )
 
                                     if pos_or_solved is not None:
-                                        if isinstance(pos_or_solved, tuple):
+                                        pos_val: Any = pos_or_solved
+                                        if type(pos_val) is tuple:
                                             (
                                                 solved_pos_args,
                                                 _,
                                                 solved_bg,
                                                 dep_response,
-                                            ) = pos_or_solved
+                                            ) = pos_val
                                         else:
-                                            solved_result = pos_or_solved
+                                            solved_result = pos_val
                                     if solved_result is not None:
                                         solved_values = solved_result.values
                                         errors = solved_result.errors
@@ -14438,7 +14530,17 @@ class _FusedAPIRouteApp:
                                             solved_values,
                                         )
 
-                                    if isinstance(raw_response, Response):
+                                    if not (
+                                        Response is _DEFAULT_STARLETTE_RESPONSE
+                                        and (
+                                            (
+                                                self._fast_resp_exact_cls is not None
+                                                and type(raw_response)
+                                                is self._fast_resp_exact_cls
+                                            )
+                                            or type(raw_response) in _NON_RESPONSE_TYPES
+                                        )
+                                    ) and isinstance(raw_response, Response):
                                         if raw_response.background is None:
                                             raw_response.background = solved_bg
                                         response = raw_response
