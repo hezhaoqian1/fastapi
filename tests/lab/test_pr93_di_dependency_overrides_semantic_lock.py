@@ -2099,3 +2099,403 @@ def test_pr93_nested_overrides_comprehensive_lock(
                 "v": "ovr0",
             }
         assert dep_init_hits >= 1, "Monkeypatched Dependant.__init__ was bypassed"
+
+
+def _pr93_mod_sub_leaf(x_tenant_id: Annotated[str, Header()] = "t0") -> str:
+    return f"leaf:{x_tenant_id}"
+
+
+def _pr93_mod_mid_dep(
+    leaf: Annotated[str, Depends(_pr93_mod_sub_leaf)],
+    limit: int = 5,
+) -> dict[str, Any]:
+    return {"leaf": leaf, "limit": limit}
+
+
+def _pr93_mod_top_ovr(
+    mid: Annotated[dict[str, Any], Depends(_pr93_mod_mid_dep)],
+) -> dict[str, Any]:
+    return {"top": mid}
+
+
+def _pr93_mod_leaf_ovr(x_tenant_id: Annotated[str, Header()] = "t0") -> str:
+    return f"ovr-leaf:{x_tenant_id}"
+
+
+def test_pr93_slice_b_cprofile_matched_override_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock #10 (Slice B): cProfile invariants, monkeypatch guards, & long-lived-app GC:
+    1. 0-arg plain function override (async yield on 200-route realistic app)
+       skips get_dependant, get_path_param_names, inspect.signature, and
+       asynccontextmanager (all == 0).
+    2. Module-level parameterized & nested sub-dep overrides hit weak-key
+       _FUNC_DEP_ANALYSIS_CACHE with clone_fields=False after warmup
+       (inspect.signature == 0, analyze_param == 0, _clone_model_field == 0).
+    3. Monkeypatching fastapi.dependencies.models.asynccontextmanager, contextmanager,
+       and _is_async_gen_callable still runs on 0-arg generator overrides.
+    4. Clearing app.dependency_overrides on a LONG-LIVED FastAPI app immediately
+       releases override callables to GC (weakref == None).
+    """
+
+    def _count_calls(pr_obj: cProfile.Profile, names: set[str]) -> int:
+        st_any: Any = pstats.Stats(pr_obj)
+        stats_dict: dict[Any, Any] = st_any.stats
+        return sum(
+            int(vals[1]) for (_, _, nm), vals in stats_dict.items() if nm in names
+        )
+
+    async def _run() -> None:
+        from fastapi.routing import APIRoute
+
+        # 1. 0-arg plain async-yield override on 200-route realistic app
+        app = build_realistic_app()
+        get_db_session: Any = None
+        stack_r: list[Any] = list(app.routes)
+        while stack_r and get_db_session is None:
+            r = stack_r.pop()
+            if isinstance(r, APIRoute):
+                stack_d = list(r.dependant.dependencies)
+                while stack_d:
+                    cur_d = stack_d.pop()
+                    if getattr(cur_d.call, "__name__", None) == "get_db_session":
+                        get_db_session = cur_d.call
+                        break
+                    stack_d.extend(cur_d.dependencies)
+            else:
+                orig_rtr = getattr(r, "original_router", None)
+                if orig_rtr is not None:
+                    stack_r.extend(orig_rtr.routes)
+        assert get_db_session is not None
+        req0 = WORKLOAD_MANIFEST[0]
+        hdrs = [
+            (b"authorization", b"Bearer bench-token-001"),
+            (b"x-tenant-id", b"tenant-alpha"),
+        ]
+
+        from benchmarks.lab.bench_uvicorn_realistic import MockDBSession
+
+        async def _fake_db_0arg() -> AsyncIterator[MockDBSession]:
+            yield MockDBSession(session_id=1, tenant_id="tenant-alpha")
+
+        app.dependency_overrides[get_db_session] = _fake_db_0arg
+        # Warm once
+        st0, _ = await _asgi_request(app, req0.method, req0.path, headers=hdrs)
+        assert st0 == 200
+
+        pr0 = cProfile.Profile()
+        pr0.enable()
+        for _ in range(20):
+            st, _ = await _asgi_request(app, req0.method, req0.path, headers=hdrs)
+            assert st == 200
+        pr0.disable()
+        assert _count_calls(pr0, {"get_dependant"}) == 0
+        assert _count_calls(pr0, {"get_path_param_names"}) == 0
+        assert _count_calls(pr0, {"signature"}) == 0
+        assert _count_calls(pr0, {"asynccontextmanager"}) == 0
+
+        # 2. Parameterized + nested module-level override chain -> 0 signature / analyze_param
+        app_n = FastAPI()
+
+        def _orig_top() -> dict[str, Any]:
+            return {"top": "orig"}
+
+        @app_n.get("/nested/{item_id}")
+        async def _ep_nested(
+            item_id: int,
+            v: Annotated[dict[str, Any], Depends(_orig_top)],
+        ) -> dict[str, Any]:
+            return {"item_id": item_id, "v": v}
+
+        app_n.dependency_overrides = {
+            _orig_top: _pr93_mod_top_ovr,
+            _pr93_mod_sub_leaf: _pr93_mod_leaf_ovr,
+        }
+        # Warm cache
+        stw, bw = await _asgi_request(
+            app_n,
+            "GET",
+            "/nested/42?limit=9",
+            headers=[(b"x-tenant-id", b"acme")],
+        )
+        assert stw == 200
+        assert json.loads(bw) == {
+            "item_id": 42,
+            "v": {"top": {"leaf": "ovr-leaf:acme", "limit": 9}},
+        }
+
+        pr_n = cProfile.Profile()
+        pr_n.enable()
+        for _ in range(20):
+            stn, bn = await _asgi_request(
+                app_n,
+                "GET",
+                "/nested/42?limit=9",
+                headers=[(b"x-tenant-id", b"acme")],
+            )
+            assert stn == 200
+            assert json.loads(bn) == {
+                "item_id": 42,
+                "v": {"top": {"leaf": "ovr-leaf:acme", "limit": 9}},
+            }
+        pr_n.disable()
+        assert _count_calls(pr_n, {"signature"}) == 0
+        assert _count_calls(pr_n, {"analyze_param"}) == 0
+        assert _count_calls(pr_n, {"_clone_model_field"}) == 0
+
+    asyncio.run(_run())
+
+    # 3. Monkeypatch guards for models.asynccontextmanager, models.contextmanager,
+    #    and models._is_async_gen_callable on 0-arg generator overrides
+    from fastapi.dependencies import models as dep_models
+
+    def dep_g_orig() -> str:
+        return "orig"
+
+    async def ovr_agen_0() -> AsyncIterator[str]:
+        yield "agen-ok"
+
+    def ovr_sgen_0() -> Iterator[str]:
+        yield "sgen-ok"
+
+    app_mp = FastAPI()
+
+    @app_mp.get("/mp")
+    async def ep_mp(v: Annotated[str, Depends(dep_g_orig)]) -> dict[str, str]:
+        return {"v": v}
+
+    acm_hits = 0
+    orig_acm = dep_models.asynccontextmanager
+
+    def _spy_acm(fn: Any) -> Any:
+        nonlocal acm_hits
+        acm_hits += 1
+        return orig_acm(fn)
+
+    cm_hits = 0
+    orig_cm = dep_models.contextmanager
+
+    def _spy_cm(fn: Any) -> Any:
+        nonlocal cm_hits
+        cm_hits += 1
+        return orig_cm(fn)
+
+    iag_hits = 0
+    orig_iag = dep_models._is_async_gen_callable
+
+    def _spy_iag(fn: Any) -> bool:
+        nonlocal iag_hits
+        iag_hits += 1
+        return orig_iag(fn)
+
+    with TestClient(app_mp, raise_server_exceptions=True) as client:
+        app_mp.dependency_overrides = {dep_g_orig: ovr_agen_0}
+        with monkeypatch.context() as mp:
+            mp.setattr(dep_models, "asynccontextmanager", _spy_acm)
+            assert client.get("/mp").json() == {"v": "agen-ok"}
+        assert acm_hits >= 1
+
+        with monkeypatch.context() as mp:
+            mp.setattr(dep_models, "_is_async_gen_callable", _spy_iag)
+            assert client.get("/mp").json() == {"v": "agen-ok"}
+        assert iag_hits >= 1
+
+        app_mp.dependency_overrides = {dep_g_orig: ovr_sgen_0}
+        with monkeypatch.context() as mp:
+            mp.setattr(dep_models, "contextmanager", _spy_cm)
+            assert client.get("/mp").json() == {"v": "sgen-ok"}
+        assert cm_hits >= 1
+
+    # 3b. Post-import Dependant.__new__ monkeypatch guard (isolated subprocess because
+    #     CPython 3.13 leaves stale vectorcall state on del cls.__new__) + pre-import
+    #     @functools.wraps provenance guards for Dependant.__init__,
+    #     fastapi.utils.get_path_param_names, and contextlib.asynccontextmanager.
+    import subprocess
+    import sys
+
+    dep_new_script = """
+from collections.abc import AsyncIterator
+from typing import Annotated
+from fastapi import Depends, FastAPI, Header
+from fastapi.dependencies import models as dep_models
+from fastapi.testclient import TestClient
+
+def orig() -> str:
+    return "orig"
+
+async def ovr_0() -> AsyncIterator[str]:
+    yield "agen-ok"
+
+def ovr_param(x_tenant_id: Annotated[str, Header()] = "t0") -> str:
+    return f"ovr-leaf:{x_tenant_id}"
+
+app = FastAPI()
+
+@app.get("/mp")
+async def ep(v: Annotated[str, Depends(orig)]) -> dict[str, str]:
+    return {"v": v}
+
+with TestClient(app, raise_server_exceptions=True) as client:
+    # Warm cached parameterized override before patching Dependant.__new__
+    app.dependency_overrides = {orig: ovr_param}
+    assert client.get("/mp", headers={"x-tenant-id": "w"}).json() == {"v": "ovr-leaf:w"}
+
+    hits = 0
+    def _spy_new(cls, *args, **kwargs):
+        global hits
+        hits += 1
+        return object.__new__(cls)
+
+    dep_models.Dependant.__new__ = _spy_new
+
+    app.dependency_overrides = {orig: ovr_0}
+    assert client.get("/mp").json() == {"v": "agen-ok"}
+    assert hits >= 1, f"Patched Dependant.__new__ bypassed on 0-arg override: {hits}"
+
+    hits = 0
+    app.dependency_overrides = {orig: ovr_param}
+    assert client.get("/mp", headers={"x-tenant-id": "p"}).json() == {"v": "ovr-leaf:p"}
+    assert hits >= 1, f"Patched Dependant.__new__ bypassed on cached param override: {hits}"
+"""
+    proc_new = subprocess.run(
+        [sys.executable, "-c", dep_new_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc_new.returncode == 0, (
+        f"Post-import Dependant.__new__ test failed:\n{proc_new.stdout}\n{proc_new.stderr}"
+    )
+
+    pre_import_script = """
+import asyncio, contextlib, functools, importlib
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
+from typing import Annotated
+
+acm_hits = 0
+_orig_acm = contextlib.asynccontextmanager
+@functools.wraps(_orig_acm)
+def _wrapped_acm(fn):
+    global acm_hits
+    acm_hits += 1
+    return _orig_acm(fn)
+contextlib.asynccontextmanager = _wrapped_acm
+
+import fastapi.utils as fa_utils
+import fastapi.dependencies.models as dep_models
+assert dep_models._CAN_SKIP_ASYNC_CM_WRAP is False
+
+gpp_hits = 0
+_orig_gpp = fa_utils.get_path_param_names
+@functools.wraps(_orig_gpp)
+def _wrapped_gpp(path):
+    global gpp_hits
+    gpp_hits += 1
+    return _orig_gpp(path)
+fa_utils.get_path_param_names = _wrapped_gpp
+
+init_hits = 0
+_orig_init = dep_models.Dependant.__init__
+@functools.wraps(_orig_init)
+def _wrapped_init(self, *a, **kw):
+    global init_hits
+    init_hits += 1
+    return _orig_init(self, *a, **kw)
+dep_models.Dependant.__init__ = _wrapped_init
+
+import fastapi.dependencies.utils as dep_utils
+dep_utils = importlib.reload(dep_utils)
+assert dep_utils._CAN_SKIP_GET_PATH_PARAM_NAMES is False
+assert dep_utils._CAN_FAST_DEPENDANT_INIT is False
+
+from fastapi import Depends, FastAPI
+from starlette.requests import Request
+
+app = FastAPI()
+def orig() -> str:
+    return "orig"
+async def ovr() -> AsyncIterator[str]:
+    yield "ovr"
+def ep(item_id: str, v: Annotated[str, Depends(orig)]) -> dict[str, str]:
+    return {"item_id": item_id, "v": v}
+
+dep = dep_utils.get_dependant(path="/pre/{item_id}", call=ep)
+app.dependency_overrides[orig] = ovr
+acm_hits = gpp_hits = init_hits = 0
+
+async def _check() -> None:
+    async with AsyncExitStack() as req_stack, AsyncExitStack() as fn_stack:
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/pre/abc",
+            "raw_path": b"/pre/abc",
+            "query_string": b"",
+            "headers": [],
+            "path_params": {"item_id": "abc"},
+            "fastapi_inner_astack": req_stack,
+            "fastapi_function_astack": fn_stack,
+        }
+        solved = await dep_utils.solve_dependencies(
+            request=Request(scope),
+            dependant=dep,
+            dependency_overrides_provider=app,
+            async_exit_stack=req_stack,
+            embed_body_fields=False,
+        )
+        assert solved.values == {"item_id": "abc", "v": "ovr"}
+
+asyncio.run(_check())
+assert acm_hits >= 1, f"pre-import asynccontextmanager bypassed: {acm_hits}"
+assert gpp_hits >= 1, f"pre-import get_path_param_names bypassed: {gpp_hits}"
+assert init_hits >= 1, f"pre-import Dependant.__init__ bypassed: {init_hits}"
+"""
+    proc_pre = subprocess.run(
+        [sys.executable, "-c", pre_import_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc_pre.returncode == 0, (
+        f"Pre-import provenance test failed:\n{proc_pre.stdout}\n{proc_pre.stderr}"
+    )
+
+    # 4. Long-lived FastAPI app releases override callables immediately on clear()
+    long_app = FastAPI()
+
+    def dep_ll() -> str:
+        return "live"
+
+    @long_app.get("/ll")
+    async def ep_ll(v: Annotated[str, Depends(dep_ll)]) -> dict[str, str]:
+        return {"v": v}
+
+    def _make_ephemeral_ovrs() -> tuple[Any, Any]:
+        async def _ephem_0arg() -> AsyncIterator[str]:
+            yield "e0"
+
+        class _EphemCallable:
+            async def __call__(self, q: int = 1) -> str:
+                return f"ec:{q}"
+
+        return _ephem_0arg, _EphemCallable()
+
+    e0, ec = _make_ephemeral_ovrs()
+    r_e0 = weakref.ref(e0)
+    r_ec = weakref.ref(ec)
+    with TestClient(long_app, raise_server_exceptions=True) as client:
+        long_app.dependency_overrides = {dep_ll: e0}
+        assert client.get("/ll").json() == {"v": "e0"}
+        long_app.dependency_overrides = {dep_ll: ec}
+        assert client.get("/ll?q=5").json() == {"v": "ec:5"}
+        long_app.dependency_overrides.clear()
+        del e0, ec
+        gc.collect()
+        gc.collect()
+        assert r_e0() is None, "0-arg override leaked on long-lived app"
+        assert r_ec() is None, "Callable override leaked on long-lived app"
+        assert client.get("/ll").json() == {"v": "live"}

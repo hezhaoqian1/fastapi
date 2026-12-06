@@ -912,6 +912,41 @@ def _is_coroutine_callable(call: Callable[..., Any] | None) -> bool:
     return _is_coroutine_callable_cached(call)
 
 
+_DEFAULT_MOD_IS_COROUTINE_CALLABLE: Any = _is_coroutine_callable
+_DEFAULT_ASYNCCONTEXTMANAGER: Any = asynccontextmanager
+_CAN_SKIP_ASYNC_CM_WRAP: bool = (
+    type(asynccontextmanager) is types.FunctionType
+    and getattr(asynccontextmanager, "__module__", None) == "contextlib"
+    and getattr(asynccontextmanager, "__qualname__", None) == "asynccontextmanager"
+    and not hasattr(asynccontextmanager, "__wrapped__")
+)
+
+
+def _classify_plain_fn_call_kind(call: types.FunctionType) -> int | None:
+    if (
+        inspect.isasyncgenfunction is _DEFAULT_IS_ASYNC_GEN_FUNCTION
+        and inspect.isgeneratorfunction is _DEFAULT_IS_GENERATOR_FUNCTION
+        and iscoroutinefunction is _DEFAULT_IS_COROUTINE_FUNCTION
+        and _is_async_gen_callable is _DEFAULT_MOD_IS_ASYNC_GEN_CALLABLE
+        and _is_gen_callable is _DEFAULT_MOD_IS_GEN_CALLABLE
+        and _is_coroutine_callable is _DEFAULT_MOD_IS_COROUTINE_CALLABLE
+    ):
+        flags = call.__code__.co_flags
+        if flags & _CO_ASYNC_GENERATOR:
+            return _CALL_ASYNC_GEN
+        d = call.__dict__
+        if not d or ("__wrapped__" not in d and "__call__" not in d):
+            if flags & _CO_GENERATOR:
+                return _CALL_GEN
+            if flags & _CO_COROUTINE:
+                return _CALL_CORO
+            if not (flags & _CO_ITERABLE_COROUTINE) and (
+                not d or ("_is_coroutine_marker" not in d and "_is_coroutine" not in d)
+            ):
+                return _CALL_SYNC
+    return None
+
+
 def _snapshot_descendants(dependant: Dependant) -> _DescendantSnapshot:
     untracked: list[tuple[Dependant, tuple[Dependant, ...] | None, bool | None]] = []
     seen: set[int] = {id(dependant)}
@@ -1017,19 +1052,43 @@ def _get_dependant_runtime_cache(
     sync_gen_needs_deferred_call = False
     if call is None:
         call_kind = _CALL_SYNC
-    elif _is_async_gen_callable(call):
-        call_kind = _CALL_ASYNC_GEN
-        async_cm_decorator = asynccontextmanager
-        cm_factory = async_cm_decorator(call)
-    elif _is_gen_callable(call):
-        call_kind = _CALL_GEN
-        sync_cm_decorator = contextmanager
-        cm_factory = sync_cm_decorator(call)
-        sync_gen_needs_deferred_call = not inspect.isgeneratorfunction(_impartial(call))
-    elif _is_coroutine_callable(call):
-        call_kind = _CALL_CORO
     else:
-        call_kind = _CALL_SYNC
+        plain_kind = (
+            _classify_plain_fn_call_kind(call)
+            if type(call) is types.FunctionType
+            else None
+        )
+        if plain_kind is not None:
+            call_kind = plain_kind
+            if call_kind == _CALL_ASYNC_GEN:
+                async_cm_decorator = asynccontextmanager
+                if not (
+                    _CAN_SKIP_ASYNC_CM_WRAP
+                    and async_cm_decorator is _DEFAULT_ASYNCCONTEXTMANAGER
+                ):
+                    cm_factory = async_cm_decorator(call)
+            elif call_kind == _CALL_GEN:
+                sync_cm_decorator = contextmanager
+                cm_factory = sync_cm_decorator(call)
+        elif _is_async_gen_callable(call):
+            call_kind = _CALL_ASYNC_GEN
+            async_cm_decorator = asynccontextmanager
+            if not (
+                _CAN_SKIP_ASYNC_CM_WRAP
+                and async_cm_decorator is _DEFAULT_ASYNCCONTEXTMANAGER
+            ):
+                cm_factory = async_cm_decorator(call)
+        elif _is_gen_callable(call):
+            call_kind = _CALL_GEN
+            sync_cm_decorator = contextmanager
+            cm_factory = sync_cm_decorator(call)
+            sync_gen_needs_deferred_call = not inspect.isgeneratorfunction(
+                _impartial(call)
+            )
+        elif _is_coroutine_callable(call):
+            call_kind = _CALL_CORO
+        else:
+            call_kind = _CALL_SYNC
     oauth_scopes = tuple(_get_oauth_scopes(dependant=dependant))
     self_uses_scopes = bool(
         dependant.own_oauth_scopes

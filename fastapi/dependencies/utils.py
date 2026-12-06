@@ -254,15 +254,19 @@ class _DependantBuildCache:
     __slots__ = (
         "path_param_names",
         "use_global_cache",
+        "clone_fields",
         "call_analysis",
         "sub_dependants",
         "exact_sub_dependants",
         "node_cache_info",
     )
 
-    def __init__(self, path_param_names: set[str]) -> None:
+    def __init__(
+        self, path_param_names: set[str], *, clone_fields: bool = True
+    ) -> None:
         self.path_param_names: set[str] = path_param_names
         self.use_global_cache: bool = _can_use_dep_analysis_cache()
+        self.clone_fields: bool = clone_fields
         self.call_analysis: dict[int, _CallAnalysis] = {}
         self.sub_dependants: dict[_SubtreeKey, Dependant] = {}
         self.exact_sub_dependants: dict[_ExactKey, Dependant] = {}
@@ -2029,23 +2033,33 @@ def _new_dependant_from_cached_template(
     path: str,
     scope: Literal["function", "request"] | None,
     concurrency: _DependencyConcurrency | None,
+    clone_fields: bool = True,
 ) -> Dependant:
     if tmpl.query_params:
-        qp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
-        for f in tmpl.query_params:
-            list.append(qp, _clone_model_field(f))
+        if clone_fields:
+            qp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
+            for f in tmpl.query_params:
+                list.append(qp, _clone_model_field(f))
+        else:
+            qp = _ScopeTrackedList(tmpl.query_params)
     else:
         qp = _ScopeTrackedList()
     if tmpl.header_params:
-        hp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
-        for f in tmpl.header_params:
-            list.append(hp, _clone_model_field(f))
+        if clone_fields:
+            hp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
+            for f in tmpl.header_params:
+                list.append(hp, _clone_model_field(f))
+        else:
+            hp = _ScopeTrackedList(tmpl.header_params)
     else:
         hp = _ScopeTrackedList()
     if tmpl.cookie_params:
-        cp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
-        for f in tmpl.cookie_params:
-            list.append(cp, _clone_model_field(f))
+        if clone_fields:
+            cp: _ScopeTrackedList[ModelField] = _ScopeTrackedList()
+            for f in tmpl.cookie_params:
+                list.append(cp, _clone_model_field(f))
+        else:
+            cp = _ScopeTrackedList(tmpl.cookie_params)
     else:
         cp = _ScopeTrackedList()
     return _new_dependant_slotted(
@@ -2175,6 +2189,7 @@ def _instantiate_subtree_node(
         path=path,
         scope=scope,
         concurrency=concurrency,
+        clone_fields=build_cache.clone_fields,
     )
     build_cache.call_analysis[call_id] = (
         dependant,
@@ -3129,6 +3144,7 @@ def get_dependant(
                     path=path,
                     scope=scope,
                     concurrency=concurrency,
+                    clone_fields=_build_cache.clone_fields,
                 )
                 assert subtree_key is not None and exact_key is not None
                 _build_cache.call_analysis[call_id] = (
@@ -3901,11 +3917,31 @@ _DEFAULT_CREATE_MODEL_FIELD: Any = create_model_field
 _DEFAULT_ADD_PARAM_TO_FIELDS: Any = add_param_to_fields
 _DEFAULT_IS_GEN_CALLABLE: Any = _is_gen_callable
 _DEFAULT_IS_ASYNC_GEN_CALLABLE: Any = _is_async_gen_callable
+_DEFAULT_GET_PATH_PARAM_NAMES: Any = get_path_param_names
+_CAN_SKIP_GET_PATH_PARAM_NAMES: bool = (
+    type(get_path_param_names) is types.FunctionType
+    and getattr(get_path_param_names, "__module__", None) == "fastapi.utils"
+    and getattr(get_path_param_names, "__qualname__", None) == "get_path_param_names"
+    and not hasattr(get_path_param_names, "__wrapped__")
+)
+_DEFAULT_DEPENDANT_CLS: Any = Dependant
+_DEFAULT_DEPENDANT_INIT: Any = Dependant.__init__
+_CAN_FAST_DEPENDANT_INIT: bool = (
+    Dependant.__new__ is object.__new__
+    and type(Dependant.__init__) is types.FunctionType
+    and getattr(Dependant.__init__, "__module__", None) == "fastapi.dependencies.models"
+    and getattr(Dependant.__init__, "__qualname__", None) == "Dependant.__init__"
+    and not hasattr(Dependant.__init__, "__wrapped__")
+)
 
 
 def _can_use_dep_analysis_cache() -> bool:
     return (
-        _get_signature is _DEFAULT_GET_SIGNATURE
+        _CAN_FAST_DEPENDANT_INIT
+        and Dependant is _DEFAULT_DEPENDANT_CLS
+        and Dependant.__new__ is object.__new__
+        and Dependant.__init__ is _DEFAULT_DEPENDANT_INIT
+        and _get_signature is _DEFAULT_GET_SIGNATURE
         and get_typed_annotation is _DEFAULT_GET_TYPED_ANNOTATION
         and get_typed_signature is _DEFAULT_GET_TYPED_SIGNATURE
         and get_dependant is _DEFAULT_GET_DEPENDANT
@@ -4389,25 +4425,148 @@ async def _solve_dependant(
                     if resolved_overrides is not None
                     else None
                 )
+                inline_sub_rt: _DependantRuntimeCache | None = None
                 if cached_ovr_dep is None:
-                    cached_ovr_dep = get_dependant(
-                        path=sub_dependant.path,
-                        call=exec_call,
-                        name=sub_dependant.name,
-                        own_oauth_scopes=None,
-                        parent_oauth_scopes=_ScopeTrackedList(deduped_scopes),
-                        scope=sub_dependant.scope,
-                        concurrency=sub_dependant.concurrency,
-                    )
+                    ovr_path = sub_dependant.path
+                    if (
+                        type(exec_call) is types.FunctionType
+                        and (exec_code := exec_call.__code__).co_argcount == 0
+                        and exec_code.co_kwonlyargcount == 0
+                        and not (exec_code.co_flags & 0x0C)
+                        and (
+                            not (exec_dict := exec_call.__dict__)
+                            or (
+                                "__signature__" not in exec_dict
+                                and "__wrapped__" not in exec_dict
+                            )
+                        )
+                        and _can_use_dep_analysis_cache()
+                        and (
+                            "{" not in ovr_path
+                            or (
+                                _CAN_SKIP_GET_PATH_PARAM_NAMES
+                                and get_path_param_names
+                                is _DEFAULT_GET_PATH_PARAM_NAMES
+                            )
+                        )
+                    ):
+                        cached_ovr_dep = _new_dependant_slotted(
+                            path_params=_ScopeTrackedList(),
+                            query_params=_ScopeTrackedList(),
+                            header_params=_ScopeTrackedList(),
+                            cookie_params=_ScopeTrackedList(),
+                            body_params=_ScopeTrackedList(),
+                            dependencies=_ScopeTrackedList(),
+                            name=sub_dependant.name,
+                            call=exec_call,
+                            request_param_name=None,
+                            websocket_param_name=None,
+                            http_connection_param_name=None,
+                            response_param_name=None,
+                            background_tasks_param_name=None,
+                            security_scopes_param_name=None,
+                            own_oauth_scopes=None,
+                            parent_oauth_scopes=_ScopeTrackedList(deduped_scopes),
+                            use_cache=True,
+                            path=ovr_path,
+                            scope=sub_dependant.scope,
+                            concurrency=sub_dependant.concurrency,
+                        )
+                        fast_kind = _dep_models._classify_plain_fn_call_kind(exec_call)
+                        if fast_kind is not None and (
+                            (
+                                fast_kind != _CALL_ASYNC_GEN
+                                or (
+                                    _dep_models._CAN_SKIP_ASYNC_CM_WRAP
+                                    and _dep_models.asynccontextmanager
+                                    is _dep_models._DEFAULT_ASYNCCONTEXTMANAGER
+                                )
+                            )
+                            and (
+                                fast_kind != _CALL_GEN
+                                or _dep_models.contextmanager is _DEFAULT_CONTEXTMANAGER
+                            )
+                        ):
+                            inline_sub_rt = _DependantRuntimeCache(
+                                call=exec_call,
+                                call_kind=fast_kind,
+                                cm_factory=None,
+                                sync_gen_needs_deferred_call=False,
+                                oauth_scopes=deduped_scopes,
+                                cache_key=(
+                                    exec_call,
+                                    (),
+                                    sub_dependant.scope
+                                    or ("request" if fast_kind >= _CALL_GEN else ""),
+                                ),
+                                scope=sub_dependant.scope,
+                                has_no_inputs=True,
+                                own_oauth_scopes_copy=None,
+                                parent_oauth_scopes_copy=(
+                                    list(deduped_scopes) if deduped_scopes else None
+                                ),
+                                security_scopes_param_name=None,
+                                descendants_snapshot=() if deduped_scopes else None,
+                                scope_version=_dep_models._DEPENDANT_SCOPE_VERSION,
+                                async_cm_decorator=(
+                                    _dep_models.asynccontextmanager
+                                    if fast_kind == _CALL_ASYNC_GEN
+                                    else None
+                                ),
+                                sync_cm_decorator=(
+                                    _dep_models.contextmanager
+                                    if fast_kind == _CALL_GEN
+                                    else None
+                                ),
+                            )
+                            _dep_models._DEP_SET_RUNTIME_CACHE(
+                                cached_ovr_dep, inline_sub_rt
+                            )
+                    elif _can_use_dep_analysis_cache() and (
+                        type(exec_call) is not types.FunctionType
+                        or (
+                            exec_call.__closure__ is None
+                            and "<locals>" not in exec_call.__qualname__
+                        )
+                    ):
+                        ovr_path_params = (
+                            get_path_param_names(ovr_path) if "{" in ovr_path else set()
+                        )
+                        cached_ovr_dep = get_dependant(
+                            path=ovr_path,
+                            call=exec_call,
+                            name=sub_dependant.name,
+                            own_oauth_scopes=None,
+                            parent_oauth_scopes=_ScopeTrackedList(deduped_scopes),
+                            scope=sub_dependant.scope,
+                            concurrency=sub_dependant.concurrency,
+                            _build_cache=_DependantBuildCache(
+                                ovr_path_params, clone_fields=False
+                            ),
+                            _allow_cache=True,
+                        )
+                    else:
+                        cached_ovr_dep = get_dependant(
+                            path=ovr_path,
+                            call=exec_call,
+                            name=sub_dependant.name,
+                            own_oauth_scopes=None,
+                            parent_oauth_scopes=_ScopeTrackedList(deduped_scopes),
+                            scope=sub_dependant.scope,
+                            concurrency=sub_dependant.concurrency,
+                        )
                     if resolved_overrides is None:
                         solve_state[3] = {ovr_memo_key: cached_ovr_dep}
                     else:
                         resolved_overrides[ovr_memo_key] = cached_ovr_dep
                 use_sub_dependant = cached_ovr_dep
-                use_sub_rt = _get_dependant_runtime_cache(
-                    dependant=use_sub_dependant,
-                    uses_scopes_cache=uses_scopes_cache,
-                )
+                if inline_sub_rt is not None:
+                    use_sub_rt = inline_sub_rt
+                else:
+                    use_sub_rt = _get_dependant_runtime_cache(
+                        dependant=use_sub_dependant,
+                        uses_scopes_cache=uses_scopes_cache,
+                    )
                 raw_cache_key = use_sub_rt.cache_key
                 scopes_for_cache = raw_cache_key[1] or orig_rt.cache_key[1]
                 computed_scope = orig_rt.cache_key[2]
