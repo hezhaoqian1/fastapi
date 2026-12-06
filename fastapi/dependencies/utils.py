@@ -3952,7 +3952,7 @@ async def _solve_generator(
         )
         if use_direct:
             agen = dependant.call(**sub_values)
-            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
+            request_stack: AsyncExitStack = request.scope["fastapi_inner_astack"]
             if dependant.concurrency is None:
                 return await _enter_direct_async_gen_batched(
                     agen,
@@ -3990,7 +3990,7 @@ async def _solve_generator(
             cleanup_scopes = request.scope.setdefault(
                 "fastapi_async_cleanup_scopes", {}
             )
-            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
+            request_stack = request.scope["fastapi_inner_astack"]
             cleanup_scope = cleanup_scopes.get(request_stack)
             if cleanup_scope is None:
                 cleanup_scope = request_stack.enter_context(

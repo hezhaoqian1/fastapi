@@ -1,6 +1,7 @@
 """PR #89 Step 0 Semantic Lock: zero-runtime cast/GenericAlias, direct C JSON scan_once + CT scan, and NativeTelemetry dict-subscript."""
 
 import asyncio
+import cProfile
 import gc
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, MutableMapping
@@ -337,12 +338,56 @@ def test_pr89_json_body_scan_once_decoding_and_error_parity() -> None:
         assert detail["loc"] == ["body", expected_pos]
         assert detail["ctx"]["error"] == expected_msg
 
-    # 4. Invalid UTF-8 bytes -> HTTP 400 "There was an error parsing the body"
-    st_u, _, out_u = asyncio.run(
-        _call_asgi(app_strict, _http_scope("POST", "/user", headers=ct_json), b"{\xff}")
+    # 4. Invalid UTF-8 bytes (small, mid-string, truncated multibyte, large 128KB) -> HTTP 400 exact detail
+    for bad_utf8 in (
+        b"{\xff}",
+        b'{"full_name":"\x80\x81","age":1}',
+        b'{"full_name":"\xe4\xb8","age":1}',
+        b'{"full_name":"' + (b"a" * 131072) + b'\xff","age":1}',
+    ):
+        st_u, _, out_u = asyncio.run(
+            _call_asgi(
+                app_strict, _http_scope("POST", "/user", headers=ct_json), bad_utf8
+            )
+        )
+        assert st_u == 400, (
+            f"Expected 400 for invalid UTF-8 len={len(bad_utf8)}, got {st_u}"
+        )
+        assert json.loads(out_u) == {"detail": "There was an error parsing the body"}
+
+    # 4b. Oversized body (> max_body_size) -> exact HTTP 413 status & detail, plus large 256KB valid JSON -> 200
+    app_limit = FastAPI(max_body_size=64)
+
+    @app_limit.post("/user")
+    async def ep_user_limit(payload: _UserPayload) -> dict[str, Any]:
+        return {"len": len(payload.full_name), "age": payload.age}
+
+    oversized_body = b'{"full_name":"' + (b"x" * 200) + b'","age":1}'
+    st_over, _, out_over = asyncio.run(
+        _call_asgi(
+            app_limit, _http_scope("POST", "/user", headers=ct_json), oversized_body
+        )
     )
-    assert st_u == 400
-    assert json.loads(out_u) == {"detail": "There was an error parsing the body"}
+    assert st_over == 413, (
+        f"Expected 413 for oversized body, got {st_over} {out_over!r}"
+    )
+    assert (
+        b"413" in out_over
+        or b"large" in out_over.lower()
+        or b"body" in out_over.lower()
+        or b"exceed" in out_over.lower()
+    )
+
+    large_valid = b'{"full_name":"' + (b"A" * 262144) + b'","age":42}'
+    st_big, _, out_big = asyncio.run(
+        _call_asgi(
+            app_strict, _http_scope("POST", "/user", headers=ct_json), large_valid
+        )
+    )
+    assert st_big == 200 and json.loads(out_big) == {
+        "full_name": "A" * 262144,
+        "age": 42,
+    }
 
     # 5. Content-Type variations & duplicate headers (first wins) & strict vs lax
     for ct_val in (
@@ -681,9 +726,16 @@ def test_pr89_telemetry_config_and_gc_zero_leak_lock(
     app_map._native_telemetry.config = custom_cfg
     assert app_map._native_telemetry.enabled() is False
 
-    # 5. Runtime env var mutation after warmup (OTEL_PYTHON_TRACER_PROVIDER)
+    # 5. Runtime env var mutation after warmup (OTEL_PYTHON_TRACER_PROVIDER) -- restore OTel globals cleanly!
+    import opentelemetry.trace as otel_trace
+
+    otel_trace_any: Any = otel_trace
+    orig_tp = otel_trace_any._TRACER_PROVIDER
+    orig_done = otel_trace_any._TRACER_PROVIDER_SET_ONCE._done
     with monkeypatch.context() as mp:
         mp.setenv("OTEL_PYTHON_TRACER_PROVIDER", "sdk_tracer_provider")
+        mp.setattr(otel_trace_any, "_TRACER_PROVIDER", orig_tp)
+        mp.setattr(otel_trace_any._TRACER_PROVIDER_SET_ONCE, "_done", orig_done)
         # Calling enabled() checks env; must not crash and must return bool
         res_env = app_default._native_telemetry.enabled()
         assert isinstance(res_env, bool)
@@ -742,3 +794,80 @@ def test_pr89_telemetry_config_and_gc_zero_leak_lock(
                 gc.enable()
 
     assert asyncio.run(_gc_check()) == 0
+
+
+def test_pr89_slice1_zero_cast_cprofile_lock() -> None:
+    """Lock #5a (Slice 1): Deterministic cProfile verification of zero typing.cast & GenericAlias on 200-route GET & POST."""
+    from benchmarks.lab.bench_uvicorn_realistic import (
+        _REQ_HEADERS,
+        WORKLOAD_MANIFEST,
+        build_realistic_app,
+    )
+
+    real_app = build_realistic_app()
+    req_hdrs = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in _REQ_HEADERS.items()
+    ]
+    w_user = WORKLOAD_MANIFEST[0]
+    w_post = WORKLOAD_MANIFEST[1]
+    post_hdrs = [*req_hdrs, (b"content-type", b"application/json")]
+    post_body = json.dumps(w_post.json_body).encode("utf-8")
+
+    async def _prof_get_and_post() -> tuple[dict[str, int], dict[str, int]]:
+        st0, _, _ = await _call_asgi(
+            real_app, _http_scope(w_user.method, w_user.path, b"", req_hdrs)
+        )
+        assert st0 == 200
+        st1, _, _ = await _call_asgi(
+            real_app,
+            _http_scope(w_post.method, w_post.path, b"", post_hdrs),
+            post_body,
+        )
+        assert st1 in (200, 201)
+
+        pr_get = cProfile.Profile()
+        pr_get.enable()
+        for _ in range(20):
+            st, _, _ = await _call_asgi(
+                real_app, _http_scope(w_user.method, w_user.path, b"", req_hdrs)
+            )
+            assert st == 200
+        pr_get.disable()
+        get_hits: dict[str, int] = {}
+        for entry in pr_get.getstats():
+            c_obj = entry.code
+            if not isinstance(c_obj, str):
+                fn = c_obj.co_filename.replace("\\", "/").rsplit("/", 1)[-1]
+                qual = f"{fn}:{c_obj.co_name}"
+                if qual in ("typing.py:cast", "abc.py:__class_getitem__"):
+                    get_hits[qual] = get_hits.get(qual, 0) + entry.callcount
+
+        pr_post = cProfile.Profile()
+        pr_post.enable()
+        for _ in range(20):
+            st, _, _ = await _call_asgi(
+                real_app,
+                _http_scope(w_post.method, w_post.path, b"", post_hdrs),
+                post_body,
+            )
+            assert st in (200, 201)
+        pr_post.disable()
+        post_hits: dict[str, int] = {}
+        for entry in pr_post.getstats():
+            c_obj = entry.code
+            if not isinstance(c_obj, str):
+                fn = c_obj.co_filename.replace("\\", "/").rsplit("/", 1)[-1]
+                qual = f"{fn}:{c_obj.co_name}"
+                if qual in ("typing.py:cast", "abc.py:__class_getitem__"):
+                    post_hits[qual] = post_hits.get(qual, 0) + entry.callcount
+        return get_hits, post_hits
+
+    get_hits, post_hits = asyncio.run(_prof_get_and_post())
+    assert get_hits.get("typing.py:cast", 0) == 0, f"GET still called cast: {get_hits}"
+    assert get_hits.get("abc.py:__class_getitem__", 0) == 0, (
+        f"GET still called __class_getitem__: {get_hits}"
+    )
+    assert post_hits.get("typing.py:cast", 0) == 0, (
+        f"POST still called cast: {post_hits}"
+    )

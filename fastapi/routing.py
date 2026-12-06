@@ -3959,9 +3959,10 @@ def request_response(
                                 ):
                                     stream_started = [False]
                                     try:
+                                        stream_resp_rr: Any = response
                                         handled_stream = (
                                             await _fast_stream_response_http(
-                                                cast(StreamingResponse, response),
+                                                stream_resp_rr,
                                                 scope,
                                                 receive,
                                                 send,
@@ -11613,8 +11614,9 @@ class _FusedAPIRouteApp:
                                 is _DEFAULT_ANYIO_CREATE_TASK_GROUP
                                 and _STARLETTE_UTILS_NS.get("anyio") is anyio
                             ):
+                                stream_resp_sf: Any = response
                                 if not await _fast_stream_response_http(
-                                    cast(StreamingResponse, response),
+                                    stream_resp_sf,
                                     scope,
                                     receive,
                                     send,
@@ -13649,8 +13651,9 @@ class _FusedAPIRouteApp:
             and anyio.create_task_group is _DEFAULT_ANYIO_CREATE_TASK_GROUP
             and _STARLETTE_UTILS_NS.get("anyio") is anyio
         ):
+            stream_resp_so: Any = response
             if await _fast_stream_response_http(
-                cast(StreamingResponse, response),
+                stream_resp_so,
                 scope,
                 receive,
                 send,
@@ -17329,7 +17332,8 @@ class _IncludedRouter(BaseRoute):
                 if is_plain_api_route:
                     if dyn_prefix and not route_path.startswith(dyn_prefix):
                         continue
-                    route_ctx = cast(_EffectiveRouteContext, candidate)
+                    cand_any: Any = candidate
+                    route_ctx: _EffectiveRouteContext = cand_any
                     orig_route = route_ctx.original_route
                     if "matches" not in orig_route.__dict__:
                         match, child_scope = _match_http_route(

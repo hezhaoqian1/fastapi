@@ -399,7 +399,8 @@ def _create_cancel_scope_fast() -> CancelScope:
                 )
             ):
                 if _DEFAULT_ASYNCIO_CURRENT_TASK() is not None:
-                    return cast(CancelScope, _ANYIO_ASYNCIO_CANCEL_SCOPE())
+                    cs_fast: CancelScope = _ANYIO_ASYNCIO_CANCEL_SCOPE()
+                    return cs_fast
         except (KeyError, RuntimeError):
             pass
     return CancelScope()
@@ -526,8 +527,9 @@ def _create_and_enter_cleanup_scope_fast() -> tuple[
                             if parent is not None:
                                 parent._child_scopes.add(scope)
                                 parent._tasks.discard(host_task)
+                        cs_entered: CancelScope = scope
                         return (
-                            cast(CancelScope, scope),
+                            cs_entered,
                             host_task,
                             task_ref,
                             task_state,

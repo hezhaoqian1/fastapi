@@ -1,7 +1,7 @@
 import http.cookies
 import types
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 from urllib.parse import parse_qsl
 
 from starlette.datastructures import Headers, QueryParams
@@ -151,7 +151,8 @@ def _get_raw_headers_fast(
                 or "__getitem__" in hdr_obj.__dict__
             ):
                 return None
-            return cast(Sequence[tuple[bytes, bytes]], hdr_obj._list)
+            cached_hdrs: Sequence[tuple[bytes, bytes]] = hdr_obj._list
+            return cached_hdrs
         scope = request.scope
         if type(scope) is not dict:
             return None
@@ -161,7 +162,8 @@ def _get_raw_headers_fast(
     raw_type = type(raw_h)
     if raw_type is not list and raw_type is not tuple:
         return None
-    return cast(Sequence[tuple[bytes, bytes]], raw_h)
+    raw_seq: Sequence[tuple[bytes, bytes]] = raw_h
+    return raw_seq
 
 
 def _get_header_value_fast(
@@ -203,7 +205,8 @@ def _get_header_value_fast(
                         if raw_type is list or raw_type is tuple:
                             for k, v in raw_h:
                                 if k == key_bytes:
-                                    return cast(str, v.decode("latin-1"))
+                                    decoded_hdr: str = v.decode("latin-1")
+                                    return decoded_hdr
                             return None
         except KeyError:
             pass
@@ -262,7 +265,8 @@ def _get_cookies_fast(request: HTTPConnection) -> dict[str, str]:
     ):
         req_dict = request.__dict__
         if "_cookies" in req_dict:
-            return cast(dict[str, str], req_dict["_cookies"])
+            cached_cookies: dict[str, str] = req_dict["_cookies"]
+            return cached_cookies
         if (
             Headers is _DEFAULT_HEADERS
             and req_type.headers is _DEFAULT_HTTP_CONN_HEADERS
@@ -347,7 +351,8 @@ def _get_query_params_fast(request: HTTPConnection) -> QueryParams:
     ):
         req_dict = request.__dict__
         if "_query_params" in req_dict:
-            return cast(QueryParams, req_dict["_query_params"])
+            cached_qp: QueryParams = req_dict["_query_params"]
+            return cached_qp
         if (
             QueryParams is _DEFAULT_QUERY_PARAMS
             and _DEFAULT_QUERY_PARAMS.__init__ is _DEFAULT_QUERY_PARAMS_INIT
