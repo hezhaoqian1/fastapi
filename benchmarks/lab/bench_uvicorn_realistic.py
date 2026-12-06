@@ -1235,7 +1235,7 @@ async def _run_memory_soak(
 async def _wait_for_server(
     client: httpx.AsyncClient,
     proc: subprocess.Popen[bytes],
-    timeout_s: float = 15.0,
+    timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     deadline = time.perf_counter() + timeout_s
     while time.perf_counter() < deadline:
