@@ -86,6 +86,187 @@ _DEFINITIONS_REMAPPING_CLS: Any = getattr(
 )
 
 
+def _is_unpatched_func(fn: Any, expected_module: str, expected_qualname: str) -> bool:
+    return (
+        isinstance(fn, types.FunctionType)
+        and getattr(fn, "__module__", None) == expected_module
+        and getattr(fn, "__qualname__", None) == expected_qualname
+        and not hasattr(fn, "__wrapped__")
+    )
+
+
+_DEFAULT_DEEPCOPY: Any = (
+    deepcopy if _is_unpatched_func(deepcopy, "copy", "deepcopy") else None
+)
+_RAW_REMAP_JSON_SCHEMA: Any = (
+    getattr(_DEFINITIONS_REMAPPING_CLS, "remap_json_schema", None)
+    if _DEFINITIONS_REMAPPING_CLS is not None
+    else None
+)
+_RAW_REMAP_DEFS_REF: Any = (
+    getattr(_DEFINITIONS_REMAPPING_CLS, "remap_defs_ref", None)
+    if _DEFINITIONS_REMAPPING_CLS is not None
+    else None
+)
+_RAW_REMAP_JSON_REF: Any = (
+    getattr(_DEFINITIONS_REMAPPING_CLS, "remap_json_ref", None)
+    if _DEFINITIONS_REMAPPING_CLS is not None
+    else None
+)
+_DEFAULT_REMAP_JSON_SCHEMA: Any = (
+    _RAW_REMAP_JSON_SCHEMA
+    if _is_unpatched_func(
+        _RAW_REMAP_JSON_SCHEMA,
+        "pydantic.json_schema",
+        "_DefinitionsRemapping.remap_json_schema",
+    )
+    else None
+)
+_DEFAULT_REMAP_DEFS_REF: Any = (
+    _RAW_REMAP_DEFS_REF
+    if _is_unpatched_func(
+        _RAW_REMAP_DEFS_REF,
+        "pydantic.json_schema",
+        "_DefinitionsRemapping.remap_defs_ref",
+    )
+    else None
+)
+_DEFAULT_REMAP_JSON_REF: Any = (
+    _RAW_REMAP_JSON_REF
+    if _is_unpatched_func(
+        _RAW_REMAP_JSON_REF,
+        "pydantic.json_schema",
+        "_DefinitionsRemapping.remap_json_ref",
+    )
+    else None
+)
+_REMAP_COPY_BAIL: Any = object()
+_REMAP_MAX_DEPTH: int = 32
+_REMAP_COPY_MAX_CONTAINERS: int = 4096
+_EXACT_PLAIN_JSON_ATOMS: frozenset[type[Any]] = frozenset({str, int, bool, type(None)})
+
+
+def _try_copy_plain_json_for_remap(
+    obj: Any, depth: int = 0, budget: list[int] | None = None
+) -> Any:
+    if depth >= _REMAP_MAX_DEPTH:
+        return _REMAP_COPY_BAIL
+    t = type(obj)
+    atoms = _EXACT_PLAIN_JSON_ATOMS
+    if t in atoms:
+        return obj
+    if t is float:
+        return obj if math.isfinite(obj) else _REMAP_COPY_BAIL
+    bail = _REMAP_COPY_BAIL
+    if budget is None:
+        budget = [_REMAP_COPY_MAX_CONTAINERS]
+    if t is dict:
+        if not obj:
+            return {}
+        rem = budget[0] - 1
+        if rem < 0:
+            return bail
+        budget[0] = rem
+        next_depth = depth + 1
+        out_dict: dict[str, Any] = {}
+        for k, v in obj.items():
+            if type(k) is not str:
+                return bail
+            vt = type(v)
+            if k == "$defs" and (vt is not dict or "$defs" in v):
+                return bail
+            if vt in atoms:
+                out_dict[k] = v
+            elif vt is float:
+                if not math.isfinite(v):
+                    return bail
+                out_dict[k] = v
+            else:
+                cv = _try_copy_plain_json_for_remap(v, next_depth, budget)
+                if cv is bail:
+                    return bail
+                out_dict[k] = cv
+        return out_dict
+    if t is list:
+        if not obj:
+            return []
+        rem = budget[0] - 1
+        if rem < 0:
+            return bail
+        budget[0] = rem
+        next_depth = depth + 1
+        out_list: list[Any] = []
+        for item in obj:
+            it = type(item)
+            if it in atoms:
+                out_list.append(item)
+            elif it is float:
+                if not math.isfinite(item):
+                    return bail
+                out_list.append(item)
+            else:
+                ci = _try_copy_plain_json_for_remap(item, next_depth, budget)
+                if ci is bail:
+                    return bail
+                out_list.append(ci)
+        return out_list
+    return bail
+
+
+def _fast_remap_in_place(
+    obj: Any,
+    json_get: Callable[[Any, Any], Any],
+    defs_get: Callable[[Any, Any], Any],
+) -> bool:
+    changed = False
+    t = type(obj)
+    if t is dict:
+        for k, v in obj.items():
+            vt = type(v)
+            if vt is str:
+                nv = json_get(v, v)
+                if nv is not v and nv != v:
+                    obj[k] = nv
+                    changed = True
+            elif k == "$defs" and vt is dict:
+                new_defs: dict[str, Any] = {}
+                defs_changed = False
+                for dk, dv in v.items():
+                    ndk = defs_get(dk, dk)
+                    if ndk is not dk and ndk != dk:
+                        defs_changed = True
+                    dvt = type(dv)
+                    if dvt is str:
+                        ndv = json_get(dv, dv)
+                        if ndv is not dv and ndv != dv:
+                            defs_changed = True
+                        new_defs[ndk] = ndv
+                    elif dvt is dict or dvt is list:
+                        if _fast_remap_in_place(dv, json_get, defs_get):
+                            defs_changed = True
+                        new_defs[ndk] = dv
+                    else:
+                        new_defs[ndk] = dv
+                if defs_changed or len(new_defs) != len(v):
+                    obj[k] = new_defs
+                    changed = True
+            elif vt is dict or vt is list:
+                if _fast_remap_in_place(v, json_get, defs_get):
+                    changed = True
+    elif t is list:
+        for idx, item in enumerate(obj):
+            it = type(item)
+            if it is str:
+                ni = json_get(item, item)
+                if ni is not item and ni != item:
+                    obj[idx] = ni
+                    changed = True
+            elif it is dict or it is list:
+                if _fast_remap_in_place(item, json_get, defs_get):
+                    changed = True
+    return changed
+
+
 def _json_schemas_equal(a: Any, b: Any) -> bool:
     if a is b:
         return True
@@ -347,8 +528,29 @@ class GenerateJsonSchema(_GenerateJsonSchema):
         for defs_refs in prioritized_choices.values():
             for defs_ref in defs_refs:
                 defs_to_json[defs_ref] = JsonRef(ref_template.format(model=defs_ref))
-        copied_definitions = deepcopy(definitions)
+        plain_copied = False
+        if _DEFAULT_DEEPCOPY is not None and deepcopy is _DEFAULT_DEEPCOPY:
+            fast_copied = _try_copy_plain_json_for_remap(definitions, 0)
+            if fast_copied is not _REMAP_COPY_BAIL:
+                copied_definitions: dict[Any, Any] = fast_copied
+                plain_copied = True
+            else:
+                copied_definitions = deepcopy(definitions)
+        else:
+            copied_definitions = deepcopy(definitions)
+        can_fast_remap = (
+            plain_copied
+            and type(ref_template) is str
+            and _DEFAULT_REMAP_JSON_SCHEMA is not None
+            and _DEFAULT_REMAP_DEFS_REF is not None
+            and _DEFAULT_REMAP_JSON_REF is not None
+            and remapping_cls.remap_json_schema is _DEFAULT_REMAP_JSON_SCHEMA
+            and remapping_cls.remap_defs_ref is _DEFAULT_REMAP_DEFS_REF
+            and remapping_cls.remap_json_ref is _DEFAULT_REMAP_JSON_REF
+            and all(type(v) is dict for v in copied_definitions.values())
+        )
         definitions_schema: dict[str, Any] = {"$defs": copied_definitions}
+        prev_defs_dict: dict[Any, Any] = copied_definitions
         missing = _REMAPPING_MISSING
         collision = _REMAPPING_COLLISION
         for _iter in range(100):
@@ -377,12 +579,28 @@ class GenerateJsonSchema(_GenerateJsonSchema):
                     json_remapping[defs_to_json[alt]] = target_json
 
             remapping = remapping_cls(defs_remapping, json_remapping)
-            new_definitions_schema = remapping.remap_json_schema(
-                {"$defs": copied_definitions}
-            )
-            if _json_schemas_equal(definitions_schema, new_definitions_schema):
-                return remapping
-            definitions_schema = new_definitions_schema
+            if can_fast_remap:
+                json_get: Callable[[Any, Any], Any] = remapping.json_remapping.get
+                defs_get: Callable[[Any, Any], Any] = remapping.defs_remapping.get
+                inner_changed = False
+                for cur_def in copied_definitions.values():
+                    if _fast_remap_in_place(cur_def, json_get, defs_get):
+                        inner_changed = True
+                if not inner_changed and _iter < 99:
+                    return remapping
+                new_defs_dict = {
+                    defs_get(k, k): v for k, v in copied_definitions.items()
+                }
+                if _json_schemas_equal(prev_defs_dict, new_defs_dict):
+                    return remapping
+                prev_defs_dict = new_defs_dict
+            else:
+                new_definitions_schema = remapping.remap_json_schema(
+                    {"$defs": copied_definitions}
+                )
+                if _json_schemas_equal(definitions_schema, new_definitions_schema):
+                    return remapping
+                definitions_schema = new_definitions_schema
 
         raise PydanticInvalidForJsonSchema(
             "Failed to simplify the JSON schema definitions"
@@ -2820,16 +3038,13 @@ def _get_definitions_impl(
                 else:
                     copied_schema = _copy_json_schema(rep_schema)
                 field_mapping[(field, effective_mode)] = copied_schema
-    for item_def in cast(dict[str, dict[str, Any]], definitions).values():
+    definitions_any: Any = definitions
+    definitions_out: dict[str, dict[str, Any]] = definitions_any
+    for item_def in definitions_out.values():
         if "description" in item_def:
-            item_description = cast(str, item_def["description"]).split("\f")[0]
-            item_def["description"] = item_description
-    # definitions: dict[DefsRef, dict[str, Any]]
-    # but mypy complains about general str in other places that are not declared as
-    # DefsRef, although DefsRef is just str:
-    # DefsRef = NewType('DefsRef', str)
-    # So, a cast to simplify the types here
-    return field_mapping, cast(dict[str, dict[str, Any]], definitions)
+            item_desc: str = item_def["description"]
+            item_def["description"] = item_desc.split("\f")[0]
+    return field_mapping, definitions_out
 
 
 def get_definitions(

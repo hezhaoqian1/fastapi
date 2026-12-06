@@ -403,6 +403,17 @@ _ModelFieldsSnapshot = tuple[
 _CLEAN_EMITTER_GUARDED_MODELS: tuple[
     tuple[str, Any, dict[str, Any], tuple[Any, ...], _ModelFieldsSnapshot], ...
 ] = ()
+_DEFAULT_COPY_DEEPCOPY: Any = (
+    copy.deepcopy
+    if (
+        isinstance(copy.deepcopy, types.FunctionType)
+        and getattr(copy.deepcopy, "__module__", None) == "copy"
+        and getattr(copy.deepcopy, "__qualname__", None) == "deepcopy"
+        and not hasattr(copy.deepcopy, "__wrapped__")
+    )
+    else None
+)
+_COPY_ALLOW_NULL_MAX_CONTAINERS: int = 4096
 _DEFAULT_JSON_LOADS: Any = json.loads
 _DEFAULT_GET_DEFINITIONS: Any = get_definitions
 _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD: Any = get_schema_from_model_field
@@ -972,6 +983,76 @@ def _can_use_clean_openapi_emitter() -> bool:
     return True
 
 
+_EXACT_JSON_SCALARS_WITH_NULL: frozenset[type[Any]] = frozenset(
+    {str, int, bool, type(None)}
+)
+
+
+def _try_copy_plain_json_allow_null(
+    val: Any, depth: int = 0, budget: list[int] | None = None
+) -> Any:
+    if depth >= _CLEAN_EMIT_MAX_DEPTH:
+        return _CLEAN_EMIT_BAIL
+    t = type(val)
+    scalars = _EXACT_JSON_SCALARS_WITH_NULL
+    if t in scalars:
+        return val
+    if t is float:
+        return val if math.isfinite(val) else _CLEAN_EMIT_BAIL
+    bail = _CLEAN_EMIT_BAIL
+    if budget is None:
+        budget = [_COPY_ALLOW_NULL_MAX_CONTAINERS]
+    if t is list:
+        if not val:
+            return []
+        rem = budget[0] - 1
+        if rem < 0:
+            return bail
+        budget[0] = rem
+        next_depth = depth + 1
+        out_list: list[Any] = []
+        for item in val:
+            it = type(item)
+            if it in scalars:
+                out_list.append(item)
+            elif it is float:
+                if not math.isfinite(item):
+                    return bail
+                out_list.append(item)
+            else:
+                copied = _try_copy_plain_json_allow_null(item, next_depth, budget)
+                if copied is bail:
+                    return bail
+                out_list.append(copied)
+        return out_list
+    if t is dict:
+        if not val:
+            return {}
+        rem = budget[0] - 1
+        if rem < 0:
+            return bail
+        budget[0] = rem
+        next_depth = depth + 1
+        out_dict: dict[str, Any] = {}
+        for k, v in val.items():
+            if type(k) is not str:
+                return bail
+            vt = type(v)
+            if vt in scalars:
+                out_dict[k] = v
+            elif vt is float:
+                if not math.isfinite(v):
+                    return bail
+                out_dict[k] = v
+            else:
+                copied = _try_copy_plain_json_allow_null(v, next_depth, budget)
+                if copied is bail:
+                    return bail
+                out_dict[k] = copied
+        return out_dict
+    return bail
+
+
 def _copy_clean_json_no_null(val: Any, depth: int) -> Any:
     if depth >= _CLEAN_EMIT_MAX_DEPTH:
         return _CLEAN_EMIT_BAIL
@@ -1386,6 +1467,8 @@ def _try_emit_clean_openapi(
     components: dict[str, dict[str, Any]],
     tags: list[dict[str, Any]] | None,
     external_docs: dict[str, Any] | None,
+    _owned_clean_paths: bool = False,
+    _dirty_path_formats: set[str] | None = None,
 ) -> dict[str, Any] | None:
     if (
         type(openapi_version) is not str
@@ -1422,7 +1505,12 @@ def _try_emit_clean_openapi(
         ):
             return None
         if _is_param_bearing_path_item(pv):
-            norm_pv = _copy_clean_json_no_null(pv, 0)
+            if _owned_clean_paths and (
+                _dirty_path_formats is None or pk not in _dirty_path_formats
+            ):
+                norm_pv: Any = pv
+            else:
+                norm_pv = _copy_clean_json_no_null(pv, 0)
         else:
             norm_pv = _try_normalize_clean_path_item(pv)
         if norm_pv is bail:
@@ -1599,8 +1687,214 @@ class _OpenAPIGenerationCache:
         default_factory=dict
     )
     title_cache: dict[str, str] = field(default_factory=dict)
+    dirty_path_formats: set[str] = field(default_factory=set)
+    field_schema_copy_cache: dict[
+        tuple[int, int, bool],
+        tuple[dict[str, Any], int, tuple[str, ...], tuple[str, ...], bool],
+    ] = field(default_factory=dict)
     plain_json_ok: bool = False
     has_validation_error_defs: bool = False
+
+
+def _copy_clean_schema_root_no_null(
+    raw_schema: dict[str, Any],
+    start_depth: int,
+    strip_top_default_none: bool,
+) -> Any:
+    if start_depth >= _CLEAN_EMIT_MAX_DEPTH:
+        return _CLEAN_EMIT_BAIL
+    if not raw_schema:
+        return {}
+    next_depth = start_depth + 1
+    out_dict: dict[str, Any] = {}
+    scalars = _EXACT_JSON_SCALARS_NO_NULL
+    bail = _CLEAN_EMIT_BAIL
+    for k, v in raw_schema.items():
+        if type(k) is not str or (k and k[0] == "_" and k.startswith("_sa")):
+            return bail
+        if strip_top_default_none and k == "default" and v is None:
+            continue
+        vt = type(v)
+        if vt in scalars:
+            out_dict[k] = v
+        elif vt is float:
+            if not math.isfinite(v):
+                return bail
+            out_dict[k] = v
+        else:
+            copied = _copy_clean_json_no_null(v, next_depth)
+            if copied is bail:
+                return bail
+            out_dict[k] = copied
+    return out_dict
+
+
+def _clone_clean_field_schema(
+    raw_schema: Any,
+    cache: _OpenAPIGenerationCache,
+    start_depth: int,
+    strip_top_default_none: bool,
+) -> Any:
+    if type(raw_schema) is not dict:
+        return _CLEAN_EMIT_BAIL
+    schema_cache = cache.field_schema_copy_cache
+    cache_key = (id(raw_schema), start_depth, strip_top_default_none)
+    cached = schema_cache.get(cache_key)
+    if cached is not None and cached[0] is raw_schema:
+        _, tier, list_keys, dict_keys, has_default_none = cached
+        if tier == 0:
+            out = raw_schema.copy()
+            if has_default_none:
+                del out["default"]
+            return out
+        if tier == 1:
+            out = raw_schema.copy()
+            if has_default_none:
+                del out["default"]
+            for lk in list_keys:
+                out[lk] = [
+                    elem.copy() if type(elem) is dict else elem
+                    for elem in raw_schema[lk]
+                ]
+            for dk in dict_keys:
+                out[dk] = raw_schema[dk].copy()
+            return out
+        if tier == 2:
+            return _copy_clean_schema_root_no_null(
+                raw_schema, start_depth, strip_top_default_none
+            )
+        return _CLEAN_EMIT_BAIL
+
+    if start_depth >= _CLEAN_EMIT_MAX_DEPTH:
+        schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+        return _CLEAN_EMIT_BAIL
+    scalars = _EXACT_JSON_SCALARS_NO_NULL
+    bail = _CLEAN_EMIT_BAIL
+    list_key_buf: list[str] = []
+    dict_key_buf: list[str] = []
+    has_default_none = False
+    is_deep = False
+    for k, v in raw_schema.items():
+        if type(k) is not str or (k and k[0] == "_" and k.startswith("_sa")):
+            schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+            return bail
+        if strip_top_default_none and k == "default" and v is None:
+            has_default_none = True
+            continue
+        vt = type(v)
+        if vt in scalars:
+            continue
+        if vt is float:
+            if not math.isfinite(v):
+                schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+                return bail
+            continue
+        if vt is list:
+            if start_depth + 1 >= _CLEAN_EMIT_MAX_DEPTH:
+                schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+                return bail
+            elem_flat = True
+            for elem in v:
+                et = type(elem)
+                if et in scalars:
+                    continue
+                if et is float:
+                    if not math.isfinite(elem):
+                        schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+                        return bail
+                    continue
+                if et is dict and start_depth + 2 < _CLEAN_EMIT_MAX_DEPTH:
+                    for ek, ev in elem.items():
+                        if type(ek) is not str or (
+                            ek and ek[0] == "_" and ek.startswith("_sa")
+                        ):
+                            schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+                            return bail
+                        evt = type(ev)
+                        if evt in scalars:
+                            continue
+                        if evt is float:
+                            if not math.isfinite(ev):
+                                schema_cache[cache_key] = (
+                                    raw_schema,
+                                    -1,
+                                    (),
+                                    (),
+                                    False,
+                                )
+                                return bail
+                            continue
+                        elem_flat = False
+                        break
+                    if not elem_flat:
+                        break
+                    continue
+                elem_flat = False
+                break
+            if elem_flat:
+                list_key_buf.append(k)
+            else:
+                is_deep = True
+                break
+            continue
+        if vt is dict:
+            if start_depth + 1 >= _CLEAN_EMIT_MAX_DEPTH:
+                schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+                return bail
+            sub_flat = True
+            for sk, sv in v.items():
+                if type(sk) is not str or (
+                    sk and sk[0] == "_" and sk.startswith("_sa")
+                ):
+                    schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+                    return bail
+                svt = type(sv)
+                if svt in scalars:
+                    continue
+                if svt is float:
+                    if not math.isfinite(sv):
+                        schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+                        return bail
+                    continue
+                sub_flat = False
+                break
+            if sub_flat:
+                dict_key_buf.append(k)
+            else:
+                is_deep = True
+                break
+            continue
+        schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+        return bail
+
+    if is_deep:
+        deep_copied = _copy_clean_schema_root_no_null(
+            raw_schema, start_depth, strip_top_default_none
+        )
+        if deep_copied is bail:
+            schema_cache[cache_key] = (raw_schema, -1, (), (), False)
+            return bail
+        schema_cache[cache_key] = (raw_schema, 2, (), (), has_default_none)
+        return deep_copied
+    if not list_key_buf and not dict_key_buf:
+        schema_cache[cache_key] = (raw_schema, 0, (), (), has_default_none)
+        out = raw_schema.copy()
+        if has_default_none:
+            del out["default"]
+        return out
+    lk_tuple = tuple(list_key_buf)
+    dk_tuple = tuple(dict_key_buf)
+    schema_cache[cache_key] = (raw_schema, 1, lk_tuple, dk_tuple, has_default_none)
+    out = raw_schema.copy()
+    if has_default_none:
+        del out["default"]
+    for lk in lk_tuple:
+        out[lk] = [
+            elem.copy() if type(elem) is dict else elem for elem in raw_schema[lk]
+        ]
+    for dk in dk_tuple:
+        out[dk] = raw_schema[dk].copy()
+    return out
 
 
 def _get_param_model_and_flat_fields(
@@ -1692,14 +1986,28 @@ def _copy_additional_response(
 ) -> dict[str, Any]:
     if type(additional_response) is dict:
         shallow_copy: dict[str, Any] = {}
+        can_deep_fast = (
+            _DEFAULT_COPY_DEEPCOPY is not None
+            and copy.deepcopy is _DEFAULT_COPY_DEEPCOPY
+        )
+        copy_budget: list[int] | None = None
+        bail = _CLEAN_EMIT_BAIL
         for k, v in additional_response.items():
             if type(k) is not str:
                 break
             if k == "model":
                 continue
-            if type(v) not in _SHALLOW_IMMUTABLE_TYPES:
+            if type(v) in _SHALLOW_IMMUTABLE_TYPES:
+                shallow_copy[k] = v
+            elif can_deep_fast:
+                if copy_budget is None:
+                    copy_budget = [_COPY_ALLOW_NULL_MAX_CONTAINERS]
+                copied_v = _try_copy_plain_json_allow_null(v, 1, copy_budget)
+                if copied_v is bail:
+                    break
+                shallow_copy[k] = copied_v
+            else:
                 break
-            shallow_copy[k] = v
         else:
             return shallow_copy
     process_response = copy.deepcopy(additional_response)
@@ -1981,6 +2289,7 @@ def _get_openapi_operation_parameters(
     separate_input_output_schemas: bool = True,
     _cache: _OpenAPIGenerationCache | None = None,
     _strip_param_default_none: bool = False,
+    _own_path_format: str | None = None,
 ) -> list[dict[str, Any]]:
     parameters = []
     parameter_groups = (
@@ -2092,17 +2401,29 @@ def _get_openapi_operation_parameters(
                         param, convert_underscores=convert_underscores
                     )
                 if use_fast_schema:
-                    param_schema = field_mapping[(param, param.mode)].copy()
+                    raw_param_schema = field_mapping[(param, param.mode)]
+                    param_default_stripped = False
+                    if _own_path_format is not None and _cache is not None:
+                        cloned_ps = _clone_clean_field_schema(
+                            raw_param_schema, _cache, 4, _strip_param_default_none
+                        )
+                        if cloned_ps is _CLEAN_EMIT_BAIL:
+                            param_schema = raw_param_schema.copy()
+                            _cache.dirty_path_formats.add(_own_path_format)
+                        else:
+                            param_schema = cloned_ps
+                            param_default_stripped = _strip_param_default_none
+                    else:
+                        param_schema = raw_param_schema.copy()
                     if "$ref" not in param_schema:
                         fi_title = field_info.title
                         if fi_title:
                             param_schema["title"] = fi_title
-                            if (
-                                _cache is not None
-                                and _cache.plain_json_ok
-                                and type(fi_title) is not str
-                            ):
-                                _cache.plain_json_ok = False
+                            if _cache is not None and type(fi_title) is not str:
+                                if _cache.plain_json_ok:
+                                    _cache.plain_json_ok = False
+                                if _own_path_format is not None:
+                                    _cache.dirty_path_formats.add(_own_path_format)
                         elif title_cache is not None and type(alias) is str:
                             cached_title = title_cache.get(alias)
                             if cached_title is None:
@@ -2113,11 +2434,16 @@ def _get_openapi_operation_parameters(
                             param_schema["title"] = alias.title().replace("_", " ")
                             if (
                                 _cache is not None
-                                and _cache.plain_json_ok
                                 and type(param_schema["title"]) is not str
                             ):
-                                _cache.plain_json_ok = False
+                                if _cache.plain_json_ok:
+                                    _cache.plain_json_ok = False
+                                if _own_path_format is not None:
+                                    _cache.dirty_path_formats.add(_own_path_format)
                 else:
+                    param_default_stripped = False
+                    if _own_path_format is not None and _cache is not None:
+                        _cache.dirty_path_formats.add(_own_path_format)
                     param_schema = get_schema_from_model_field(
                         field=param,
                         model_name_map=model_name_map,
@@ -2134,6 +2460,7 @@ def _get_openapi_operation_parameters(
                         _cache.plain_json_ok = False
                 if (
                     _strip_param_default_none
+                    and not param_default_stripped
                     and "default" in param_schema
                     and param_schema["default"] is None
                 ):
@@ -2162,6 +2489,8 @@ def _get_openapi_operation_parameters(
                     if exact_fi.openapi_examples:
                         enc_examples = jsonable_encoder(exact_fi.openapi_examples)
                         parameter["examples"] = enc_examples
+                        if _own_path_format is not None and _cache is not None:
+                            _cache.dirty_path_formats.add(_own_path_format)
                         if (
                             _cache is not None
                             and _cache.plain_json_ok
@@ -2171,6 +2500,8 @@ def _get_openapi_operation_parameters(
                     elif exact_fi.example is not _Unset:
                         enc_example = jsonable_encoder(exact_fi.example)
                         parameter["example"] = enc_example
+                        if _own_path_format is not None and _cache is not None:
+                            _cache.dirty_path_formats.add(_own_path_format)
                         if (
                             _cache is not None
                             and _cache.plain_json_ok
@@ -2180,10 +2511,17 @@ def _get_openapi_operation_parameters(
                     if exact_fi.deprecated:
                         parameter["deprecated"] = True
                 else:
+                    non_exact_req = field_info.is_required() and not optional_model
+                    if (
+                        _own_path_format is not None
+                        and _cache is not None
+                        and type(non_exact_req) is not bool
+                    ):
+                        _cache.dirty_path_formats.add(_own_path_format)
                     parameter = {
                         "name": name,
                         "in": param_in,
-                        "required": field_info.is_required() and not optional_model,
+                        "required": non_exact_req,
                         "schema": param_schema,
                     }
                     if field_info.description:
@@ -2198,6 +2536,8 @@ def _get_openapi_operation_parameters(
                     if openapi_examples:
                         enc_examples = jsonable_encoder(openapi_examples)
                         parameter["examples"] = enc_examples
+                        if _own_path_format is not None and _cache is not None:
+                            _cache.dirty_path_formats.add(_own_path_format)
                         if (
                             _cache is not None
                             and _cache.plain_json_ok
@@ -2209,6 +2549,8 @@ def _get_openapi_operation_parameters(
                         if example is not _Unset:
                             enc_example = jsonable_encoder(example)
                             parameter["example"] = enc_example
+                            if _own_path_format is not None and _cache is not None:
+                                _cache.dirty_path_formats.add(_own_path_format)
                             if (
                                 _cache is not None
                                 and _cache.plain_json_ok
@@ -2324,6 +2666,7 @@ def _get_openapi_path(
     separate_input_output_schemas: bool = True,
     _cache: _OpenAPIGenerationCache | None = None,
     _strip_param_default_none: bool = False,
+    _own_for_clean_emit: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     path = {}
     security_schemes: dict[str, Any] = {}
@@ -2435,11 +2778,34 @@ def _get_openapi_path(
                 )
             ):
                 _cache.plain_json_ok = False
+        own_pf: str | None = (
+            route.path_format
+            if (
+                _own_for_clean_emit
+                and _cache is not None
+                and _cache.plain_json_ok
+                and type(route.path_format) is str
+            )
+            else None
+        )
+        path_dirty = False
+        if own_pf is not None and (not use_fast_meta or not use_fast_schema):
+            path_dirty = True
+        use_fast_req_body = (
+            own_pf is not None
+            and use_fast_schema
+            and get_openapi_operation_request_body
+            is _DEFAULT_GET_OPENAPI_OPERATION_REQUEST_BODY
+        )
         for method in route.methods:
             if use_fast_meta:
                 operation: dict[str, Any] = {}
                 if route.tags:
-                    operation["tags"] = route.tags
+                    operation["tags"] = (
+                        list(route.tags)
+                        if (own_pf is not None and type(route.tags) is list)
+                        else route.tags
+                    )
                 operation["summary"] = (
                     route.summary
                     if route.summary
@@ -2471,6 +2837,8 @@ def _get_openapi_path(
                     route=route, method=method, operation_ids=operation_ids
                 )
             if dependency_data.security_dependencies:
+                if own_pf is not None:
+                    path_dirty = True
                 security_definitions, operation_security = (
                     _get_openapi_security_definitions(
                         security_dependencies=dependency_data.security_dependencies,
@@ -2489,6 +2857,7 @@ def _get_openapi_path(
                     separate_input_output_schemas=separate_input_output_schemas,
                     _cache=_cache,
                     _strip_param_default_none=_strip_param_default_none,
+                    _own_path_format=own_pf,
                 )
                 if operation_parameters:
                     if len(operation_parameters) == 1:
@@ -2506,26 +2875,126 @@ def _get_openapi_path(
                                 all_parameters[p_key] = param
                         operation["parameters"] = list(all_parameters.values())
             if method in METHODS_WITH_BODY:
-                request_body_oai = get_openapi_operation_request_body(
-                    body_field=route.body_field,
-                    model_name_map=model_name_map,
-                    field_mapping=field_mapping,
-                    separate_input_output_schemas=separate_input_output_schemas,
-                )
-                if request_body_oai:
-                    operation["requestBody"] = request_body_oai
-                    if (
-                        _cache is not None
-                        and _cache.plain_json_ok
-                        and route.body_field is not None
-                    ):
-                        bf_fi: Any = route.body_field.field_info
-                        if type(bf_fi.media_type) is not str or (
-                            (bf_fi.openapi_examples or bf_fi.example is not _Unset)
-                            and not _is_plain_json_value(request_body_oai)
+                body_field = route.body_field
+                if use_fast_req_body and _cache is not None:
+                    if body_field:
+                        assert isinstance(body_field, ModelField)
+                        bf_fi: Any = body_field.field_info
+                        bf_media = bf_fi.media_type
+                        if (
+                            not bf_fi.openapi_examples
+                            and bf_fi.example is _Unset
+                            and type(bf_media) is str
+                            and not (
+                                bf_media
+                                and bf_media[0] == "_"
+                                and bf_media.startswith("_sa")
+                            )
                         ):
-                            _cache.plain_json_ok = False
+                            raw_body_schema = field_mapping[
+                                (body_field, body_field.mode)
+                            ]
+                            cloned_bs = _clone_clean_field_schema(
+                                raw_body_schema, _cache, 5, False
+                            )
+                            if cloned_bs is _CLEAN_EMIT_BAIL:
+                                body_schema = raw_body_schema.copy()
+                                path_dirty = True
+                            else:
+                                body_schema = cloned_bs
+                            if "$ref" not in body_schema:
+                                b_fi_title = bf_fi.title
+                                if b_fi_title:
+                                    body_schema["title"] = b_fi_title
+                                    if type(b_fi_title) is not str:
+                                        _cache.plain_json_ok = False
+                                        path_dirty = True
+                                else:
+                                    b_alias = (
+                                        (
+                                            body_field.validation_alias
+                                            or body_field.alias
+                                        )
+                                        if body_field.mode == "validation"
+                                        else (
+                                            body_field.serialization_alias
+                                            or body_field.alias
+                                        )
+                                    )
+                                    if title_cache is not None and type(b_alias) is str:
+                                        cached_b_title = title_cache.get(b_alias)
+                                        if cached_b_title is None:
+                                            cached_b_title = b_alias.title().replace(
+                                                "_", " "
+                                            )
+                                            title_cache[b_alias] = cached_b_title
+                                        body_schema["title"] = cached_b_title
+                                    else:
+                                        body_schema["title"] = b_alias.title().replace(
+                                            "_", " "
+                                        )
+                                        if type(body_schema["title"]) is not str:
+                                            _cache.plain_json_ok = False
+                                            path_dirty = True
+                            req_flag = bf_fi.is_required()
+                            fast_req_body_oai: dict[str, Any] = {}
+                            if req_flag:
+                                if type(req_flag) is not bool:
+                                    path_dirty = True
+                                fast_req_body_oai["required"] = req_flag
+                            fast_req_body_oai["content"] = {
+                                bf_media: {"schema": body_schema}
+                            }
+                            operation["requestBody"] = fast_req_body_oai
+                        else:
+                            path_dirty = True
+                            request_body_oai = get_openapi_operation_request_body(
+                                body_field=body_field,
+                                model_name_map=model_name_map,
+                                field_mapping=field_mapping,
+                                separate_input_output_schemas=separate_input_output_schemas,
+                            )
+                            if request_body_oai:
+                                operation["requestBody"] = request_body_oai
+                                if _cache.plain_json_ok and (
+                                    type(bf_media) is not str
+                                    or (
+                                        (
+                                            bf_fi.openapi_examples
+                                            or bf_fi.example is not _Unset
+                                        )
+                                        and not _is_plain_json_value(request_body_oai)
+                                    )
+                                ):
+                                    _cache.plain_json_ok = False
+                else:
+                    request_body_oai = get_openapi_operation_request_body(
+                        body_field=body_field,
+                        model_name_map=model_name_map,
+                        field_mapping=field_mapping,
+                        separate_input_output_schemas=separate_input_output_schemas,
+                    )
+                    if request_body_oai:
+                        if own_pf is not None:
+                            path_dirty = True
+                        operation["requestBody"] = request_body_oai
+                        if (
+                            _cache is not None
+                            and _cache.plain_json_ok
+                            and body_field is not None
+                        ):
+                            bf_fi_else: Any = body_field.field_info
+                            if type(bf_fi_else.media_type) is not str or (
+                                (
+                                    bf_fi_else.openapi_examples
+                                    or bf_fi_else.example is not _Unset
+                                )
+                                and not _is_plain_json_value(request_body_oai)
+                            ):
+                                _cache.plain_json_ok = False
             if route.callbacks:
+                if own_pf is not None:
+                    path_dirty = True
                 callbacks: dict[str, dict[str, Any]] = {}
                 for callback_context in routing.iter_route_contexts(route.callbacks):
                     cb_route = _get_api_route_for_openapi(callback_context)
@@ -2561,6 +3030,13 @@ def _get_openapi_path(
                 if callbacks:
                     operation["callbacks"] = callbacks
             status_code = default_status_code
+            if (
+                own_pf is not None
+                and status_code
+                and status_code[0] == "_"
+                and status_code.startswith("_sa")
+            ):
+                path_dirty = True
             status_response: dict[str, Any] = {
                 "description": route.response_description
             }
@@ -2573,6 +3049,8 @@ def _get_openapi_path(
             ):
                 # Check for JSONL streaming (generator endpoints)
                 if route.is_json_stream:
+                    if own_pf is not None:
+                        path_dirty = True
                     jsonl_content: dict[str, Any] = {}
                     if route.stream_item_field:
                         item_schema = get_schema_from_model_field(
@@ -2586,8 +3064,23 @@ def _get_openapi_path(
                         jsonl_content["itemSchema"] = {}
                     status_response["content"] = {"application/jsonl": jsonl_content}
                 elif route.is_sse_stream:
+                    if own_pf is not None:
+                        path_dirty = True
                     sse_content: dict[str, Any] = {}
-                    item_schema = copy.deepcopy(_SSE_EVENT_SCHEMA)
+                    if (
+                        _DEFAULT_COPY_DEEPCOPY is not None
+                        and copy.deepcopy is _DEFAULT_COPY_DEEPCOPY
+                    ):
+                        copied_sse = _try_copy_plain_json_allow_null(
+                            _SSE_EVENT_SCHEMA, 0
+                        )
+                        item_schema = (
+                            copied_sse
+                            if copied_sse is not _CLEAN_EMIT_BAIL
+                            else copy.deepcopy(_SSE_EVENT_SCHEMA)
+                        )
+                    else:
+                        item_schema = copy.deepcopy(_SSE_EVENT_SCHEMA)
                     if route.stream_item_field:
                         content_schema = get_schema_from_model_field(
                             field=route.stream_item_field,
@@ -2604,13 +3097,30 @@ def _get_openapi_path(
                     sse_content["itemSchema"] = item_schema
                     status_response["content"] = {"text/event-stream": sse_content}
                 elif route_response_media_type:
+                    if (
+                        own_pf is not None
+                        and route_response_media_type[0] == "_"
+                        and route_response_media_type.startswith("_sa")
+                    ):
+                        path_dirty = True
                     if is_json_response_class:
                         resp_field = route.response_field
                         if resp_field:
                             if use_fast_schema:
-                                response_schema = field_mapping[
+                                raw_resp_schema = field_mapping[
                                     (resp_field, resp_field.mode)
-                                ].copy()
+                                ]
+                                if own_pf is not None and _cache is not None:
+                                    cloned_rs = _clone_clean_field_schema(
+                                        raw_resp_schema, _cache, 6, False
+                                    )
+                                    if cloned_rs is _CLEAN_EMIT_BAIL:
+                                        response_schema = raw_resp_schema.copy()
+                                        path_dirty = True
+                                    else:
+                                        response_schema = cloned_rs
+                                else:
+                                    response_schema = raw_resp_schema.copy()
                                 if "$ref" not in response_schema:
                                     r_fi_title = resp_field.field_info.title
                                     if r_fi_title:
@@ -2670,6 +3180,8 @@ def _get_openapi_path(
                         route_response_media_type: {"schema": response_schema}
                     }
             if route.responses:
+                if own_pf is not None:
+                    path_dirty = True
                 if _cache is not None and _cache.plain_json_ok:
                     for resp_val in route.responses.values():
                         if type(resp_val) is not dict:
@@ -2800,6 +3312,8 @@ def _get_openapi_path(
                             validation_error_response_definition
                         )
             if route.openapi_extra:
+                if own_pf is not None:
+                    path_dirty = True
                 if (
                     _cache is not None
                     and _cache.plain_json_ok
@@ -2824,6 +3338,8 @@ def _get_openapi_path(
                     ):
                         _cache.plain_json_ok = False
             path[method_lower] = operation
+        if path_dirty and own_pf is not None and _cache is not None:
+            _cache.dirty_path_formats.add(own_pf)
     return path, security_schemes, definitions
 
 
@@ -3158,6 +3674,9 @@ def get_openapi(
         default_oai_serialization
         and get_schema_from_model_field is _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD
     )
+    own_for_clean_emit = (
+        can_clean_oai_emit and cache.plain_json_ok and not has_extra_or_resp
+    )
     for api_route in api_routes:
         result = _get_openapi_path(
             route=api_route,
@@ -3167,11 +3686,17 @@ def get_openapi(
             separate_input_output_schemas=separate_input_output_schemas,
             _cache=cache,
             _strip_param_default_none=strip_param_default_none,
+            _own_for_clean_emit=own_for_clean_emit,
         )
         if result:
             path, security_schemes, path_definitions = result
             if path:
-                paths.setdefault(api_route.path_format, {}).update(path)
+                pf = api_route.path_format
+                existing_path = paths.get(pf)
+                if existing_path is None:
+                    paths[pf] = path
+                else:
+                    existing_path.update(path)
             if security_schemes:
                 components.setdefault("securitySchemes", {}).update(security_schemes)
             if path_definitions:
@@ -3216,6 +3741,8 @@ def get_openapi(
             components=components,
             tags=tags,
             external_docs=external_docs,
+            _owned_clean_paths=own_for_clean_emit,
+            _dirty_path_formats=cache.dirty_path_formats,
         )
         if clean_openapi is not None:
             return clean_openapi
