@@ -2,12 +2,18 @@ import copy
 import http.client
 import inspect
 import json
+import math
+import os
+import sys
+import threading
 import types
 import warnings
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
+import pydantic.main as _pydantic_main
+from fastapi import encoders as _fastapi_encoders
 from fastapi import params, routing
 from fastapi._compat import (
     ModelField,
@@ -42,14 +48,7 @@ from fastapi.dependencies.utils import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import FastAPIDeprecationWarning
 from fastapi.openapi.constants import METHODS_WITH_BODY, REF_PREFIX
-from fastapi.openapi.models import (
-    OpenAPI,
-    Operation,
-    Parameter,
-    PathItem,
-    Reference,
-)
-from fastapi.params import Body, ParamTypes, Path
+from fastapi.params import ParamTypes, Path
 from fastapi.responses import Response
 from fastapi.sse import _SSE_EVENT_SCHEMA
 from fastapi.types import DependencyCacheKey, ModelNameMap
@@ -59,9 +58,27 @@ from fastapi.utils import (
     is_body_allowed_for_status_code,
 )
 from pydantic import AliasChoices, AliasPath, BaseModel
+from pydantic._internal import _mock_val_ser as _pydantic_mock_val_ser
 from pydantic_core import SchemaSerializer, SchemaValidator
 from starlette.responses import JSONResponse
 from starlette.routing import BaseRoute
+
+if TYPE_CHECKING:
+    from fastapi.openapi.models import (
+        OpenAPI as OpenAPI,
+    )
+    from fastapi.openapi.models import (
+        Operation as Operation,
+    )
+    from fastapi.openapi.models import (
+        Parameter as Parameter,
+    )
+    from fastapi.openapi.models import (
+        PathItem as PathItem,
+    )
+    from fastapi.openapi.models import (
+        Reference as Reference,
+    )
 
 validation_error_definition = {
     "title": "ValidationError",
@@ -128,22 +145,64 @@ _DEFAULT_IS_SECURITY_SCHEME = _is_security_scheme
 _DEFAULT_GET_COMPUTED_SCOPE = _get_computed_scope
 _DEFAULT_USES_SCOPES = _uses_scopes
 _DEFAULT_JSONABLE_ENCODER: Any = jsonable_encoder
-_DEFAULT_OPENAPI_MODEL: Any = OpenAPI
-_DEFAULT_OPENAPI_INIT: Any = OpenAPI.__init__
+_FASTAPI_ENCODERS_FILE: str | None = getattr(_fastapi_encoders, "__file__", None)
+_PYDANTIC_MAIN_FILE: str | None = getattr(_pydantic_main, "__file__", None)
+_BASE_MODEL_META: Any = type(BaseModel)
 _DEFAULT_BASE_MODEL_INIT: Any = BaseModel.__init__
-_DEFAULT_OPENAPI_MODEL_POST_INIT: Any = OpenAPI.model_post_init
 _DEFAULT_BASE_MODEL_POST_INIT: Any = BaseModel.model_post_init
-_DEFAULT_OPENAPI_MODEL_DUMP: Any = OpenAPI.model_dump
 _DEFAULT_BASE_MODEL_DUMP: Any = BaseModel.model_dump
 _DEFAULT_OPENAPI_SERIALIZER_TYPE: Any = SchemaSerializer
 _DEFAULT_OPENAPI_VALIDATOR_TYPE: Any = SchemaValidator
-_PATH_ITEM_GUARDED_MODELS: tuple[Any, ...] = (
-    OpenAPI,
-    PathItem,
-    Operation,
-    Parameter,
-    Reference,
+_DEFAULT_MOCK_VAL_SER_TYPE: Any = getattr(_pydantic_mock_val_ser, "MockValSer", None)
+_DEFAULT_MOCK_VAL_SER_GETATTR: Any = (
+    getattr(_DEFAULT_MOCK_VAL_SER_TYPE, "__getattr__", None)
+    if _DEFAULT_MOCK_VAL_SER_TYPE is not None
+    else None
 )
+_EXPECTED_OPENAPI_MODELS_FILE: str | None = (
+    os.path.normcase(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "models.py")
+    )
+    if __file__
+    else None
+)
+_LAZY_OPENAPI_MODEL_NAMES: tuple[str, ...] = (
+    "OpenAPI",
+    "Operation",
+    "Parameter",
+    "PathItem",
+    "Reference",
+)
+_LAZY_OPENAPI_MODEL_NAME_SET: frozenset[str] = frozenset(_LAZY_OPENAPI_MODEL_NAMES)
+_UNSET_GLOBAL = object()
+_CLEAN_EMIT_BAIL = object()
+_CLEAN_EMIT_MAX_DEPTH = 32
+_OPENAPI_MODELS_LOCK = threading.Lock()
+_OPENAPI_MODELS_MODULE: Any = None
+_DEFAULT_OPENAPI_MODEL: Any = None
+_DEFAULT_REFERENCE_MODEL: Any = None
+_PATH_ITEM_GUARDED_MODELS: tuple[Any, ...] = ()
+_DEFERRED_OPENAPI_CONFIG: dict[str, Any] = {"extra": "allow", "defer_build": True}
+_DEFERRED_BASE_CONFIG: dict[str, Any] = {"defer_build": True}
+_BASE_MODEL_WITH_CONFIG_CFG: dict[str, Any] = {"extra": "allow"}
+_CLEAN_EMITTER_GUARDED_SPEC: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("_DeferredBaseModel", _DEFERRED_BASE_CONFIG),
+    ("_DeferredOpenAPIModel", _DEFERRED_OPENAPI_CONFIG),
+    ("OpenAPI", _DEFERRED_OPENAPI_CONFIG),
+    ("Info", _DEFERRED_OPENAPI_CONFIG),
+    ("Components", _DEFERRED_OPENAPI_CONFIG),
+    ("Schema", _DEFERRED_OPENAPI_CONFIG),
+    ("Discriminator", _DEFERRED_BASE_CONFIG),
+    ("PathItem", _DEFERRED_OPENAPI_CONFIG),
+    ("Operation", _DEFERRED_OPENAPI_CONFIG),
+    ("Response", _DEFERRED_OPENAPI_CONFIG),
+    ("RequestBody", _DEFERRED_OPENAPI_CONFIG),
+    ("MediaType", _DEFERRED_OPENAPI_CONFIG),
+    ("ParameterBase", _DEFERRED_OPENAPI_CONFIG),
+    ("Parameter", _DEFERRED_OPENAPI_CONFIG),
+    ("Reference", _DEFERRED_BASE_CONFIG),
+)
+_CLEAN_EMITTER_GUARDED_MODELS: tuple[tuple[str, Any, dict[str, Any]], ...] = ()
 _DEFAULT_JSON_LOADS: Any = json.loads
 _DEFAULT_GET_DEFINITIONS: Any = get_definitions
 _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD: Any = get_schema_from_model_field
@@ -163,6 +222,103 @@ _PATH_ITEM_OPERATION_KEYS: tuple[str, ...] = (
     "patch",
     "trace",
 )
+_PATH_ITEM_OPERATION_KEY_SET: frozenset[str] = frozenset(_PATH_ITEM_OPERATION_KEYS)
+_OPERATION_CLEAN_KEYS: frozenset[str] = frozenset(
+    {
+        "tags",
+        "summary",
+        "description",
+        "operationId",
+        "requestBody",
+        "responses",
+        "deprecated",
+    }
+)
+_REQUEST_BODY_CLEAN_KEYS: frozenset[str] = frozenset(
+    {"description", "content", "required"}
+)
+_RESPONSE_CLEAN_KEYS: frozenset[str] = frozenset({"description", "content"})
+_MEDIA_TYPE_CLEAN_KEYS: frozenset[str] = frozenset({"schema", "example"})
+_DISCRIMINATOR_CLEAN_KEYS: frozenset[str] = frozenset({"propertyName", "mapping"})
+_EXACT_JSON_SCALARS_NO_NULL: frozenset[type[Any]] = frozenset({str, int, bool})
+_SCHEMA_TYPE_VALUES: frozenset[str] = frozenset(
+    {"array", "boolean", "integer", "null", "number", "object", "string"}
+)
+_SK_STR = 0
+_SK_BOOL = 1
+_SK_NONNEG_INT = 2
+_SK_FLOAT = 3
+_SK_POS_FLOAT = 4
+_SK_TYPE = 5
+_SK_STR_LIST = 6
+_SK_SCHEMA_OR_BOOL = 7
+_SK_SCHEMA_OR_BOOL_LIST = 8
+_SK_SCHEMA_OR_BOOL_DICT = 9
+_SK_JSON_ANY = 10
+_SK_JSON_LIST = 11
+_SK_DISCRIMINATOR = 12
+# Exact field declaration order & kinds matching fastapi.openapi.models.Schema.
+# dependentRequired, xml, and externalDocs are intentionally omitted to bail to Pydantic.
+_SCHEMA_FIELD_SPECS: dict[str, tuple[int, int]] = {
+    "$schema": (0, _SK_STR),
+    "$vocabulary": (1, _SK_STR),
+    "$id": (2, _SK_STR),
+    "$anchor": (3, _SK_STR),
+    "$dynamicAnchor": (4, _SK_STR),
+    "$ref": (5, _SK_STR),
+    "$dynamicRef": (6, _SK_STR),
+    "$defs": (7, _SK_SCHEMA_OR_BOOL_DICT),
+    "$comment": (8, _SK_STR),
+    "allOf": (9, _SK_SCHEMA_OR_BOOL_LIST),
+    "anyOf": (10, _SK_SCHEMA_OR_BOOL_LIST),
+    "oneOf": (11, _SK_SCHEMA_OR_BOOL_LIST),
+    "not": (12, _SK_SCHEMA_OR_BOOL),
+    "if": (13, _SK_SCHEMA_OR_BOOL),
+    "then": (14, _SK_SCHEMA_OR_BOOL),
+    "else": (15, _SK_SCHEMA_OR_BOOL),
+    "dependentSchemas": (16, _SK_SCHEMA_OR_BOOL_DICT),
+    "prefixItems": (17, _SK_SCHEMA_OR_BOOL_LIST),
+    "items": (18, _SK_SCHEMA_OR_BOOL),
+    "contains": (19, _SK_SCHEMA_OR_BOOL),
+    "properties": (20, _SK_SCHEMA_OR_BOOL_DICT),
+    "patternProperties": (21, _SK_SCHEMA_OR_BOOL_DICT),
+    "additionalProperties": (22, _SK_SCHEMA_OR_BOOL),
+    "propertyNames": (23, _SK_SCHEMA_OR_BOOL),
+    "unevaluatedItems": (24, _SK_SCHEMA_OR_BOOL),
+    "unevaluatedProperties": (25, _SK_SCHEMA_OR_BOOL),
+    "type": (26, _SK_TYPE),
+    "enum": (27, _SK_JSON_LIST),
+    "const": (28, _SK_JSON_ANY),
+    "multipleOf": (29, _SK_POS_FLOAT),
+    "maximum": (30, _SK_FLOAT),
+    "exclusiveMaximum": (31, _SK_FLOAT),
+    "minimum": (32, _SK_FLOAT),
+    "exclusiveMinimum": (33, _SK_FLOAT),
+    "maxLength": (34, _SK_NONNEG_INT),
+    "minLength": (35, _SK_NONNEG_INT),
+    "pattern": (36, _SK_STR),
+    "maxItems": (37, _SK_NONNEG_INT),
+    "minItems": (38, _SK_NONNEG_INT),
+    "uniqueItems": (39, _SK_BOOL),
+    "maxContains": (40, _SK_NONNEG_INT),
+    "minContains": (41, _SK_NONNEG_INT),
+    "maxProperties": (42, _SK_NONNEG_INT),
+    "minProperties": (43, _SK_NONNEG_INT),
+    "required": (44, _SK_STR_LIST),
+    "format": (46, _SK_STR),
+    "contentEncoding": (47, _SK_STR),
+    "contentMediaType": (48, _SK_STR),
+    "contentSchema": (49, _SK_SCHEMA_OR_BOOL),
+    "title": (50, _SK_STR),
+    "description": (51, _SK_STR),
+    "default": (52, _SK_JSON_ANY),
+    "deprecated": (53, _SK_BOOL),
+    "readOnly": (54, _SK_BOOL),
+    "writeOnly": (55, _SK_BOOL),
+    "examples": (56, _SK_JSON_LIST),
+    "discriminator": (57, _SK_DISCRIMINATOR),
+    "example": (60, _SK_JSON_ANY),
+}
 _STANDARD_HTTP_METHOD_LOWER: dict[str, str] = {
     "GET": "get",
     "POST": "post",
@@ -176,6 +332,206 @@ _STANDARD_HTTP_METHOD_LOWER: dict[str, str] = {
 _VERIFIED_PARAM_PATH_SKIP: tuple[Any, bool] = (None, False)
 
 
+def _is_authentic_openapi_models_module(mod: Any) -> bool:
+    if not isinstance(mod, types.ModuleType):
+        return False
+    if sys.modules.get("fastapi.openapi.models") is not mod:
+        return False
+    mod_file = getattr(mod, "__file__", None)
+    if type(mod_file) is not str or not mod_file:
+        return False
+    if _EXPECTED_OPENAPI_MODELS_FILE is not None:
+        norm_mod = os.path.normcase(os.path.abspath(mod_file))
+        if norm_mod != _EXPECTED_OPENAPI_MODELS_FILE and norm_mod != (
+            _EXPECTED_OPENAPI_MODELS_FILE + "c"
+        ):
+            return False
+    return True
+
+
+def _ensure_openapi_models_loaded() -> Any:
+    global _OPENAPI_MODELS_MODULE
+    global _DEFAULT_OPENAPI_MODEL
+    global _DEFAULT_REFERENCE_MODEL
+    global _PATH_ITEM_GUARDED_MODELS
+    global _CLEAN_EMITTER_GUARDED_MODELS
+    mod = _OPENAPI_MODELS_MODULE
+    if mod is not None:
+        return mod
+    with _OPENAPI_MODELS_LOCK:
+        mod = _OPENAPI_MODELS_MODULE
+        if mod is not None:
+            return mod
+        from fastapi.openapi import models as _oai_models
+
+        if not _is_authentic_openapi_models_module(_oai_models):
+            return _oai_models
+        guarded: list[tuple[str, Any, dict[str, Any]]] = []
+        cls_map: dict[str, Any] = {}
+        for cls_name, expected_cfg in _CLEAN_EMITTER_GUARDED_SPEC:
+            cls_obj = getattr(_oai_models, cls_name, None)
+            if (
+                type(cls_obj) is not _BASE_MODEL_META
+                or getattr(cls_obj, "__module__", None) != "fastapi.openapi.models"
+                or getattr(cls_obj, "__qualname__", None) != cls_name
+            ):
+                return _oai_models
+            cls_map[cls_name] = cls_obj
+            guarded.append((cls_name, cls_obj, expected_cfg))
+        _DEFAULT_OPENAPI_MODEL = cls_map["OpenAPI"]
+        _DEFAULT_REFERENCE_MODEL = cls_map["Reference"]
+        _PATH_ITEM_GUARDED_MODELS = (
+            cls_map["OpenAPI"],
+            cls_map["PathItem"],
+            cls_map["Operation"],
+            cls_map["Parameter"],
+            cls_map["Reference"],
+        )
+        _CLEAN_EMITTER_GUARDED_MODELS = tuple(guarded)
+        _OPENAPI_MODELS_MODULE = _oai_models
+        return _oai_models
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_OPENAPI_MODEL_NAME_SET:
+        mod = _ensure_openapi_models_loaded()
+        live_mod = sys.modules.get("fastapi.openapi.models", _UNSET_GLOBAL)
+        target_mod = live_mod if isinstance(live_mod, types.ModuleType) else mod
+        val = getattr(target_mod, name)
+        if (
+            _OPENAPI_MODELS_MODULE is not None
+            and target_mod is _OPENAPI_MODELS_MODULE
+            and type(val) is _BASE_MODEL_META
+            and getattr(val, "__module__", None) == "fastapi.openapi.models"
+            and getattr(val, "__qualname__", None) == name
+        ):
+            return globals().setdefault(name, val)
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_OPENAPI_MODEL_NAME_SET)
+
+
+def _get_openapi_model_cls() -> Any:
+    oai_cls = globals().get("OpenAPI", _UNSET_GLOBAL)
+    if oai_cls is not _UNSET_GLOBAL:
+        return oai_cls
+    return __getattr__("OpenAPI")
+
+
+def _is_unpatched_pydantic_base_method(fn: Any, expected_qualname: str) -> bool:
+    return (
+        type(fn) is types.FunctionType
+        and fn.__module__ == "pydantic.main"
+        and fn.__qualname__ == expected_qualname
+        and not hasattr(fn, "__wrapped__")
+        and (
+            _PYDANTIC_MAIN_FILE is None
+            or fn.__code__.co_filename == _PYDANTIC_MAIN_FILE
+        )
+    )
+
+
+def _has_unpatched_base_model_dump() -> bool:
+    dump_fn = BaseModel.model_dump
+    return dump_fn is _DEFAULT_BASE_MODEL_DUMP and _is_unpatched_pydantic_base_method(
+        dump_fn, "BaseModel.model_dump"
+    )
+
+
+def _has_unpatched_jsonable_encoder() -> bool:
+    enc = jsonable_encoder
+    return (
+        enc is _DEFAULT_JSONABLE_ENCODER
+        and type(enc) is types.FunctionType
+        and enc.__module__ == "fastapi.encoders"
+        and enc.__qualname__ == "jsonable_encoder"
+        and not hasattr(enc, "__wrapped__")
+        and (
+            _FASTAPI_ENCODERS_FILE is None
+            or enc.__code__.co_filename == _FASTAPI_ENCODERS_FILE
+        )
+    )
+
+
+def _has_no_pydantic_decorators(model_cls: Any) -> bool:
+    decs = getattr(model_cls, "__pydantic_decorators__", None)
+    if decs is None:
+        return True
+    return not (
+        decs.model_validators
+        or decs.field_validators
+        or decs.root_validators
+        or decs.field_serializers
+        or decs.model_serializers
+        or decs.computed_fields
+    )
+
+
+def _has_unpatched_base_model_core() -> bool:
+    init_fn = BaseModel.__init__
+    post_init_fn = BaseModel.model_post_init
+    pydantic_pkg = sys.modules.get("pydantic")
+    return (
+        BaseModel is getattr(_pydantic_main, "BaseModel", None)
+        and getattr(pydantic_pkg, "BaseModel", None) is BaseModel
+        and BaseModel.__module__ == "pydantic.main"
+        and BaseModel.__qualname__ == "BaseModel"
+        and BaseModel.__new__ is object.__new__
+        and init_fn is _DEFAULT_BASE_MODEL_INIT
+        and _is_unpatched_pydantic_base_method(init_fn, "BaseModel.__init__")
+        and post_init_fn is _DEFAULT_BASE_MODEL_POST_INIT
+        and _is_unpatched_pydantic_base_method(
+            post_init_fn, "BaseModel.model_post_init"
+        )
+        and _has_unpatched_base_model_dump()
+        and type(BaseModel.model_config) is dict
+        and not BaseModel.model_config
+        and getattr(BaseModel, "__pydantic_post_init__", None) is None
+        and _has_no_pydantic_decorators(BaseModel)
+    )
+
+
+def _has_active_pydantic_plugin() -> bool:
+    loader = sys.modules.get("pydantic.plugin._loader", _UNSET_GLOBAL)
+    if loader is None:
+        return True
+    if loader is _UNSET_GLOBAL:
+        try:
+            from pydantic.plugin import _loader as loader
+        except Exception:
+            return True
+    plugins_fn = getattr(loader, "get_plugins", None)
+    if not callable(plugins_fn):
+        return True
+    try:
+        plugins = plugins_fn()
+    except Exception:
+        return True
+    for plugin in plugins:
+        p_cls = type(plugin)
+        if (
+            p_cls.__module__ == "logfire.integrations.pydantic"
+            and p_cls.__name__ == "LogfirePydanticPlugin"
+        ):
+            lf_mod = sys.modules.get("logfire.integrations.pydantic")
+            get_cfg = (
+                getattr(lf_mod, "get_pydantic_plugin_config", None)
+                if lf_mod is not None
+                else None
+            )
+            if callable(get_cfg):
+                try:
+                    if getattr(get_cfg(), "record", None) == "off":
+                        continue
+                except Exception:
+                    return True
+        return True
+    return False
+
+
 def _is_unhooked_schema_validator(validator: Any) -> bool:
     if type(validator) is _DEFAULT_OPENAPI_VALIDATOR_TYPE:
         return True
@@ -186,18 +542,641 @@ def _is_unhooked_schema_validator(validator: Any) -> bool:
     return False
 
 
-def _can_skip_param_path_item_validation() -> bool:
-    global _VERIFIED_PARAM_PATH_SKIP
+def _is_unhooked_mock_val_ser(obj: Any, expected_type: Any) -> bool:
+    mock_cls = _DEFAULT_MOCK_VAL_SER_TYPE
     if (
-        OpenAPI is not _DEFAULT_OPENAPI_MODEL
-        or OpenAPI.__init__ is not _DEFAULT_OPENAPI_INIT
-        or BaseModel.__init__ is not _DEFAULT_BASE_MODEL_INIT
-        or OpenAPI.__new__ is not object.__new__
-        or OpenAPI.model_post_init is not _DEFAULT_OPENAPI_MODEL_POST_INIT
-        or BaseModel.model_post_init is not _DEFAULT_BASE_MODEL_POST_INIT
+        mock_cls is None
+        or type(obj) is not mock_cls
+        or getattr(mock_cls, "__getattr__", None) is not _DEFAULT_MOCK_VAL_SER_GETATTR
+        or obj._val_or_ser is not expected_type
     ):
         return False
-    oai_cfg = OpenAPI.model_config
+    attempt_rebuild = obj._attempt_rebuild
+    return attempt_rebuild is None or (
+        type(attempt_rebuild) is types.FunctionType
+        and attempt_rebuild.__module__.startswith("pydantic._internal.")
+        and not hasattr(attempt_rebuild, "__wrapped__")
+    )
+
+
+def _is_unpatched_model_cls(
+    cls: Any,
+    expected_module: str,
+    expected_qualname: str,
+    expected_cfg: dict[str, Any],
+) -> bool:
+    if (
+        type(cls) is not _BASE_MODEL_META
+        or cls.__module__ != expected_module
+        or cls.__qualname__ != expected_qualname
+        or cls.__new__ is not object.__new__
+        or cls.__init__ is not BaseModel.__init__
+        or cls.model_post_init is not BaseModel.model_post_init
+        or cls.model_dump is not BaseModel.model_dump
+        or getattr(cls, "__pydantic_post_init__", None) is not None
+        or type(cls.model_config) is not dict
+        or cls.model_config != expected_cfg
+        or not _has_no_pydantic_decorators(cls)
+    ):
+        return False
+    val = getattr(cls, "__pydantic_validator__", None)
+    ser = getattr(cls, "__pydantic_serializer__", None)
+    if getattr(cls, "__pydantic_complete__", False):
+        if type(val) is _DEFAULT_MOCK_VAL_SER_TYPE or not _is_unhooked_schema_validator(
+            val
+        ):
+            return False
+        if type(ser) is not _DEFAULT_OPENAPI_SERIALIZER_TYPE:
+            return False
+    else:
+        if type(val) is _DEFAULT_MOCK_VAL_SER_TYPE:
+            if not _is_unhooked_mock_val_ser(val, _DEFAULT_OPENAPI_VALIDATOR_TYPE):
+                return False
+        elif not _is_unhooked_schema_validator(val):
+            return False
+        if type(ser) is _DEFAULT_MOCK_VAL_SER_TYPE:
+            if not _is_unhooked_mock_val_ser(ser, _DEFAULT_OPENAPI_SERIALIZER_TYPE):
+                return False
+        elif type(ser) is not _DEFAULT_OPENAPI_SERIALIZER_TYPE:
+            return False
+    return True
+
+
+def _can_use_clean_openapi_emitter() -> bool:
+    if not _has_unpatched_jsonable_encoder() or not _has_unpatched_base_model_core():
+        return False
+    if _has_active_pydantic_plugin():
+        return False
+    sec_mod = sys.modules.get("fastapi.openapi._security_models", _UNSET_GLOBAL)
+    if sec_mod is not _UNSET_GLOBAL:
+        if not isinstance(sec_mod, types.ModuleType):
+            return False
+        bmwc = getattr(sec_mod, "BaseModelWithConfig", None)
+        if not _is_unpatched_model_cls(
+            bmwc,
+            "fastapi.openapi._security_models",
+            "BaseModelWithConfig",
+            _BASE_MODEL_WITH_CONFIG_CFG,
+        ):
+            return False
+    g = globals()
+    any_lazy_global = False
+    for lazy_name in _LAZY_OPENAPI_MODEL_NAMES:
+        if lazy_name in g:
+            any_lazy_global = True
+            gv = g[lazy_name]
+            if (
+                type(gv) is not _BASE_MODEL_META
+                or getattr(gv, "__module__", None) != "fastapi.openapi.models"
+                or getattr(gv, "__qualname__", None) != lazy_name
+            ):
+                return False
+    mod_in_sys = sys.modules.get("fastapi.openapi.models", _UNSET_GLOBAL)
+    if mod_in_sys is _UNSET_GLOBAL and not any_lazy_global:
+        return True
+    if mod_in_sys is not _UNSET_GLOBAL and not isinstance(mod_in_sys, types.ModuleType):
+        return False
+    mod = _ensure_openapi_models_loaded()
+    if (
+        _OPENAPI_MODELS_MODULE is None
+        or mod is not _OPENAPI_MODELS_MODULE
+        or sys.modules.get("fastapi.openapi.models") is not mod
+    ):
+        return False
+    for cls_name, cls_obj, expected_cfg in _CLEAN_EMITTER_GUARDED_MODELS:
+        if getattr(mod, cls_name, None) is not cls_obj:
+            return False
+        if cls_name in _LAZY_OPENAPI_MODEL_NAME_SET and cls_name in g:
+            if g[cls_name] is not cls_obj:
+                return False
+        if not _is_unpatched_model_cls(
+            cls_obj, "fastapi.openapi.models", cls_name, expected_cfg
+        ):
+            return False
+    return True
+
+
+def _copy_clean_json_no_null(val: Any, depth: int) -> Any:
+    if depth >= _CLEAN_EMIT_MAX_DEPTH:
+        return _CLEAN_EMIT_BAIL
+    t = type(val)
+    if t in _EXACT_JSON_SCALARS_NO_NULL:
+        return val
+    if t is float:
+        return val if math.isfinite(val) else _CLEAN_EMIT_BAIL
+    if t is list:
+        if not val:
+            return []
+        next_depth = depth + 1
+        out_list: list[Any] = []
+        scalars = _EXACT_JSON_SCALARS_NO_NULL
+        bail = _CLEAN_EMIT_BAIL
+        for item in val:
+            it = type(item)
+            if it in scalars:
+                out_list.append(item)
+            elif it is float:
+                if not math.isfinite(item):
+                    return bail
+                out_list.append(item)
+            else:
+                copied = _copy_clean_json_no_null(item, next_depth)
+                if copied is bail:
+                    return bail
+                out_list.append(copied)
+        return out_list
+    if t is dict:
+        if not val:
+            return {}
+        next_depth = depth + 1
+        out_dict: dict[str, Any] = {}
+        scalars = _EXACT_JSON_SCALARS_NO_NULL
+        bail = _CLEAN_EMIT_BAIL
+        for k, v in val.items():
+            if type(k) is not str or (k and k[0] == "_" and k.startswith("_sa")):
+                return bail
+            vt = type(v)
+            if vt in scalars:
+                out_dict[k] = v
+            elif vt is float:
+                if not math.isfinite(v):
+                    return bail
+                out_dict[k] = v
+            else:
+                copied = _copy_clean_json_no_null(v, next_depth)
+                if copied is bail:
+                    return bail
+                out_dict[k] = copied
+        return out_dict
+    return _CLEAN_EMIT_BAIL
+
+
+def _try_normalize_clean_discriminator(raw: Any) -> Any:
+    if type(raw) is not dict or "propertyName" not in raw:
+        return _CLEAN_EMIT_BAIL
+    for k in raw:
+        if type(k) is not str or k not in _DISCRIMINATOR_CLEAN_KEYS:
+            return _CLEAN_EMIT_BAIL
+    prop_name = raw["propertyName"]
+    if type(prop_name) is not str:
+        return _CLEAN_EMIT_BAIL
+    out: dict[str, Any] = {"propertyName": prop_name}
+    if "mapping" in raw:
+        mapping = raw["mapping"]
+        if mapping is not None:
+            if type(mapping) is not dict:
+                return _CLEAN_EMIT_BAIL
+            clean_mapping: dict[str, str] = {}
+            for mk, mv in mapping.items():
+                if (
+                    type(mk) is not str
+                    or (mk and mk[0] == "_" and mk.startswith("_sa"))
+                    or type(mv) is not str
+                ):
+                    return _CLEAN_EMIT_BAIL
+                clean_mapping[mk] = mv
+            out["mapping"] = clean_mapping
+    return out
+
+
+def _try_normalize_clean_schema(raw: Any, depth: int) -> Any:
+    if depth >= _CLEAN_EMIT_MAX_DEPTH or type(raw) is not dict:
+        return _CLEAN_EMIT_BAIL
+    if not raw:
+        return {}
+    specs = _SCHEMA_FIELD_SPECS
+    bail = _CLEAN_EMIT_BAIL
+    next_depth = depth + 1
+    items: list[tuple[int, str, Any]] = []
+    prev_rank = -1
+    in_order = True
+    for k, v in raw.items():
+        if type(k) is not str:
+            return bail
+        spec = specs.get(k)
+        if spec is None:
+            return bail
+        if v is None:
+            continue
+        rank, kind = spec
+        nv: Any
+        if kind == _SK_STR:
+            if type(v) is not str:
+                return bail
+            nv = v
+        elif kind == _SK_BOOL:
+            if type(v) is not bool:
+                return bail
+            nv = v
+        elif kind == _SK_NONNEG_INT:
+            if type(v) is not int or v < 0:
+                return bail
+            nv = v
+        elif kind == _SK_FLOAT or kind == _SK_POS_FLOAT:
+            vt = type(v)
+            if vt is float:
+                if not math.isfinite(v):
+                    return bail
+                nv = v
+            elif vt is int:
+                try:
+                    fv = float(v)
+                except OverflowError:
+                    return bail
+                if not math.isfinite(fv):
+                    return bail
+                nv = fv
+            else:
+                return bail
+            if kind == _SK_POS_FLOAT and not (nv > 0.0):
+                return bail
+        elif kind == _SK_TYPE:
+            vt = type(v)
+            if vt is str:
+                if v not in _SCHEMA_TYPE_VALUES:
+                    return bail
+                nv = v
+            elif vt is list:
+                clean_types: list[str] = []
+                for elem in v:
+                    if type(elem) is not str or elem not in _SCHEMA_TYPE_VALUES:
+                        return bail
+                    clean_types.append(elem)
+                nv = clean_types
+            else:
+                return bail
+        elif kind == _SK_STR_LIST:
+            if type(v) is not list:
+                return bail
+            clean_strs: list[str] = []
+            for elem in v:
+                if type(elem) is not str:
+                    return bail
+                clean_strs.append(elem)
+            nv = clean_strs
+        elif kind == _SK_SCHEMA_OR_BOOL:
+            vt = type(v)
+            if vt is bool:
+                nv = v
+            elif vt is dict:
+                nv = _try_normalize_clean_schema(v, next_depth)
+                if nv is bail:
+                    return bail
+            else:
+                return bail
+        elif kind == _SK_SCHEMA_OR_BOOL_LIST:
+            if type(v) is not list:
+                return bail
+            clean_sub_list: list[Any] = []
+            for elem in v:
+                et = type(elem)
+                if et is bool:
+                    clean_sub_list.append(elem)
+                elif et is dict:
+                    ne = _try_normalize_clean_schema(elem, next_depth)
+                    if ne is bail:
+                        return bail
+                    clean_sub_list.append(ne)
+                else:
+                    return bail
+            nv = clean_sub_list
+        elif kind == _SK_SCHEMA_OR_BOOL_DICT:
+            if type(v) is not dict:
+                return bail
+            clean_sub_dict: dict[str, Any] = {}
+            for dk, dv in v.items():
+                if type(dk) is not str or (
+                    dk and dk[0] == "_" and dk.startswith("_sa")
+                ):
+                    return bail
+                dvt = type(dv)
+                if dvt is bool:
+                    clean_sub_dict[dk] = dv
+                elif dvt is dict:
+                    ndv = _try_normalize_clean_schema(dv, next_depth)
+                    if ndv is bail:
+                        return bail
+                    clean_sub_dict[dk] = ndv
+                else:
+                    return bail
+            nv = clean_sub_dict
+        elif kind == _SK_JSON_ANY:
+            nv = _copy_clean_json_no_null(v, next_depth)
+            if nv is bail:
+                return bail
+        elif kind == _SK_JSON_LIST:
+            if type(v) is not list:
+                return bail
+            nv = _copy_clean_json_no_null(v, next_depth)
+            if nv is bail:
+                return bail
+        else:
+            nv = _try_normalize_clean_discriminator(v)
+            if nv is bail:
+                return bail
+        if rank < prev_rank:
+            in_order = False
+        prev_rank = rank
+        items.append((rank, k, nv))
+    if not in_order:
+        items.sort()
+    return {k: nv for _, k, nv in items}
+
+
+def _try_normalize_clean_media_type(raw: Any, depth: int) -> Any:
+    if type(raw) is not dict:
+        return _CLEAN_EMIT_BAIL
+    for k in raw:
+        if type(k) is not str or k not in _MEDIA_TYPE_CLEAN_KEYS:
+            return _CLEAN_EMIT_BAIL
+    out: dict[str, Any] = {}
+    if "schema" in raw:
+        schema_val = raw["schema"]
+        if schema_val is not None:
+            norm_schema = _try_normalize_clean_schema(schema_val, depth + 1)
+            if norm_schema is _CLEAN_EMIT_BAIL:
+                return _CLEAN_EMIT_BAIL
+            out["schema"] = norm_schema
+    if "example" in raw:
+        ex_val = raw["example"]
+        if ex_val is not None:
+            norm_ex = _copy_clean_json_no_null(ex_val, depth + 1)
+            if norm_ex is _CLEAN_EMIT_BAIL:
+                return _CLEAN_EMIT_BAIL
+            out["example"] = norm_ex
+    return out
+
+
+def _try_normalize_clean_content_map(raw: Any, depth: int) -> Any:
+    if type(raw) is not dict:
+        return _CLEAN_EMIT_BAIL
+    out: dict[str, Any] = {}
+    for mk, mv in raw.items():
+        if type(mk) is not str or (mk and mk[0] == "_" and mk.startswith("_sa")):
+            return _CLEAN_EMIT_BAIL
+        norm_mv = _try_normalize_clean_media_type(mv, depth + 1)
+        if norm_mv is _CLEAN_EMIT_BAIL:
+            return _CLEAN_EMIT_BAIL
+        out[mk] = norm_mv
+    return out
+
+
+def _try_normalize_clean_request_body(raw: Any, depth: int) -> Any:
+    if type(raw) is not dict or "content" not in raw:
+        return _CLEAN_EMIT_BAIL
+    for k in raw:
+        if type(k) is not str or k not in _REQUEST_BODY_CLEAN_KEYS:
+            return _CLEAN_EMIT_BAIL
+    out: dict[str, Any] = {}
+    if "description" in raw:
+        desc = raw["description"]
+        if desc is not None:
+            if type(desc) is not str:
+                return _CLEAN_EMIT_BAIL
+            out["description"] = desc
+    norm_content = _try_normalize_clean_content_map(raw["content"], depth + 1)
+    if norm_content is _CLEAN_EMIT_BAIL:
+        return _CLEAN_EMIT_BAIL
+    out["content"] = norm_content
+    if "required" in raw:
+        req = raw["required"]
+        if req is not None:
+            if type(req) is not bool:
+                return _CLEAN_EMIT_BAIL
+            out["required"] = req
+    return out
+
+
+def _try_normalize_clean_response(raw: Any, depth: int) -> Any:
+    if type(raw) is not dict or "description" not in raw:
+        return _CLEAN_EMIT_BAIL
+    for k in raw:
+        if type(k) is not str or k not in _RESPONSE_CLEAN_KEYS:
+            return _CLEAN_EMIT_BAIL
+    desc = raw["description"]
+    if type(desc) is not str:
+        return _CLEAN_EMIT_BAIL
+    out: dict[str, Any] = {"description": desc}
+    if "content" in raw:
+        content = raw["content"]
+        if content is not None:
+            norm_content = _try_normalize_clean_content_map(content, depth + 1)
+            if norm_content is _CLEAN_EMIT_BAIL:
+                return _CLEAN_EMIT_BAIL
+            out["content"] = norm_content
+    return out
+
+
+def _try_normalize_clean_operation(raw: Any, depth: int) -> Any:
+    if type(raw) is not dict:
+        return _CLEAN_EMIT_BAIL
+    for k in raw:
+        if type(k) is not str or k not in _OPERATION_CLEAN_KEYS:
+            return _CLEAN_EMIT_BAIL
+    out: dict[str, Any] = {}
+    if "tags" in raw:
+        tags = raw["tags"]
+        if tags is not None:
+            if type(tags) is not list:
+                return _CLEAN_EMIT_BAIL
+            clean_tags: list[str] = []
+            for t in tags:
+                if type(t) is not str:
+                    return _CLEAN_EMIT_BAIL
+                clean_tags.append(t)
+            out["tags"] = clean_tags
+    if "summary" in raw:
+        summary = raw["summary"]
+        if summary is not None:
+            if type(summary) is not str:
+                return _CLEAN_EMIT_BAIL
+            out["summary"] = summary
+    if "description" in raw:
+        desc = raw["description"]
+        if desc is not None:
+            if type(desc) is not str:
+                return _CLEAN_EMIT_BAIL
+            out["description"] = desc
+    if "operationId" in raw:
+        op_id = raw["operationId"]
+        if op_id is not None:
+            if type(op_id) is not str:
+                return _CLEAN_EMIT_BAIL
+            out["operationId"] = op_id
+    if "requestBody" in raw:
+        req_body = raw["requestBody"]
+        if req_body is not None:
+            norm_rb = _try_normalize_clean_request_body(req_body, depth + 1)
+            if norm_rb is _CLEAN_EMIT_BAIL:
+                return _CLEAN_EMIT_BAIL
+            out["requestBody"] = norm_rb
+    if "responses" in raw:
+        responses = raw["responses"]
+        if responses is not None:
+            if type(responses) is not dict:
+                return _CLEAN_EMIT_BAIL
+            clean_resps: dict[str, Any] = {}
+            for sc, rv in responses.items():
+                if type(sc) is not str or (
+                    sc and sc[0] == "_" and sc.startswith("_sa")
+                ):
+                    return _CLEAN_EMIT_BAIL
+                norm_rv = _try_normalize_clean_response(rv, depth + 1)
+                if norm_rv is _CLEAN_EMIT_BAIL:
+                    return _CLEAN_EMIT_BAIL
+                clean_resps[sc] = norm_rv
+            out["responses"] = clean_resps
+    if "deprecated" in raw:
+        dep = raw["deprecated"]
+        if dep is not None:
+            if type(dep) is not bool:
+                return _CLEAN_EMIT_BAIL
+            out["deprecated"] = dep
+    return out
+
+
+def _try_normalize_clean_path_item(raw: Any) -> Any:
+    if type(raw) is not dict:
+        return _CLEAN_EMIT_BAIL
+    for k in raw:
+        if type(k) is not str or k not in _PATH_ITEM_OPERATION_KEY_SET:
+            return _CLEAN_EMIT_BAIL
+    out: dict[str, Any] = {}
+    for method_key in _PATH_ITEM_OPERATION_KEYS:
+        if method_key in raw:
+            op = raw[method_key]
+            if op is None:
+                continue
+            norm_op = _try_normalize_clean_operation(op, 1)
+            if norm_op is _CLEAN_EMIT_BAIL:
+                return _CLEAN_EMIT_BAIL
+            out[method_key] = norm_op
+    return out
+
+
+def _try_emit_clean_openapi(
+    *,
+    openapi_version: str,
+    title: str,
+    version: str,
+    summary: str | None,
+    description: str | None,
+    terms_of_service: str | None,
+    contact: dict[str, str | Any] | None,
+    license_info: dict[str, str | Any] | None,
+    servers: list[dict[str, str | Any]] | None,
+    paths: dict[str, dict[str, Any]],
+    webhook_paths: dict[str, dict[str, Any]],
+    components: dict[str, dict[str, Any]],
+    tags: list[dict[str, Any]] | None,
+    external_docs: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if (
+        type(openapi_version) is not str
+        or type(title) is not str
+        or type(version) is not str
+        or (summary is not None and type(summary) is not str)
+        or (description is not None and type(description) is not str)
+        or (terms_of_service is not None and type(terms_of_service) is not str)
+        or contact
+        or license_info
+        or servers
+        or webhook_paths
+        or tags
+        or external_docs
+    ):
+        return None
+    if components and (len(components) != 1 or "schemas" not in components):
+        return None
+    clean_info: dict[str, Any] = {"title": title}
+    if summary:
+        clean_info["summary"] = summary
+    if description:
+        clean_info["description"] = description
+    if terms_of_service:
+        clean_info["termsOfService"] = terms_of_service
+    clean_info["version"] = version
+    clean_paths: dict[str, Any] = {}
+    bail = _CLEAN_EMIT_BAIL
+    for pk, pv in paths.items():
+        if (
+            type(pk) is not str
+            or (pk and pk[0] == "_" and pk.startswith("_sa"))
+            or type(pv) is not dict
+        ):
+            return None
+        if _is_param_bearing_path_item(pv):
+            norm_pv = _copy_clean_json_no_null(pv, 0)
+        else:
+            norm_pv = _try_normalize_clean_path_item(pv)
+        if norm_pv is bail:
+            return None
+        clean_paths[pk] = norm_pv
+    if components:
+        raw_schemas = components["schemas"]
+        if type(raw_schemas) is not dict:
+            return None
+        clean_schemas: dict[str, Any] = {}
+        for sk, sv in raw_schemas.items():
+            if (
+                type(sk) is not str
+                or (sk and sk[0] == "_" and sk.startswith("_sa"))
+                or type(sv) is not dict
+            ):
+                return None
+            norm_sv = _try_normalize_clean_schema(sv, 0)
+            if norm_sv is bail:
+                return None
+            clean_schemas[sk] = norm_sv
+        return {
+            "openapi": openapi_version,
+            "info": clean_info,
+            "paths": clean_paths,
+            "components": {"schemas": clean_schemas},
+        }
+    return {
+        "openapi": openapi_version,
+        "info": clean_info,
+        "paths": clean_paths,
+    }
+
+
+def _can_skip_param_path_item_validation() -> bool:
+    global _VERIFIED_PARAM_PATH_SKIP
+    if not _has_unpatched_base_model_core():
+        return False
+    g_oai = globals().get("OpenAPI", _UNSET_GLOBAL)
+    if g_oai is not _UNSET_GLOBAL and (
+        _DEFAULT_OPENAPI_MODEL is None or g_oai is not _DEFAULT_OPENAPI_MODEL
+    ):
+        return False
+    mod_in_sys = sys.modules.get("fastapi.openapi.models", _UNSET_GLOBAL)
+    if mod_in_sys is not _UNSET_GLOBAL and not isinstance(mod_in_sys, types.ModuleType):
+        return False
+    mod = _ensure_openapi_models_loaded()
+    default_oai = _DEFAULT_OPENAPI_MODEL
+    ref_cls = _DEFAULT_REFERENCE_MODEL
+    live_oai: Any = getattr(mod, "OpenAPI", _UNSET_GLOBAL)
+    if (
+        _OPENAPI_MODELS_MODULE is None
+        or mod is not _OPENAPI_MODELS_MODULE
+        or sys.modules.get("fastapi.openapi.models") is not mod
+        or default_oai is None
+        or ref_cls is None
+        or live_oai is not default_oai
+    ):
+        return False
+    oai_cls: Any = _get_openapi_model_cls()
+    if (
+        oai_cls is not default_oai
+        or oai_cls.__module__ != "fastapi.openapi.models"
+        or oai_cls.__qualname__ != "OpenAPI"
+        or oai_cls.__init__ is not BaseModel.__init__
+        or oai_cls.__new__ is not object.__new__
+        or oai_cls.model_post_init is not BaseModel.model_post_init
+    ):
+        return False
+    oai_cfg = oai_cls.model_config
     if (
         oai_cfg.get("strict")
         or oai_cfg.get("str_strip_whitespace")
@@ -207,12 +1186,12 @@ def _can_skip_param_path_item_validation() -> bool:
         or oai_cfg.get("str_max_length") is not None
     ):
         return False
-    ref_cfg = Reference.model_config
+    ref_cfg = ref_cls.model_config
     if ref_cfg.get("validate_by_name") or ref_cfg.get("populate_by_name"):
         return False
     for model_cls in _PATH_ITEM_GUARDED_MODELS:
         if (
-            model_cls.model_post_init is not _DEFAULT_BASE_MODEL_POST_INIT
+            model_cls.model_post_init is not BaseModel.model_post_init
             or getattr(model_cls, "__pydantic_post_init__", None) is not None
         ):
             return False
@@ -221,9 +1200,15 @@ def _can_skip_param_path_item_validation() -> bool:
             decs.model_validators or decs.field_validators or decs.root_validators
         ):
             return False
-    if not OpenAPI.__pydantic_complete__:
-        OpenAPI.model_rebuild()
-    validator = OpenAPI.__pydantic_validator__
+    if not oai_cls.__pydantic_complete__:
+        cur_val = getattr(oai_cls, "__pydantic_validator__", None)
+        if type(cur_val) is _DEFAULT_MOCK_VAL_SER_TYPE:
+            if not _is_unhooked_mock_val_ser(cur_val, _DEFAULT_OPENAPI_VALIDATOR_TYPE):
+                return False
+        elif not _is_unhooked_schema_validator(cur_val):
+            return False
+        oai_cls.model_rebuild()
+    validator = oai_cls.__pydantic_validator__
     if not _is_unhooked_schema_validator(validator):
         return False
     cached_validator, cached_ok = _VERIFIED_PARAM_PATH_SKIP
@@ -246,7 +1231,7 @@ def _can_skip_param_path_item_validation() -> bool:
             }
             for in_val in ("path", "query", "header", "cookie")
         }
-        probe_model = OpenAPI(
+        probe_model = oai_cls(
             openapi="3.1.0",
             info={"title": "", "version": ""},
             paths=probe_paths,
@@ -452,7 +1437,8 @@ def _get_first_param_alias(
         ):
             name = field.name
             return name, name.replace("_", "-") if convert_underscores else name
-        first_choice = cast(str, choices[0])
+        first_choice_raw: Any = choices[0]
+        first_choice: str = first_choice_raw
         return first_choice, first_choice
     config = field.config
     if config and config.get("validate_by_alias") is False:
@@ -708,10 +1694,10 @@ def _get_openapi_operation_parameters(
             continue
         is_header = param_in is _PARAM_IN_HEADER
         for parent in param_group:
-            parent_field_info = parent.field_info
+            parent_field_info: Any = parent.field_info
             parent_fi_type = type(parent_field_info)
             if parent_fi_type in exact_param_types:
-                if not cast(params.Param, parent_field_info).include_in_schema:
+                if not parent_field_info.include_in_schema:
                     continue
             elif not getattr(parent_field_info, "include_in_schema", True):
                 continue
@@ -750,9 +1736,7 @@ def _get_openapi_operation_parameters(
             )
             if is_header:
                 if parent_fi_type is header_type:
-                    parent_convert_underscores = cast(
-                        params.Header, parent_field_info
-                    ).convert_underscores
+                    parent_convert_underscores = parent_field_info.convert_underscores
                 else:
                     parent_convert_underscores = getattr(
                         parent_field_info, "convert_underscores", True
@@ -760,14 +1744,12 @@ def _get_openapi_operation_parameters(
             else:
                 parent_convert_underscores = False
             for param in flat_fields:
-                field_info = param.field_info
+                field_info: Any = param.field_info
                 fi_type = type(field_info)
                 is_exact_param = fi_type in exact_param_types
                 if is_header:
                     if fi_type is header_type:
-                        convert_underscores = cast(
-                            params.Header, field_info
-                        ).convert_underscores
+                        convert_underscores = field_info.convert_underscores
                     else:
                         convert_underscores = getattr(
                             field_info,
@@ -841,7 +1823,7 @@ def _get_openapi_operation_parameters(
                 ):
                     del param_schema["default"]
                 if is_exact_param:
-                    exact_fi = cast(params.Param, field_info)
+                    exact_fi = field_info
                     required = (
                         exact_fi.default is Undefined
                         and exact_fi.default_factory is None
@@ -947,7 +1929,7 @@ def get_openapi_operation_request_body(
         field_mapping=field_mapping,
         separate_input_output_schemas=separate_input_output_schemas,
     )
-    field_info = cast(Body, body_field.field_info)
+    field_info: Any = body_field.field_info
     request_media_type = field_info.media_type
     required = body_field.field_info.is_required()
     request_body_oai: dict[str, Any] = {}
@@ -1221,7 +2203,7 @@ def _get_openapi_path(
                         and _cache.plain_json_ok
                         and route.body_field is not None
                     ):
-                        bf_fi = cast(Body, route.body_field.field_info)
+                        bf_fi: Any = route.body_field.field_info
                         if type(bf_fi.media_type) is not str or (
                             (bf_fi.openapi_examples or bf_fi.example is not _Unset)
                             and not _is_plain_json_value(request_body_oai)
@@ -1553,8 +2535,12 @@ def _get_api_route_for_openapi(
 ) -> routing._APIRouteLike | None:
     if isinstance(route_context.original_route, routing.APIRoute):
         if type(route_context) is routing.RouteContext:
-            return cast(routing._APIRouteLike, route_context._effective_route)
-        return cast(routing._APIRouteLike, route_context)
+            eff_any: Any = route_context._effective_route
+            eff_route: routing._APIRouteLike = eff_any
+            return eff_route
+        ctx_any: Any = route_context
+        ctx_route: routing._APIRouteLike = ctx_any
+        return ctx_route
     return None
 
 
@@ -1577,14 +2563,15 @@ def _collect_api_routes_for_openapi(
     for route in routes:
         r_type = type(route)
         if r_type is api_route_cls:
-            ar_direct = cast(routing._APIRouteLike, route)
+            ar_direct: Any = route
             out.append(ar_direct)
             if ar_direct.openapi_extra or ar_direct.responses or ar_direct.callbacks:
                 has_extra_or_responses = True
         elif r_type is inc_router_cls:
-            for ctx in cast(routing._IncludedRouter, route).effective_route_contexts():
+            inc_direct: Any = route
+            for ctx in inc_direct.effective_route_contexts():
                 if isinstance(ctx.original_route, api_route_cls):
-                    ar_ctx = cast(routing._APIRouteLike, ctx)
+                    ar_ctx: Any = ctx
                     out.append(ar_ctx)
                     if ar_ctx.openapi_extra or ar_ctx.responses or ar_ctx.callbacks:
                         has_extra_or_responses = True
@@ -1597,12 +2584,16 @@ def _collect_api_routes_for_openapi(
         elif isinstance(route, inc_router_cls):
             for ctx in route.effective_route_contexts():
                 if isinstance(ctx.original_route, api_route_cls):
-                    ar_ctx = cast(routing._APIRouteLike, ctx)
-                    out.append(ar_ctx)
-                    if ar_ctx.openapi_extra or ar_ctx.responses or ar_ctx.callbacks:
+                    ar_inc_ctx: Any = ctx
+                    out.append(ar_inc_ctx)
+                    if (
+                        ar_inc_ctx.openapi_extra
+                        or ar_inc_ctx.responses
+                        or ar_inc_ctx.callbacks
+                    ):
                         has_extra_or_responses = True
         elif isinstance(route, api_route_cls):
-            ar_sub = cast(routing._APIRouteLike, route)
+            ar_sub: Any = route
             out.append(ar_sub)
             if ar_sub.openapi_extra or ar_sub.responses or ar_sub.callbacks:
                 has_extra_or_responses = True
@@ -1785,12 +2776,26 @@ def get_openapi(
     )
     flat_models = get_flat_models_from_fields(all_fields, known_models=set())
     model_name_map = get_model_name_map(flat_models)
-    default_oai_serialization = (
-        jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
-        and OpenAPI is _DEFAULT_OPENAPI_MODEL
-        and OpenAPI.model_dump is _DEFAULT_OPENAPI_MODEL_DUMP
-        and BaseModel.model_dump is _DEFAULT_BASE_MODEL_DUMP
+    can_clean_oai_emit = _can_use_clean_openapi_emitter()
+    g_oai_pre: Any = globals().get("OpenAPI", _UNSET_GLOBAL)
+    default_oai_pre: Any = _DEFAULT_OPENAPI_MODEL
+    live_oai_pre: Any = (
+        getattr(_OPENAPI_MODELS_MODULE, "OpenAPI", _UNSET_GLOBAL)
+        if _OPENAPI_MODELS_MODULE is not None
+        else _UNSET_GLOBAL
+    )
+    default_oai_serialization = can_clean_oai_emit or (
+        _has_unpatched_jsonable_encoder()
+        and _has_unpatched_base_model_dump()
         and json.loads is _DEFAULT_JSON_LOADS
+        and _OPENAPI_MODELS_MODULE is not None
+        and default_oai_pre is not None
+        and sys.modules.get("fastapi.openapi.models") is _OPENAPI_MODELS_MODULE
+        and live_oai_pre is default_oai_pre
+        and (g_oai_pre is _UNSET_GLOBAL or g_oai_pre is default_oai_pre)
+        and default_oai_pre.__module__ == "fastapi.openapi.models"
+        and default_oai_pre.__qualname__ == "OpenAPI"
+        and default_oai_pre.model_dump is BaseModel.model_dump
     )
     can_fast_oai_json = (
         default_oai_serialization
@@ -1879,6 +2884,25 @@ def get_openapi(
             cache.plain_json_ok = False
     if definitions:
         components["schemas"] = {k: definitions[k] for k in sorted(definitions)}
+    if can_clean_oai_emit and cache.plain_json_ok and _can_use_clean_openapi_emitter():
+        clean_openapi = _try_emit_clean_openapi(
+            openapi_version=openapi_version,
+            title=title,
+            version=version,
+            summary=summary,
+            description=description,
+            terms_of_service=terms_of_service,
+            contact=contact,
+            license_info=license_info,
+            servers=servers,
+            paths=paths,
+            webhook_paths=webhook_paths,
+            components=components,
+            tags=tags,
+            external_docs=external_docs,
+        )
+        if clean_openapi is not None:
+            return clean_openapi
     if components:
         output["components"] = components
     skipped_paths: dict[str, Any] | None = None
@@ -1906,7 +2930,8 @@ def get_openapi(
         output["tags"] = tags
     if external_docs:
         output["externalDocs"] = external_docs
-    oai_model = OpenAPI(**output)
+    oai_cls = _get_openapi_model_cls()
+    oai_model = oai_cls(**output)
     if skipped_paths is not None:
         validated_paths = oai_model.__dict__.get("paths")
         if not validated_paths:
@@ -1916,15 +2941,27 @@ def get_openapi(
                 pk: validated_paths[pk] if pk in validated_paths else pv
                 for pk, pv in skipped_paths.items()
             }
+    default_oai_post: Any = _DEFAULT_OPENAPI_MODEL
+    live_oai_post: Any = (
+        getattr(_OPENAPI_MODELS_MODULE, "OpenAPI", _UNSET_GLOBAL)
+        if _OPENAPI_MODELS_MODULE is not None
+        else _UNSET_GLOBAL
+    )
     if (
         cache.plain_json_ok
-        and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
-        and OpenAPI is _DEFAULT_OPENAPI_MODEL
-        and OpenAPI.model_dump is _DEFAULT_OPENAPI_MODEL_DUMP
-        and BaseModel.model_dump is _DEFAULT_BASE_MODEL_DUMP
+        and _has_unpatched_jsonable_encoder()
+        and _has_unpatched_base_model_dump()
+        and _OPENAPI_MODELS_MODULE is not None
+        and default_oai_post is not None
+        and sys.modules.get("fastapi.openapi.models") is _OPENAPI_MODELS_MODULE
+        and live_oai_post is default_oai_post
+        and oai_cls is default_oai_post
+        and oai_cls.__module__ == "fastapi.openapi.models"
+        and oai_cls.__qualname__ == "OpenAPI"
+        and oai_cls.model_dump is BaseModel.model_dump
         and "model_dump" not in oai_model.__dict__
         and json.loads is _DEFAULT_JSON_LOADS
-        and OpenAPI.model_config.get("ser_json_inf_nan", "null") == "null"
+        and oai_cls.model_config.get("ser_json_inf_nan", "null") == "null"
         and type(ser := oai_model.__pydantic_serializer__)
         is _DEFAULT_OPENAPI_SERIALIZER_TYPE
     ):
@@ -1943,9 +2980,11 @@ def get_openapi(
             and b'"_sa' not in raw_json
         ):
             try:
-                return cast(dict[str, Any], json.loads(raw_json))
+                loaded_schema: dict[str, Any] = json.loads(raw_json)
+                return loaded_schema
             except (ValueError, RecursionError):
                 pass
-    return cast(
-        dict[str, Any], jsonable_encoder(oai_model, by_alias=True, exclude_none=True)
+    encoded_schema: dict[str, Any] = jsonable_encoder(
+        oai_model, by_alias=True, exclude_none=True
     )
+    return encoded_schema

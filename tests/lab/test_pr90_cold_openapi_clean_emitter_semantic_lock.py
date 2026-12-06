@@ -406,3 +406,398 @@ def test_pr90_concurrency_and_dynamic_app_gc_zero_leak() -> None:
     alive_models = sum(1 for r in model_refs if r() is not None)
     assert alive_apps == 0, f"Dynamic apps leaked: {alive_apps}/20"
     assert alive_models == 0, f"Dynamic models leaked: {alive_models}/20"
+
+
+def test_pr90_cold_structural_lazy_import_and_preimport_patches() -> None:
+    """Lock #5: Cold 200-route & param-free app.openapi() must NOT import
+    fastapi.openapi.models or email_validator, and must honor pre-import
+    BaseModel.model_dump, @wraps, jsonable_encoder, direct setattr, and
+    active Pydantic plugins without bypass.
+    """
+    # 1. Cold 200-route realistic app must keep fastapi.openapi.models & email_validator unloaded
+    #    and match OpenAPI(**spec) / warm OpenAPI(**output) exact sort_keys=False SHA-256.
+    cold_script = (
+        "import hashlib, json, sys\n"
+        "from benchmarks.lab.bench_uvicorn_realistic import build_realistic_app\n"
+        "assert 'fastapi.openapi.models' not in sys.modules\n"
+        "assert 'email_validator' not in sys.modules\n"
+        "app = build_realistic_app()\n"
+        "cold_spec = app.openapi()\n"
+        "assert 'fastapi.openapi.models' not in sys.modules, 'openapi.models eagerly imported!'\n"
+        "assert 'email_validator' not in sys.modules, 'email_validator eagerly imported!'\n"
+        "assert list(cold_spec.keys()) == ['openapi', 'info', 'paths', 'components']\n"
+        "cold_sha = hashlib.sha256(json.dumps(cold_spec, sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+        "# Also verify param-free routes (with requestBody, deprecated, multi-method order, int->float)\n"
+        "from fastapi import FastAPI\n"
+        "from pydantic import BaseModel, Field\n"
+        "class Item(BaseModel):\n"
+        "    count: int = Field(ge=1, multiple_of=2)\n"
+        "    note: str | None = None\n"
+        "pf = FastAPI(title='PF', summary='Sum', description='Desc', terms_of_service='https://ex.com', version='2.0')\n"
+        "@pf.post('/items', deprecated=True, response_model=Item)\n"
+        "def create_item(body: Item) -> Item: return body\n"
+        "@pf.get('/items')\n"
+        "def list_items() -> dict[str, int]: return {'n': 0}\n"
+        "pf_cold = pf.openapi()\n"
+        "assert 'fastapi.openapi.models' not in sys.modules, 'param-free imported openapi.models!'\n"
+        "assert list(pf_cold['info'].keys()) == ['title', 'summary', 'description', 'termsOfService', 'version']\n"
+        "assert list(pf_cold['paths']['/items'].keys()) == ['get', 'post']\n"
+        "pf_cold_sha = hashlib.sha256(json.dumps(pf_cold, sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+        "# Now force full Pydantic fallback via jsonable_encoder spy and verify exact SHA-256 parity\n"
+        "import fastapi.openapi.utils as u\n"
+        "orig_enc = u.jsonable_encoder\n"
+        "u.jsonable_encoder = lambda *a, **kw: orig_enc(*a, **kw)\n"
+        "app.openapi_schema = None\n"
+        "warm_spec = app.openapi()\n"
+        "pf.openapi_schema = None\n"
+        "pf_warm = pf.openapi()\n"
+        "assert 'fastapi.openapi.models' in sys.modules\n"
+        "warm_sha = hashlib.sha256(json.dumps(warm_spec, sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+        "pf_warm_sha = hashlib.sha256(json.dumps(pf_warm, sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+        "assert cold_sha == warm_sha, f'200-route mismatch: {cold_sha} != {warm_sha}'\n"
+        "assert pf_cold_sha == pf_warm_sha, f'param-free mismatch: {pf_cold_sha} != {pf_warm_sha}'\n"
+    )
+    proc_cold = subprocess.run(
+        [sys.executable, "-c", cold_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc_cold.returncode == 0, (
+        f"Cold structural probe failed:\nSTDOUT:\n{proc_cold.stdout}\nSTDERR:\n{proc_cold.stderr}"
+    )
+
+    # 2. Pre-import BaseModel.model_dump (including @functools.wraps) must NOT be bypassed
+    #    on either clean apps or apps with servers (fallback ser.to_json path).
+    for use_wraps in (False, True):
+        for with_servers in (False, True):
+            wrap_dec = "@functools.wraps(orig)\n" if use_wraps else ""
+            srv_arg = (
+                "servers=[{'url': 'https://api.example.com'}]" if with_servers else ""
+            )
+            dump_script = (
+                "import functools\n"
+                "from pydantic import BaseModel\n"
+                "orig = BaseModel.model_dump\n"
+                "hits = 0\n"
+                f"{wrap_dec}"
+                "def spy(self, *a, **kw):\n"
+                "    global hits; hits += 1; return orig(self, *a, **kw)\n"
+                "BaseModel.model_dump = spy\n"
+                "from fastapi import FastAPI\n"
+                f"app = FastAPI({srv_arg})\n"
+                "@app.get('/p')\n"
+                "def p(x: int = 1): return {'x': x}\n"
+                "_ = app.openapi()\n"
+                "assert hits >= 1, f'pre-import model_dump bypassed: hits={hits}'\n"
+            )
+            proc_dump = subprocess.run(
+                [sys.executable, "-c", dump_script],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc_dump.returncode == 0, (
+                f"Pre-import model_dump (wraps={use_wraps}, servers={with_servers}) failed:\n"
+                f"{proc_dump.stderr}"
+            )
+
+    # 3. Pre-import fastapi.encoders.jsonable_encoder & direct setattr(utils, 'OpenAPI', ...)
+    #    without prior getattr, plus pre-import models.OpenAPI subclass & active Pydantic plugin.
+    guard_scripts = [
+        (
+            "preimport_jsonable_encoder",
+            "import fastapi.encoders as enc\n"
+            "orig = enc.jsonable_encoder\n"
+            "hits = 0\n"
+            "def spy(*a, **kw):\n"
+            "    global hits; hits += 1; return orig(*a, **kw)\n"
+            "enc.jsonable_encoder = spy\n"
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            "@app.get('/e')\n"
+            "def e(): return {'ok': 1}\n"
+            "_ = app.openapi()\n"
+            "assert hits >= 1, f'pre-import jsonable_encoder bypassed: {hits}'\n",
+        ),
+        (
+            "direct_setattr_without_getattr",
+            "import fastapi.openapi.utils as u\n"
+            "hits = 0\n"
+            "def fake_oai(**kw):\n"
+            "    global hits; hits += 1; return kw\n"
+            "u.OpenAPI = fake_oai\n"
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            "@app.get('/s')\n"
+            "def s(): return {'ok': 1}\n"
+            "_ = app.openapi()\n"
+            "assert hits == 1, f'direct setattr bypassed: {hits}'\n",
+        ),
+        (
+            "preimport_models_openapi_subclass",
+            "import fastapi.openapi.models as m\n"
+            "hits = 0\n"
+            "class SubOAI(m.OpenAPI):\n"
+            "    def __init__(self, **kw):\n"
+            "        global hits; hits += 1; super().__init__(**kw)\n"
+            "m.OpenAPI = SubOAI\n"
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            "@app.get('/m')\n"
+            "def ep(): return {'ok': 1}\n"
+            "_ = app.openapi()\n"
+            "assert hits == 1, f'pre-import models.OpenAPI subclass bypassed: {hits}'\n",
+        ),
+        (
+            "active_pydantic_plugin",
+            "import pydantic.plugin._loader as pl\n"
+            "hits = 0\n"
+            "class SpyPlugin:\n"
+            "    def new_schema_validator(self, schema, schema_type, schema_type_path, schema_kind, config, plugin_settings):\n"
+            "        global hits\n"
+            "        if schema_type_path.name == 'OpenAPI':\n"
+            "            hits += 1\n"
+            "        return None, None, None\n"
+            "pl.get_plugins()\n"
+            "pl._plugins = {'spy': SpyPlugin()}\n"
+            "from fastapi import FastAPI\n"
+            "app = FastAPI()\n"
+            "@app.get('/pl')\n"
+            "def ep(): return {'ok': 1}\n"
+            "_ = app.openapi()\n"
+            "assert hits >= 1, f'active pydantic plugin bypassed: {hits}'\n",
+        ),
+        (
+            "schema_config_mutation_warm",
+            "import fastapi.openapi.models as m\n"
+            "m.OpenAPI.model_config['strict'] = True\n"
+            "from fastapi import FastAPI\n"
+            "from pydantic import BaseModel, Field\n"
+            "class M(BaseModel):\n"
+            "    x: int = Field(ge=1)\n"
+            "app = FastAPI()\n"
+            "@app.get('/c', response_model=M)\n"
+            "def ep(): return {'x': 1}\n"
+            "import fastapi.openapi.utils as u\n"
+            "assert u._can_use_clean_openapi_emitter() is False\n",
+        ),
+    ]
+    for label, script in guard_scripts:
+        proc_g = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_g.returncode == 0, (
+            f"Guard probe {label!r} failed:\nSTDOUT:\n{proc_g.stdout}\nSTDERR:\n{proc_g.stderr}"
+        )
+
+
+def test_pr90_gate2_pass1_guards_and_smart_union_parity() -> None:
+    """Lock #6 (Gate-2 Pass-1 RED->GREEN):
+    1. Temporary monkeypatch on fastapi.openapi.models.OpenAPI / Schema or
+       sys.modules['fastapi.openapi.models'] before first load must NOT poison
+       cached defaults, must NOT strip default=None via default_oai_serialization,
+       must recover _can_use_clean_openapi_emitter() == True, and must not leak
+       dynamic patched classes after gc.collect().
+    2. Replacing __pydantic_validator__ / __pydantic_serializer__ on an unbuilt
+       defer_build=True OpenAPI model (MockValSer) must NOT be bypassed.
+    3. Blocking pydantic.plugin._loader (sys.modules[...] = None) or non-callable
+       get_plugins must fail closed without raising ModuleNotFoundError.
+    4. Smart-union parity for param-free inline Body(ge=1, multiple_of=2) (POST before GET),
+       inline response Annotated[int, Field(le=100)], and $ref + int minimum coercion.
+    5. Replacing pydantic.BaseModel subclass or utils.OpenAPI with models=None in sys.modules.
+    """
+    probes = [
+        (
+            "temp_models_openapi_no_poison_no_leak",
+            "import gc, weakref\n"
+            "import fastapi.openapi.models as m\n"
+            "import fastapi.openapi.utils as u\n"
+            "from fastapi import FastAPI\n"
+            "a0 = FastAPI(); a0.get('/0')(lambda: {'ok': 1}); a0.openapi()\n"
+            "assert m.OpenAPI.__pydantic_complete__ is False, 'warm clean emitter triggered model_rebuild!'\n"
+            "hits = 0\n"
+            "seen_default_none = False\n"
+            "orig_oai = m.OpenAPI\n"
+            "def _run_patched():\n"
+            "    class _LocalSub(orig_oai):\n"
+            "        def __init__(self, **kw):\n"
+            "            global hits, seen_default_none\n"
+            "            hits += 1\n"
+            "            p = kw.get('paths', {}).get('/1', {}).get('get', {}).get('parameters', [])\n"
+            "            if p and 'default' in p[0].get('schema', {}) and p[0]['schema']['default'] is None:\n"
+            "                seen_default_none = True\n"
+            "            super().__init__(**kw)\n"
+            "    ref = weakref.ref(_LocalSub)\n"
+            "    m.OpenAPI = _LocalSub\n"
+            "    try:\n"
+            "        a1 = FastAPI()\n"
+            "        @a1.get('/1')\n"
+            "        def ep1(q: str | None = None): return {'q': q}\n"
+            "        a1.openapi()\n"
+            "    finally:\n"
+            "        m.OpenAPI = orig_oai\n"
+            "    return ref\n"
+            "ref = _run_patched()\n"
+            "assert hits == 1, f'expected 1 hit, got {hits}'\n"
+            "assert seen_default_none, 'default_oai_serialization stripped default=None for patched m.OpenAPI'\n"
+            "a2 = FastAPI(); a2.get('/2')(lambda: {'ok': 2}); a2.openapi()\n"
+            "assert hits == 1, f'cross-test contamination! hits={hits}'\n"
+            "assert u._can_use_clean_openapi_emitter() is True, 'fast path permanently disabled'\n"
+            "gc.collect(); gc.collect()\n"
+            "assert ref() is None, 'dynamic _LocalSub leaked in utils caches!'\n",
+        ),
+        (
+            "temp_models_schema_and_fake_module_no_poison",
+            "import gc, sys, types, weakref\n"
+            "import fastapi.openapi.utils as u\n"
+            "from fastapi import FastAPI\n"
+            "fake_mod = types.ModuleType('fastapi.openapi.models')\n"
+            "fake_hits = 0\n"
+            "def _fake_oai(**kw):\n"
+            "    global fake_hits; fake_hits += 1; return kw\n"
+            "fake_mod.OpenAPI = _fake_oai\n"
+            "sys.modules['fastapi.openapi.models'] = fake_mod\n"
+            "try:\n"
+            "    af = FastAPI(); af.get('/f')(lambda: {'ok': 1}); af.openapi()\n"
+            "    assert fake_hits == 1\n"
+            "finally:\n"
+            "    del sys.modules['fastapi.openapi.models']\n"
+            "assert u._can_use_clean_openapi_emitter() is True, 'fake module poisoned clean emitter'\n"
+            "import fastapi.openapi.models as m\n"
+            "orig_schema = m.Schema\n"
+            "def _patch_schema():\n"
+            "    class _TempSchema(orig_schema): pass\n"
+            "    r = weakref.ref(_TempSchema)\n"
+            "    m.Schema = _TempSchema\n"
+            "    try:\n"
+            "        assert u._can_use_clean_openapi_emitter() is False\n"
+            "    finally:\n"
+            "        m.Schema = orig_schema\n"
+            "    return r\n"
+            "sref = _patch_schema()\n"
+            "assert u._can_use_clean_openapi_emitter() is True, 'Schema patch poisoned clean emitter'\n"
+            "gc.collect(); gc.collect()\n"
+            "assert sref() is None, '_TempSchema leaked in utils caches!'\n",
+        ),
+        (
+            "unbuilt_defer_build_mock_val_ser_spy",
+            "import fastapi.openapi.models as m\n"
+            "from fastapi import FastAPI\n"
+            "assert m.OpenAPI.__pydantic_complete__ is False\n"
+            "orig_val = m.OpenAPI.__pydantic_validator__\n"
+            "hits = 0\n"
+            "class _SpyVal:\n"
+            "    def validate_python(self, data, **kw):\n"
+            "        global hits; hits += 1; return orig_val.validate_python(data, **kw)\n"
+            "m.OpenAPI.__pydantic_validator__ = _SpyVal()\n"
+            "app = FastAPI(); app.get('/x')(lambda: {'ok': 1}); app.openapi()\n"
+            "assert hits == 1, f'unbuilt MockValSer validator spy bypassed: hits={hits}'\n",
+        ),
+        (
+            "unbuilt_defer_build_mock_ser_spy",
+            "import fastapi.openapi.models as m\n"
+            "import fastapi.openapi.utils as u\n"
+            "assert m.OpenAPI.__pydantic_complete__ is False\n"
+            "class _SpySer: pass\n"
+            "m.OpenAPI.__pydantic_serializer__ = _SpySer()\n"
+            "assert u._can_use_clean_openapi_emitter() is False\n",
+        ),
+        (
+            "plugin_loader_blocked_and_noncallable_fail_closed",
+            "import sys, types\n"
+            "import fastapi.openapi.utils as u\n"
+            "orig = sys.modules.get('pydantic.plugin._loader')\n"
+            "sys.modules['pydantic.plugin._loader'] = None\n"
+            "try:\n"
+            "    assert u._has_active_pydantic_plugin() is True\n"
+            "    assert u._can_use_clean_openapi_emitter() is False\n"
+            "finally:\n"
+            "    if orig is not None: sys.modules['pydantic.plugin._loader'] = orig\n"
+            "    else: sys.modules.pop('pydantic.plugin._loader', None)\n"
+            "stub = types.ModuleType('pydantic.plugin._loader')\n"
+            "stub.get_plugins = 123\n"
+            "sys.modules['pydantic.plugin._loader'] = stub\n"
+            "try:\n"
+            "    assert u._has_active_pydantic_plugin() is True\n"
+            "finally:\n"
+            "    if orig is not None: sys.modules['pydantic.plugin._loader'] = orig\n"
+            "    else: sys.modules.pop('pydantic.plugin._loader', None)\n",
+        ),
+        (
+            "pydantic_base_model_replaced_and_utils_openapi_with_models_none",
+            "import sys\n"
+            "import pydantic\n"
+            "import fastapi.openapi.utils as u\n"
+            "from fastapi import FastAPI\n"
+            "orig_bm = pydantic.BaseModel\n"
+            "class _SubBM(orig_bm): pass\n"
+            "pydantic.BaseModel = _SubBM\n"
+            "try:\n"
+            "    assert u._can_use_clean_openapi_emitter() is False\n"
+            "finally:\n"
+            "    pydantic.BaseModel = orig_bm\n"
+            "assert u._can_use_clean_openapi_emitter() is True\n"
+            "sys.modules['fastapi.openapi.models'] = None\n"
+            "hits = 0\n"
+            "def _fake(**kw):\n"
+            "    global hits; hits += 1; return kw\n"
+            "u.OpenAPI = _fake\n"
+            "app = FastAPI(); app.get('/n')(lambda: {'ok': 1}); app.openapi()\n"
+            "assert hits == 1\n",
+        ),
+        (
+            "smart_union_inline_constraints_and_ref_coercion",
+            "import hashlib, json, sys\n"
+            "from typing import Annotated\n"
+            "from fastapi import Body, FastAPI\n"
+            "from pydantic import Field, RootModel\n"
+            "class MyRootInt(RootModel[int]): pass\n"
+            "app = FastAPI(title='SmartUnion')\n"
+            "@app.post('/inline')\n"
+            "def post_inline(x: Annotated[int, Body(ge=1, multiple_of=2)]) -> Annotated[int, Field(le=100)]:\n"
+            "    return x\n"
+            "@app.get('/inline')\n"
+            "def get_inline() -> Annotated[int, Field(le=100)]:\n"
+            "    return 1\n"
+            "@app.post('/refc')\n"
+            "def post_refc(x: Annotated[MyRootInt, Body(json_schema_extra={'minimum': 1})]) -> MyRootInt:\n"
+            "    return x\n"
+            "cold = app.openapi()\n"
+            "assert 'fastapi.openapi.models' not in sys.modules\n"
+            "assert list(cold['paths']['/inline'].keys()) == ['get', 'post']\n"
+            "assert cold['paths']['/refc']['post']['requestBody']['content']['application/json']['schema'] == {'$ref': '#/components/schemas/MyRootInt', 'minimum': 1.0}\n"
+            "cold_sha = hashlib.sha256(json.dumps(cold, sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+            "# Also verify unknown extra key ('ge') on $ref safely bails with exact parity\n"
+            "app_extra = FastAPI(title='SmartUnionExtra')\n"
+            "@app_extra.post('/refge')\n"
+            "def post_refge(x: Annotated[MyRootInt, Body(ge=1)]) -> MyRootInt:\n"
+            "    return x\n"
+            "extra_spec = app_extra.openapi()\n"
+            "extra_sha = hashlib.sha256(json.dumps(extra_spec, sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+            "import fastapi.openapi.utils as u\n"
+            "orig_enc = u.jsonable_encoder\n"
+            "u.jsonable_encoder = lambda *a, **kw: orig_enc(*a, **kw)\n"
+            "app.openapi_schema = None\n"
+            "warm = app.openapi()\n"
+            "warm_sha = hashlib.sha256(json.dumps(warm, sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+            "assert cold_sha == warm_sha, f'Smart-union mismatch: cold={cold} warm={warm}'\n"
+            "app_extra.openapi_schema = None\n"
+            "extra_warm_sha = hashlib.sha256(json.dumps(app_extra.openapi(), sort_keys=False, separators=(',', ':')).encode()).hexdigest()\n"
+            "assert extra_sha == extra_warm_sha\n",
+        ),
+    ]
+    for label, script in probes:
+        proc_p = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_p.returncode == 0, (
+            f"Gate-2 Pass-1 probe {label!r} failed:\n"
+            f"STDOUT:\n{proc_p.stdout}\nSTDERR:\n{proc_p.stderr}"
+        )
