@@ -25,6 +25,7 @@ All 6 locks pass identically on baseline `f2fe823` BEFORE any PR #93 production 
 import asyncio
 import collections
 import cProfile
+import functools
 import gc
 import inspect
 import json
@@ -36,11 +37,16 @@ from typing import Annotated, Any
 
 import pytest
 from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Cookie,
     Depends,
     FastAPI,
     Header,
     HTTPException,
     Query,
+    Request,
+    Response,
     Security,
     WebSocket,
 )
@@ -1429,3 +1435,667 @@ def test_pr93_slice_a_gate2_exception_parity_and_sync_bailout_patch(
             assert d_plan_hits == 0
 
         asyncio.run(_check_direct_solve_deps())
+
+
+def test_pr93_nested_overrides_comprehensive_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock #9 (Step 0 for Slice B): Comprehensive nested `dependency_overrides` matrix
+    covering real-world pytest/TestClient usage patterns so Slice B cannot break user
+    test suites:
+    1. 3-level nested chain override (all 3 overridden, middle-only introducing new
+       sub-dep, leaf-only, root-only leaf<->chain replacement).
+    2. Diamond shared sub-dep under nested overrides (`use_cache=True` vs `False`).
+    3. Nested sync + async yield overrides (strict LIFO teardown & `scope="function"`).
+    4. Nested overrides with `Security` + `SecurityScopes` aggregation/dedup.
+    5. Sequential pytest fixture re-override transitions on the same `FastAPI` app.
+    6. Callable varieties: `@functools.wraps` (both `*args/**kwargs` and 0-arg
+       `__wrapped__` guard), `functools.partial`, callable class instances, bound method.
+    7. Nested overrides consuming `Path`, `Query`, `Header`, `Cookie`, Pydantic `Body`,
+       `Request`, `Response`, and `BackgroundTasks`.
+    8. App-level, router-level, and route-level `dependencies=[Depends(...)]` nested
+       overrides.
+    9. Nested override raising `HTTPException` mid-chain (downstream aborted, upstream
+       yield teardown still runs).
+    10. `get_path_param_names` and `Dependant.__init__` monkeypatch guard on 0-arg
+        override.
+    """
+
+    # 1. 3-level nested chain override: A -> B -> C
+    def dep_c() -> str:
+        return "live-C"
+
+    def dep_b(c: Annotated[str, Depends(dep_c)]) -> str:
+        return f"live-B({c})"
+
+    def dep_a(b: Annotated[str, Depends(dep_b)]) -> str:
+        return f"live-A({b})"
+
+    def dep_extra_d() -> str:
+        return "new-D"
+
+    def ovr_c() -> str:
+        return "ovr-C"
+
+    def ovr_b(c: Annotated[str, Depends(dep_c)]) -> str:
+        return f"ovr-B({c})"
+
+    def ovr_b_with_d(
+        c: Annotated[str, Depends(dep_c)],
+        d: Annotated[str, Depends(dep_extra_d)],
+    ) -> str:
+        return f"ovr-B+D({c},{d})"
+
+    def ovr_a(b: Annotated[str, Depends(dep_b)]) -> str:
+        return f"ovr-A({b})"
+
+    def ovr_a_leaf() -> str:
+        return "ovr-A-0arg"
+
+    app1 = FastAPI()
+
+    @app1.get("/chain")
+    async def ep_chain(a: Annotated[str, Depends(dep_a)]) -> dict[str, str]:
+        return {"a": a}
+
+    @app1.get("/leaf")
+    async def ep_leaf(c: Annotated[str, Depends(dep_c)]) -> dict[str, str]:
+        return {"c": c}
+
+    with TestClient(app1, raise_server_exceptions=True) as client:
+        # Baseline live
+        assert client.get("/chain").json() == {"a": "live-A(live-B(live-C))"}
+        # All 3 levels overridden simultaneously (run twice to verify warm cache)
+        app1.dependency_overrides = {dep_a: ovr_a, dep_b: ovr_b, dep_c: ovr_c}
+        for _ in range(2):
+            assert client.get("/chain").json() == {"a": "ovr-A(ovr-B(ovr-C))"}
+        # Middle-only override introducing brand-new sub-dep D
+        app1.dependency_overrides = {dep_b: ovr_b_with_d}
+        for _ in range(2):
+            assert client.get("/chain").json() == {"a": "live-A(ovr-B+D(live-C,new-D))"}
+        # Leaf-only override while A -> B stay live
+        app1.dependency_overrides = {dep_c: ovr_c}
+        for _ in range(2):
+            assert client.get("/chain").json() == {"a": "live-A(live-B(ovr-C))"}
+        # Root-only override replacing 3-level chain with 0-arg leaf
+        app1.dependency_overrides = {dep_a: ovr_a_leaf}
+        for _ in range(2):
+            assert client.get("/chain").json() == {"a": "ovr-A-0arg"}
+
+        # Reverse: replacing 0-arg leaf C with a 3-level nested override chain!
+        def ovr_c_deep(b: Annotated[str, Depends(dep_b)]) -> str:
+            return f"deep({b})"
+
+        def ovr_b_no_c() -> str:
+            return "b-term"
+
+        app1.dependency_overrides = {dep_c: ovr_c_deep, dep_b: ovr_b_no_c}
+        for _ in range(2):
+            assert client.get("/leaf").json() == {"c": "deep(b-term)"}
+
+    # 2. Diamond shared sub-dep under nested overrides (`use_cache=True` vs `False`)
+    d_calls = 0
+
+    def diam_d() -> str:
+        return "live-d"
+
+    def diam_d_ovr() -> str:
+        nonlocal d_calls
+        d_calls += 1
+        return f"ovr-d-{d_calls}"
+
+    def diam_b(d: Annotated[str, Depends(diam_d)]) -> str:
+        return f"B:{d}"
+
+    def diam_c_cached(d: Annotated[str, Depends(diam_d)]) -> str:
+        return f"Cc:{d}"
+
+    def diam_c_uncached(d: Annotated[str, Depends(diam_d, use_cache=False)]) -> str:
+        return f"Cu:{d}"
+
+    def diam_a_cached(
+        b: Annotated[str, Depends(diam_b)],
+        c: Annotated[str, Depends(diam_c_cached)],
+    ) -> dict[str, str]:
+        return {"b": b, "c": c}
+
+    def diam_a_uncached(
+        b: Annotated[str, Depends(diam_b)],
+        c: Annotated[str, Depends(diam_c_uncached)],
+    ) -> dict[str, str]:
+        return {"b": b, "c": c}
+
+    def diam_a_ovr_cached(
+        b: Annotated[str, Depends(diam_b)],
+        c: Annotated[str, Depends(diam_c_cached)],
+    ) -> dict[str, str]:
+        return {"ovr_b": b, "ovr_c": c}
+
+    def diam_a_ovr_uncached(
+        b: Annotated[str, Depends(diam_b)],
+        c: Annotated[str, Depends(diam_c_uncached)],
+    ) -> dict[str, str]:
+        return {"ovr_b": b, "ovr_c": c}
+
+    app2 = FastAPI()
+
+    @app2.get("/diam-cached")
+    async def ep_dc(v: Annotated[dict[str, str], Depends(diam_a_cached)]) -> Any:
+        return v
+
+    @app2.get("/diam-uncached")
+    async def ep_du(v: Annotated[dict[str, str], Depends(diam_a_uncached)]) -> Any:
+        return v
+
+    app2.dependency_overrides = {
+        diam_a_cached: diam_a_ovr_cached,
+        diam_a_uncached: diam_a_ovr_uncached,
+        diam_d: diam_d_ovr,
+    }
+    with TestClient(app2, raise_server_exceptions=True) as client:
+        for _ in range(2):
+            d_calls = 0
+            r_dc = client.get("/diam-cached")
+            assert r_dc.status_code == 200
+            assert r_dc.json() == {"ovr_b": "B:ovr-d-1", "ovr_c": "Cc:ovr-d-1"}
+            assert d_calls == 1
+            d_calls = 0
+            r_du = client.get("/diam-uncached")
+            assert r_du.status_code == 200
+            assert r_du.json() == {"ovr_b": "B:ovr-d-1", "ovr_c": "Cu:ovr-d-2"}
+            assert d_calls == 2
+
+    # 3. Nested sync + async yield overrides (strict LIFO teardown & scope="function")
+    events: list[str] = []
+
+    def y_c() -> str:
+        return "live"
+
+    def y_b(c: Annotated[str, Depends(y_c)]) -> str:
+        return c
+
+    def y_a(b: Annotated[str, Depends(y_b)]) -> str:
+        return b
+
+    async def y_ovr_c() -> AsyncIterator[str]:
+        events.append("enter:C")
+        try:
+            yield "C"
+        finally:
+            events.append("exit:C")
+
+    def y_ovr_b(c: Annotated[str, Depends(y_c)]) -> Iterator[str]:
+        events.append("enter:B")
+        try:
+            yield f"B({c})"
+        finally:
+            events.append("exit:B")
+
+    async def y_ovr_a(b: Annotated[str, Depends(y_b)]) -> AsyncIterator[str]:
+        events.append("enter:A")
+        try:
+            yield f"A({b})"
+        finally:
+            events.append("exit:A")
+
+    async def y_fn_c() -> AsyncIterator[str]:
+        events.append("fn:enter:C")
+        try:
+            yield "fnC"
+        finally:
+            events.append("fn:exit:C")
+
+    def y_fn_b(c: Annotated[str, Depends(y_c, scope="function")]) -> Iterator[str]:
+        events.append("fn:enter:B")
+        try:
+            yield f"fnB({c})"
+        finally:
+            events.append("fn:exit:B")
+
+    app3 = FastAPI()
+
+    @app3.get("/yield-nested")
+    async def ep_yn(a: Annotated[str, Depends(y_a)]) -> dict[str, str]:
+        events.append("ep")
+        return {"a": a}
+
+    @app3.get("/yield-fn-stream")
+    async def ep_yfn(
+        b: Annotated[str, Depends(y_b, scope="function")],
+    ) -> StreamingResponse:
+        events.append("ep-stream")
+
+        async def _gen() -> AsyncIterator[bytes]:
+            events.append("stream-chunk")
+            yield b.encode("utf-8")
+
+        return StreamingResponse(_gen(), media_type="text/plain")
+
+    with TestClient(app3, raise_server_exceptions=True) as client:
+        app3.dependency_overrides = {y_a: y_ovr_a, y_b: y_ovr_b, y_c: y_ovr_c}
+        for _ in range(2):
+            events.clear()
+            ry = client.get("/yield-nested")
+            assert ry.status_code == 200 and ry.json() == {"a": "A(B(C))"}
+            assert events == [
+                "enter:C",
+                "enter:B",
+                "enter:A",
+                "ep",
+                "exit:A",
+                "exit:B",
+                "exit:C",
+            ]
+        # scope="function" nested overrides must exit BEFORE stream body yields!
+        app3.dependency_overrides = {y_b: y_fn_b, y_c: y_fn_c}
+        for _ in range(2):
+            events.clear()
+            rs = client.get("/yield-fn-stream")
+            assert rs.status_code == 200 and rs.text == "fnB(fnC)"
+            assert events == [
+                "fn:enter:C",
+                "fn:enter:B",
+                "ep-stream",
+                "fn:exit:B",
+                "fn:exit:C",
+                "stream-chunk",
+            ]
+
+    # 4. Nested overrides with Security + SecurityScopes aggregation & dedup
+    def sec_c(scopes: SecurityScopes) -> list[str]:
+        return list(scopes.scopes)
+
+    def sec_b(c: Annotated[list[str], Security(sec_c, scopes=["base"])]) -> Any:
+        return c
+
+    def sec_a(b: Annotated[Any, Security(sec_b, scopes=["org:read"])]) -> Any:
+        return b
+
+    def sec_ovr_c(scopes: SecurityScopes) -> list[str]:
+        return list(scopes.scopes)
+
+    def sec_ovr_b(
+        scopes: SecurityScopes,
+        c: Annotated[list[str], Security(sec_c, scopes=["org:read", "audit"])],
+    ) -> dict[str, list[str]]:
+        return {"b_scopes": list(scopes.scopes), "c_scopes": c}
+
+    def sec_ovr_a(
+        b: Annotated[dict[str, list[str]], Security(sec_b, scopes=["item:write"])],
+    ) -> dict[str, list[str]]:
+        return b
+
+    app4 = FastAPI()
+
+    @app4.get("/sec-nested")
+    async def ep_sec_n(
+        res: Annotated[Any, Security(sec_a, scopes=["org:read"])],
+    ) -> Any:
+        return res
+
+    app4.dependency_overrides = {sec_a: sec_ovr_a, sec_b: sec_ovr_b, sec_c: sec_ovr_c}
+    with TestClient(app4, raise_server_exceptions=True) as client:
+        for _ in range(2):
+            r4 = client.get("/sec-nested")
+            assert r4.status_code == 200
+            assert r4.json() == {
+                "b_scopes": ["org:read", "item:write"],
+                "c_scopes": ["org:read", "item:write", "audit"],
+            }
+
+    # 5. Sequential pytest fixture re-override transitions on the same app
+    def fx_b() -> str:
+        return "B0"
+
+    def fx_a(b: Annotated[str, Depends(fx_b)]) -> str:
+        return f"A0({b})"
+
+    def fx_a1(b: Annotated[str, Depends(fx_b)]) -> str:
+        return f"A1({b})"
+
+    def fx_a2(b: Annotated[str, Depends(fx_b)], q: str = "d") -> str:
+        return f"A2({b},{q})"
+
+    def fx_b1() -> str:
+        return "B1"
+
+    def fx_b2(q: str = "d") -> str:
+        return f"B2({q})"
+
+    app5 = FastAPI()
+
+    @app5.get("/fx")
+    async def ep_fx(a: Annotated[str, Depends(fx_a)]) -> dict[str, str]:
+        return {"a": a}
+
+    transitions: list[tuple[dict[Any, Any], str, str]] = [
+        ({}, "/fx", "A0(B0)"),
+        ({fx_a: fx_a1}, "/fx", "A1(B0)"),
+        ({fx_a: fx_a1, fx_b: fx_b1}, "/fx", "A1(B1)"),
+        ({fx_a: fx_a2, fx_b: fx_b2}, "/fx?q=hi", "A2(B2(hi),hi)"),
+        ({fx_b: fx_b1}, "/fx", "A0(B1)"),
+        ({}, "/fx", "A0(B0)"),
+        ({fx_a: fx_a1, fx_b: fx_b2}, "/fx?q=yo", "A1(B2(yo))"),
+    ]
+    with TestClient(app5, raise_server_exceptions=True) as client:
+        for ovr_map, url, expected in transitions:
+            app5.dependency_overrides.clear()
+            app5.dependency_overrides.update(ovr_map)
+            for _ in range(2):
+                r5 = client.get(url)
+                assert r5.status_code == 200 and r5.json() == {"a": expected}
+
+    # 6. Callable varieties: @functools.wraps (including 0-arg __wrapped__ guard),
+    #    functools.partial, callable class instances, and bound methods
+    def cv_sub() -> str:
+        return "orig-sub"
+
+    def cv_main(s: Annotated[str, Depends(cv_sub)]) -> str:
+        return f"orig({s})"
+
+    def cv_wrap_target(q: str = "defq", s: Annotated[str, Depends(cv_sub)] = "") -> str:
+        return f"{q}:{s}"
+
+    @functools.wraps(cv_wrap_target)
+    def cv_wrapped_ovr(*args: Any, **kwargs: Any) -> str:
+        return f"wrapped({kwargs['q']},{kwargs['s']})"
+
+    def cv_int_target(q: int) -> int:
+        return q
+
+    def cv_zero_with_wrapped() -> int:
+        return 0
+
+    cv_zero_any: Any = cv_zero_with_wrapped
+    cv_zero_any.__wrapped__ = cv_int_target
+
+    def cv_partial_base(
+        prefix: str, s: Annotated[str, Depends(cv_sub)], q: int = 1
+    ) -> str:
+        return f"{prefix}:{s}:{q}"
+
+    cv_partial_ovr = functools.partial(cv_partial_base, "PART")
+
+    class _SubCallable:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def __call__(self, q: str = "c") -> str:
+            return f"cls-sub({self.tag},{q})"
+
+    class _MainCallable:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __call__(self, s: Annotated[str, Depends(cv_sub)]) -> str:
+            return f"cls-main({self.label},{s})"
+
+    class _BoundHolder:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def provide(self, s: Annotated[str, Depends(cv_sub)]) -> str:
+            return f"bound({self.name},{s})"
+
+    app6 = FastAPI()
+
+    @app6.get("/cv")
+    async def ep_cv(v: Annotated[str, Depends(cv_main)]) -> dict[str, Any]:
+        return {"v": v}
+
+    with TestClient(app6, raise_server_exceptions=True) as client:
+        # 6a. @functools.wraps + nested sub override
+        app6.dependency_overrides = {cv_main: cv_wrapped_ovr, cv_sub: lambda: "S1"}
+        for _ in range(2):
+            assert client.get("/cv?q=abc").json() == {"v": "wrapped(abc,S1)"}
+        # 6b. 0-arg function with __wrapped__ pointing to (q: int) MUST validate q -> 422!
+        app6.dependency_overrides = {cv_main: cv_zero_with_wrapped}
+        for _ in range(2):
+            assert client.get("/cv?q=not_an_int").status_code == 422
+        # 6c. functools.partial + nested callable class sub-dep
+        app6.dependency_overrides = {
+            cv_main: cv_partial_ovr,
+            cv_sub: _SubCallable("sub1"),
+        }
+        for _ in range(2):
+            assert client.get("/cv?q=7").json() == {"v": "PART:cls-sub(sub1,7):7"}
+        # 6d. Callable class instance depending on overridden callable class instance
+        app6.dependency_overrides = {
+            cv_main: _MainCallable("M"),
+            cv_sub: _SubCallable("S2"),
+        }
+        for _ in range(2):
+            assert client.get("/cv?q=z").json() == {"v": "cls-main(M,cls-sub(S2,z))"}
+        # 6e. Bound method depending on overridden sub-dep
+        holder = _BoundHolder("H")
+        app6.dependency_overrides = {cv_main: holder.provide, cv_sub: lambda: "S3"}
+        for _ in range(2):
+            assert client.get("/cv").json() == {"v": "bound(H,S3)"}
+
+    # 7. Nested overrides consuming Path/Query/Header/Cookie/Body/Request/Response/BackgroundTasks
+    bg_log: list[str] = []
+
+    class _NestedPayload(BaseModel):
+        title: str
+        count: int = 1
+
+    def http_b(payload: _NestedPayload) -> dict[str, Any]:
+        return {"live_title": payload.title}
+
+    def http_a(b: Annotated[dict[str, Any], Depends(http_b)]) -> dict[str, Any]:
+        return b
+
+    def http_ovr_b(
+        request: Request,
+        payload: _NestedPayload,
+        q: Annotated[str, Query()] = "q0",
+        ck: Annotated[str, Cookie()] = "ck0",
+    ) -> dict[str, Any]:
+        return {
+            "method": request.method,
+            "title": payload.title,
+            "count": payload.count,
+            "q": q,
+            "ck": ck,
+        }
+
+    def http_ovr_a(
+        item_id: int,
+        response: Response,
+        bg: BackgroundTasks,
+        b: Annotated[dict[str, Any], Depends(http_b)],
+        x_trace: Annotated[str, Header()] = "t0",
+    ) -> dict[str, Any]:
+        response.headers["x-ovr-item"] = f"{item_id}:{x_trace}"
+        bg.add_task(bg_log.append, f"bg:{item_id}:{b['title']}")
+        return {"item_id": item_id, "trace": x_trace, "inner": b}
+
+    app7 = FastAPI()
+
+    @app7.post("/items/{item_id}")
+    async def ep_http_nested(
+        data: Annotated[dict[str, Any], Depends(http_a)],
+    ) -> dict[str, Any]:
+        return data
+
+    app7.dependency_overrides = {http_a: http_ovr_a, http_b: http_ovr_b}
+    with TestClient(app7, raise_server_exceptions=True) as client:
+        for i in range(2):
+            bg_log.clear()
+            r7 = client.post(
+                f"/items/{10 + i}?q=hi{i}",
+                json={"title": f"t{i}", "count": i + 2},
+                headers={"x-trace": f"tr{i}", "cookie": f"ck=c{i}"},
+            )
+            assert r7.status_code == 200
+            assert r7.headers["x-ovr-item"] == f"{10 + i}:tr{i}"
+            assert r7.json() == {
+                "item_id": 10 + i,
+                "trace": f"tr{i}",
+                "inner": {
+                    "method": "POST",
+                    "title": f"t{i}",
+                    "count": i + 2,
+                    "q": f"hi{i}",
+                    "ck": f"c{i}",
+                },
+            }
+            assert bg_log == [f"bg:{10 + i}:t{i}"]
+
+    # 8. App-level, router-level, and route-level dependencies=[Depends(...)] nested overrides
+    dep_order: list[str] = []
+
+    def app_sub() -> str:
+        return "app-sub-live"
+
+    def app_dep(s: Annotated[str, Depends(app_sub)]) -> None:
+        dep_order.append(f"app-live:{s}")
+
+    def router_sub() -> str:
+        return "router-sub-live"
+
+    def router_dep(s: Annotated[str, Depends(router_sub)]) -> None:
+        dep_order.append(f"router-live:{s}")
+
+    def route_sub() -> str:
+        return "route-sub-live"
+
+    def route_dep(s: Annotated[str, Depends(route_sub)]) -> None:
+        dep_order.append(f"route-live:{s}")
+
+    def ovr_app_dep(s: Annotated[str, Depends(app_sub)]) -> None:
+        dep_order.append(f"app-ovr:{s}")
+
+    def ovr_router_dep(s: Annotated[str, Depends(router_sub)]) -> None:
+        dep_order.append(f"router-ovr:{s}")
+
+    def ovr_route_dep(s: Annotated[str, Depends(route_sub)]) -> None:
+        dep_order.append(f"route-ovr:{s}")
+
+    app8 = FastAPI(dependencies=[Depends(app_dep)])
+    rtr8 = APIRouter(prefix="/r", dependencies=[Depends(router_dep)])
+
+    @rtr8.get("/go", dependencies=[Depends(route_dep)])
+    async def ep_r8() -> dict[str, bool]:
+        dep_order.append("ep")
+        return {"ok": True}
+
+    app8.include_router(rtr8)
+    app8.dependency_overrides = {
+        app_dep: ovr_app_dep,
+        app_sub: lambda: "AS",
+        router_dep: ovr_router_dep,
+        router_sub: lambda: "RS",
+        route_dep: ovr_route_dep,
+        route_sub: lambda: "TS",
+    }
+    with TestClient(app8, raise_server_exceptions=True) as client:
+        for _ in range(2):
+            dep_order.clear()
+            r8 = client.get("/r/go")
+            assert r8.status_code == 200 and r8.json() == {"ok": True}
+            assert dep_order == [
+                "app-ovr:AS",
+                "router-ovr:RS",
+                "route-ovr:TS",
+                "ep",
+            ]
+
+    # 9. Nested override raising HTTPException mid-chain: downstream aborted, upstream yield exits
+    abort_events: list[str] = []
+    c_ran = 0
+
+    def ab_a() -> str:
+        return "live-a"
+
+    def ab_b() -> str:
+        return "live-b"
+
+    def ab_c() -> str:
+        return "live-c"
+
+    async def ab_ovr_a() -> AsyncIterator[str]:
+        abort_events.append("enter:A")
+        try:
+            yield "A"
+        finally:
+            abort_events.append("exit:A")
+
+    def ab_ovr_b(a: Annotated[str, Depends(ab_a)]) -> str:
+        abort_events.append(f"fail:B({a})")
+        raise HTTPException(status_code=403, detail="blocked-in-B")
+
+    def ab_ovr_c(b: Annotated[str, Depends(ab_b)]) -> str:
+        nonlocal c_ran
+        c_ran += 1
+        return f"C({b})"
+
+    app9 = FastAPI()
+
+    @app9.get("/abort")
+    async def ep_abort(c: Annotated[str, Depends(ab_c)]) -> dict[str, str]:
+        return {"c": c}
+
+    app9.dependency_overrides = {ab_a: ab_ovr_a, ab_b: ab_ovr_b, ab_c: ab_ovr_c}
+    with TestClient(app9, raise_server_exceptions=True) as client:
+        for _ in range(2):
+            abort_events.clear()
+            c_ran = 0
+            r9 = client.get("/abort")
+            assert r9.status_code == 403 and r9.json() == {"detail": "blocked-in-B"}
+            assert c_ran == 0
+            assert abort_events == ["enter:A", "fail:B(A)", "exit:A"]
+
+    # 10. get_path_param_names & Dependant.__init__ monkeypatch guards on 0-arg override
+    app10 = FastAPI()
+
+    def p_orig() -> str:
+        return "orig"
+
+    def p_ovr_0arg() -> str:
+        return "ovr0"
+
+    @app10.get("/p/{item_id}")
+    async def ep_p10(
+        item_id: str,
+        v: Annotated[str, Depends(p_orig)],
+    ) -> dict[str, str]:
+        return {"item_id": item_id, "v": v}
+
+    from fastapi.dependencies.models import Dependant as DependantCls
+    from fastapi.utils import get_path_param_names as orig_gpp
+
+    app10.dependency_overrides = {p_orig: p_ovr_0arg}
+    gpp_hits = 0
+
+    def _spy_gpp(path: str) -> set[str]:
+        nonlocal gpp_hits
+        gpp_hits += 1
+        return orig_gpp(path)
+
+    dep_init_hits = 0
+    orig_dep_init = DependantCls.__init__
+
+    def _spy_dep_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        nonlocal dep_init_hits
+        dep_init_hits += 1
+        orig_dep_init(self, *args, **kwargs)
+
+    with TestClient(app10, raise_server_exceptions=True) as client:
+        with monkeypatch.context() as mp:
+            mp.setattr(dep_utils, "get_path_param_names", _spy_gpp)
+            r10a = client.get("/p/abc")
+            assert r10a.status_code == 200 and r10a.json() == {
+                "item_id": "abc",
+                "v": "ovr0",
+            }
+        assert gpp_hits >= 1, "Monkeypatched get_path_param_names was bypassed"
+
+        with monkeypatch.context() as mp:
+            mp.setattr(DependantCls, "__init__", _spy_dep_init)
+            r10b = client.get("/p/xyz")
+            assert r10b.status_code == 200 and r10b.json() == {
+                "item_id": "xyz",
+                "v": "ovr0",
+            }
+        assert dep_init_hits >= 1, "Monkeypatched Dependant.__init__ was bypassed"
