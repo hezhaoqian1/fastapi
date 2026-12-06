@@ -1125,3 +1125,21 @@ def test_pr89_slice2_gate2_toctou_json_loads_and_decoder_class_lock(
         default_decoder.__class__ = orig_cls
     assert st_sw == 200 and json.loads(out_sw)["name"] == "Ada"
     assert swap_hits == 1, f"_default_decoder.__class__ swap bypassed: {swap_hits}"
+
+
+def test_pr89_slice3_telemetry_zero_dict_get_cprofile_lock() -> None:
+    """Lock #5c (Slice 3): Deterministic cProfile verification of 0 dict.get calls inside NativeTelemetry.enabled()."""
+    app = FastAPI()
+    pr = cProfile.Profile()
+    pr.enable()
+    for _ in range(50):
+        assert app._native_telemetry.enabled() is False
+    pr.disable()
+    dict_get_calls = sum(
+        e.callcount
+        for e in pr.getstats()
+        if isinstance(e.code, str) and "method 'get' of 'dict'" in e.code
+    )
+    assert dict_get_calls == 0, (
+        f"NativeTelemetry.enabled() still called dict.get {dict_get_calls}x"
+    )

@@ -2083,11 +2083,8 @@ class FastAPI(Starlette):
             )
             return
         is_http_or_ws = scope_type == "http" or scope_type == "websocket"
-        if (
-            not is_http_or_ws
-            or "fastapi.telemetry" in scope
-            or not self._native_telemetry.enabled()
-        ):
+        has_telemetry = "fastapi.telemetry" in scope if is_http_or_ws else False
+        if not is_http_or_ws or has_telemetry or not self._native_telemetry.enabled():
             if (
                 _CAN_FAST_STARLETTE_CALL
                 and type(self) is FastAPI
@@ -2198,8 +2195,7 @@ class FastAPI(Starlette):
                                     ):
                                         started_box = [False]
                                         trusted_direct = (
-                                            type(scope) is dict
-                                            and "fastapi.telemetry" not in scope
+                                            type(scope) is dict and not has_telemetry
                                         )
                                         direct_exc_tuple = (
                                             exc_handlers_tuple
@@ -2256,8 +2252,7 @@ class FastAPI(Starlette):
                                 ):
                                     started_box = [False]
                                     trusted_direct = (
-                                        type(scope) is dict
-                                        and "fastapi.telemetry" not in scope
+                                        type(scope) is dict and not has_telemetry
                                     )
                                     direct_exc_tuple = (
                                         exc_handlers_tuple if trusted_direct else None
@@ -2332,8 +2327,7 @@ class FastAPI(Starlette):
                                     ):
                                         started_box = [False]
                                         trusted_direct = (
-                                            type(scope) is dict
-                                            and "fastapi.telemetry" not in scope
+                                            type(scope) is dict and not has_telemetry
                                         )
                                         direct_exc_tuple = (
                                             exc_handlers_tuple
