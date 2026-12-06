@@ -1,6 +1,7 @@
 """PR #87 Step 0 Semantic Lock: Streaming Hot-Loop & Item-Serialization Specialization."""
 
 import asyncio
+import cProfile
 import gc
 import json
 from collections.abc import AsyncIterator, Iterator, MutableMapping
@@ -917,3 +918,159 @@ def test_pr87_trio_parity_200_route_streaming_and_gc_zero_cycles() -> None:
         return leaked
 
     assert asyncio.run(_run_gc()) == 0
+
+
+def test_pr87_structural_cprofile_fast_path_lock() -> None:
+    """Lock #7: Deterministic cProfile verification of Slices A-D & PluggableSchemaValidator stream parity."""
+    from fastapi.routing import _FusedAPIRouteApp
+    from pydantic.plugin import SchemaTypePath
+    from pydantic.plugin._schema_validator import PluggableSchemaValidator
+
+    # 1. Zero-closure invariant preserved on _call_streaming_from_fastapi
+    assert _FusedAPIRouteApp._call_streaming_from_fastapi.__code__.co_cellvars == ()
+    assert _FusedAPIRouteApp._call_streaming_from_fastapi.__code__.co_freevars == ()
+
+    # 2. cProfile verification across all 4 streaming kinds with scope="request" async yield DB dep
+    app = FastAPI()
+    prebuilt_events = [_StreamEvent(seq=i, kind="fast") for i in range(10)]
+
+    async def get_db() -> AsyncIterator[str]:
+        yield "db"
+
+    @app.get("/p-ja")
+    async def p_ja(
+        _db: Annotated[str, Depends(get_db)],
+    ) -> AsyncIterator[_StreamEvent]:
+        for ev in prebuilt_events:
+            yield ev
+
+    @app.get("/p-js", response_model=None)
+    def p_js(_db: Annotated[str, Depends(get_db)]) -> Iterator[dict[str, Any]]:
+        for i in range(10):
+            yield {"seq": i, "kind": "js"}
+
+    @app.get("/p-sse", response_class=EventSourceResponse)
+    async def p_sse(
+        _db: Annotated[str, Depends(get_db)],
+    ) -> AsyncIterator[_StreamEvent]:
+        for ev in prebuilt_events:
+            yield ev
+
+    @app.get("/p-raw", response_class=StreamingResponse)
+    async def p_raw(_db: Annotated[str, Depends(get_db)]) -> AsyncIterator[bytes]:
+        for i in range(10):
+            yield f"c{i}\n".encode()
+
+    def _prof(path: str, n: int = 10) -> dict[str, int]:
+        async def _run() -> dict[str, int]:
+            st0, _, _ = await _call_asgi(app, _http_scope("GET", path))
+            assert st0 == 200
+            pr = cProfile.Profile()
+            pr.enable()
+            for _ in range(n):
+                st, _, _ = await _call_asgi(app, _http_scope("GET", path))
+                assert st == 200
+            pr.disable()
+            counts: dict[str, int] = {}
+            for entry in pr.getstats():
+                c_obj = entry.code
+                name = c_obj if isinstance(c_obj, str) else c_obj.co_name
+                for key in (
+                    "validate_python",
+                    "_await_track_suspend",
+                    "update_wrapper",
+                    "_serialize_stream_data_item",
+                    "call_later",
+                    "_aexit_fast_no_exc",
+                    "_cleanup",
+                ):
+                    if (
+                        key == "validate_python" and "validate_python" in name
+                    ) or name == key:
+                        counts[key] = counts.get(key, 0) + entry.callcount
+            return counts
+
+        return asyncio.run(_run())
+
+    n_runs = 10
+    c_ja = _prof("/p-ja", n_runs)
+    assert c_ja.get("validate_python", 0) == 0
+    assert c_ja.get("_await_track_suspend", 0) == 0
+    assert c_ja.get("update_wrapper", 0) == 0
+    assert c_ja.get("_aexit_fast_no_exc", 0) == n_runs
+
+    c_js = _prof("/p-js", n_runs)
+    assert c_js.get("_serialize_stream_data_item", 0) == 0
+    assert c_js.get("update_wrapper", 0) == 0
+    assert c_js.get("_aexit_fast_no_exc", 0) == n_runs
+
+    c_sse = _prof("/p-sse", n_runs)
+    assert c_sse.get("validate_python", 0) == 0
+    assert c_sse.get("call_later", 0) == 0
+    assert c_sse.get("_cleanup", 0) == 0
+    assert c_sse.get("_aexit_fast_no_exc", 0) == n_runs
+
+    c_raw = _prof("/p-raw", n_runs)
+    assert c_raw.get("_await_track_suspend", 0) == 0
+    assert c_raw.get("update_wrapper", 0) == 0
+    assert c_raw.get("_aexit_fast_no_exc", 0) == n_runs
+
+    # 3. Deterministic PluggableSchemaValidator passthrough activation & runtime mutation fallback on stream route
+    app_plug = FastAPI()
+
+    @app_plug.get("/plug-stream")
+    async def ep_plug_stream() -> AsyncIterator[_StreamEvent]:
+        yield prebuilt_events[0]
+
+    plug_route = next(
+        r
+        for r in app_plug.routes
+        if isinstance(r, APIRoute) and r.path == "/plug-stream"
+    )
+    assert plug_route.stream_item_field is not None
+    plug_ta: Any = plug_route.stream_item_field._type_adapter
+    passthrough_pv = PluggableSchemaValidator(
+        plug_ta.core_schema,
+        _StreamEvent,
+        SchemaTypePath(__name__, "_StreamEvent"),
+        "TypeAdapter",
+        None,
+        plugins=(),
+        plugin_settings={},
+    )
+    plug_ta.validator = passthrough_pv
+
+    async def _run_plug_stream_vp() -> int:
+        st0, _, _ = await _call_asgi(app_plug, _http_scope("GET", "/plug-stream"))
+        assert st0 == 200
+        pr = cProfile.Profile()
+        pr.enable()
+        for _ in range(5):
+            st, _, _ = await _call_asgi(app_plug, _http_scope("GET", "/plug-stream"))
+            assert st == 200
+        pr.disable()
+        return sum(
+            e.callcount
+            for e in pr.getstats()
+            if "validate_python"
+            in (e.code if isinstance(e.code, str) else e.code.co_name)
+        )
+
+    assert asyncio.run(_run_plug_stream_vp()) == 0
+
+    pv_any: Any = passthrough_pv
+    orig_vp = pv_any.validate_python
+    vp_hits = 0
+
+    def _spy_vp(value: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal vp_hits
+        vp_hits += 1
+        return orig_vp(value, *args, **kwargs)
+
+    pv_any.validate_python = _spy_vp
+    try:
+        with TestClient(app_plug) as client_p:
+            assert client_p.get("/plug-stream").status_code == 200
+        assert vp_hits == 1
+    finally:
+        pv_any.validate_python = orig_vp

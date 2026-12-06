@@ -3086,6 +3086,36 @@ _ASYNC_GEN_ASEND_TYPE: type[Any] = _probe_async_gen_asend_type()
 
 
 @types.coroutine
+def _finish_suspended_coro(it: Any, first_yield: Any) -> Generator[Any, Any, Any]:
+    it_send = it.send
+    it_throw = getattr(it, "throw", None)
+    y = first_yield
+    while True:
+        try:
+            sent = yield y
+        except GeneratorExit:
+            close = getattr(it, "close", None)
+            if close is not None:
+                close()
+            raise
+        except BaseException as exc:
+            if it_throw is None:
+                close = getattr(it, "close", None)
+                if close is not None:
+                    close()
+                raise
+            try:
+                y = it_throw(exc)
+            except StopIteration as stop:
+                return stop.value
+        else:
+            try:
+                y = it_send(sent)
+            except StopIteration as stop:
+                return stop.value
+
+
+@types.coroutine
 def _await_track_suspend(
     awaitable: Any, suspended: list[bool]
 ) -> Generator[Any, Any, Any]:
@@ -3309,7 +3339,6 @@ async def _fast_stream_response_http_parts(
                 gen = inline_runner._gen
                 transform = inline_runner._transform
                 assert aiter is not None
-                suspended_box = [False]
                 normal_eof = False
                 try:
                     try:
@@ -3324,14 +3353,40 @@ async def _fast_stream_response_http_parts(
                         )
                         aiter_anext = aiter.__anext__
                         while not cancel_stream_requested:
-                            suspended_box[0] = False
-                            try:
-                                raw_item = await _await_track_suspend(
-                                    aiter_anext(), suspended_box
-                                )
-                            except StopAsyncIteration:
-                                normal_eof = True
-                                break
+                            suspended = False
+                            aw_next: Any = aiter_anext()
+                            aw_next_type = type(aw_next)
+                            if (
+                                aw_next_type is _ASYNC_GEN_ASEND_TYPE
+                                or aw_next_type is types.CoroutineType
+                            ):
+                                try:
+                                    first_y = aw_next.send(None)
+                                except StopIteration as stop:
+                                    raw_item = stop.value
+                                except StopAsyncIteration:
+                                    normal_eof = True
+                                    break
+                                else:
+                                    suspended = True
+                                    try:
+                                        raw_item = await _finish_suspended_coro(
+                                            aw_next, first_y
+                                        )
+                                    except StopAsyncIteration:
+                                        normal_eof = True
+                                        break
+                            else:
+                                suspended_box_fb = [False]
+                                try:
+                                    raw_item = await _await_track_suspend(
+                                        aw_next, suspended_box_fb
+                                    )
+                                except StopAsyncIteration:
+                                    normal_eof = True
+                                    break
+                                if suspended_box_fb[0]:
+                                    suspended = True
                             if cancel_stream_requested:
                                 break
                             chunk = (
@@ -3345,19 +3400,29 @@ async def _fast_stream_response_http_parts(
                                 and not isinstance(chunk, bytes | memoryview)
                             ):
                                 chunk = chunk.encode(charset)
-                            await _await_track_suspend(
-                                send(
-                                    {
-                                        "type": "http.response.body",
-                                        "body": chunk,
-                                        "more_body": True,
-                                    }
-                                ),
-                                suspended_box,
+                            aw_send: Any = send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": chunk,
+                                    "more_body": True,
+                                }
                             )
+                            if type(aw_send) is types.CoroutineType:
+                                try:
+                                    first_sy = aw_send.send(None)
+                                except StopIteration:
+                                    pass
+                                else:
+                                    suspended = True
+                                    await _finish_suspended_coro(aw_send, first_sy)
+                            else:
+                                suspended_box_fb = [False]
+                                await _await_track_suspend(aw_send, suspended_box_fb)
+                                if suspended_box_fb[0]:
+                                    suspended = True
                             if cancel_stream_requested:
                                 break
-                            if not suspended_box[0]:
+                            if not suspended:
                                 await _yield_once()
                         if normal_eof and not cancel_stream_requested:
                             await send(
@@ -5320,6 +5385,18 @@ class _SyncStreamAsyncBridge:
         if close_exc is not None and not is_raw_cancel:
             raise close_exc
 
+    async def _aexit_close(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: types.TracebackType | None,
+    ) -> Literal[False]:
+        await self.aclose()
+        return False
+
+
+_DEFAULT_SYNC_BRIDGE_ACLOSE: Any = _SyncStreamAsyncBridge.aclose
+
 
 class _AsyncGeneratorStreamRunner:
     """Pull-on-demand async generator runner backed by a standalone asyncio Task.
@@ -5542,6 +5619,15 @@ class _AsyncGeneratorStreamRunner:
                 self._gen = None
                 self._transform = None
 
+    async def _aexit_close(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: types.TracebackType | None,
+    ) -> Literal[False]:
+        await self.aclose()
+        return False
+
 
 _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE: Any = _AsyncGeneratorStreamRunner.aclose
 
@@ -5734,7 +5820,9 @@ class _AsyncSSEProducer:
         self._transform: Callable[[Any], bytes] | None = transform
         self._loop = loop
         self._host_task: asyncio.Task[Any] | None = host_task
-        self._channel = _AsyncSSEChannel(loop)
+        channel = _AsyncSSEChannel(loop)
+        channel._producer_woken = True
+        self._channel = channel
         self._closing = False
         self._finishing = False
         self._cleanup_done = False
@@ -5772,7 +5860,20 @@ class _AsyncSSEProducer:
                             break
             finally:
                 self._finishing = True
-                await self._cleanup()
+                if not self._cleanup_done:
+                    aiter_f = self._aiter
+                    gen_f = self._gen
+                    if (
+                        type(aiter_f) is types.AsyncGeneratorType
+                        and aiter_f is gen_f
+                        and aiter_f.ag_frame is None
+                    ):
+                        self._cleanup_done = True
+                        self._aiter = None
+                        self._gen = None
+                        self._transform = None
+                    else:
+                        await self._cleanup()
         except asyncio.CancelledError as cancel_exc:
             if not self._closing:
                 final_exc = cancel_exc
@@ -5864,6 +5965,28 @@ class _AsyncSSEProducer:
         return False
 
 
+_DEFAULT_ASYNC_SSE_PRODUCER_AEXIT: Any = _AsyncSSEProducer.__aexit__
+
+
+def _push_stream_aexit_callback_fast(
+    async_exit_stack: AsyncExitStack,
+    aexit_cb: Callable[..., Awaitable[bool]],
+) -> tuple[bool, Any] | None:
+    if (
+        type(async_exit_stack) is _DEFAULT_ASYNC_EXIT_STACK
+        and AsyncExitStack.push_async_callback
+        is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+        and _DEFAULT_ASYNC_EXIT_STACK.push_async_callback
+        is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
+        and "push_async_callback" not in async_exit_stack.__dict__
+        and type(req_cbs := async_exit_stack.__dict__.get("_exit_callbacks")) is deque
+    ):
+        entry: tuple[bool, Any] = (False, aexit_cb)
+        req_cbs.append(entry)
+        return entry
+    return None
+
+
 def _create_async_stream_content(
     gen: Any,
     async_exit_stack: AsyncExitStack,
@@ -5878,7 +6001,11 @@ def _create_async_stream_content(
     try:
         if loop is not None:
             runner = _AsyncGeneratorStreamRunner(gen, loop=loop, transform=transform)
-            async_exit_stack.push_async_callback(runner.aclose)
+            if (
+                _push_stream_aexit_callback_fast(async_exit_stack, runner._aexit_close)
+                is None
+            ):
+                async_exit_stack.push_async_callback(runner.aclose)
             return runner
         aiter: AsyncIterator[Any] = gen.__aiter__()
     except BaseException:
@@ -9203,8 +9330,10 @@ class _FastJsonlItemSerializer:
         "_req_send",
         "_can_fast_create_req",
         "_ta",
+        "_exact_cls",
         "_validator",
         "_validate_python",
+        "_check_vp_slot",
         "_serializer",
         "_to_json",
     )
@@ -9224,26 +9353,13 @@ class _FastJsonlItemSerializer:
         self._receive = receive
         self._req_send = req_send
         self._can_fast_create_req = can_fast_create_req
-        stream_item_field = app.stream_item_field
-        if (
-            stream_item_field is not None
-            and _CAN_FAST_STREAM_ITEM_FIELD
-            and type(stream_item_field) is ModelField
-            and type(ta := stream_item_field._type_adapter) is TypeAdapter
-        ):
-            self._ta: Any = ta
-            validator = ta.validator
-            serializer = ta.serializer
-            self._validator: Any = validator
-            self._validate_python: Any = validator.validate_python
-            self._serializer: Any = serializer
-            self._to_json: Any = serializer.to_json
-        else:
-            self._ta = None
-            self._validator = None
-            self._validate_python = None
-            self._serializer = None
-            self._to_json = None
+        self._ta: Any = app._fast_stream_ta
+        self._exact_cls: type[BaseModel] | None = app._fast_stream_exact_cls
+        self._validator: Any = app._fast_stream_validator
+        self._validate_python: Any = app._fast_stream_validate_python
+        self._check_vp_slot: bool = app._fast_stream_check_vp_slot
+        self._serializer: Any = app._fast_stream_serializer
+        self._to_json: Any = app._fast_stream_to_json
 
     def _get_request(self) -> Request:
         req = self._request
@@ -9278,29 +9394,37 @@ class _FastJsonlItemSerializer:
                 and ModelField.serialize_json is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
                 and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
                 and TypeAdapter.dump_json is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
-                and "validate" not in sf.__dict__
-                and "serialize_json" not in sf.__dict__
-                and "validate_python" not in ta.__dict__
-                and "dump_json" not in ta.__dict__
+                and "validate" not in (sf_dict := sf.__dict__)
+                and "serialize_json" not in sf_dict
+                and "validate_python" not in (ta_dict := ta.__dict__)
+                and "dump_json" not in ta_dict
                 and ta.validator is self._validator
                 and ta.serializer is self._serializer
+                and (
+                    not self._check_vp_slot
+                    or ta.validator.validate_python is self._validate_python
+                )
             ):
-                stream_errors: list[dict[str, Any]] | None = None
-                try:
-                    value = self._validate_python(item, from_attributes=True)
-                except ValidationError as exc:
-                    stream_errors = _regenerate_error_with_loc(
-                        errors=exc.errors(include_url=False),
-                        loc_prefix=_RESPONSE_LOC,
-                    )
-                if stream_errors is not None:
-                    raise ResponseValidationError(
-                        errors=stream_errors,
-                        body=item,
-                        endpoint_ctx=_get_request_endpoint_context(
-                            app.dependant, self._get_request()
-                        ),
-                    )
+                exact_cls = self._exact_cls
+                if exact_cls is not None and type(item) is exact_cls:
+                    value = item
+                else:
+                    stream_errors: list[dict[str, Any]] | None = None
+                    try:
+                        value = self._validate_python(item, from_attributes=True)
+                    except ValidationError as exc:
+                        stream_errors = _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False),
+                            loc_prefix=_RESPONSE_LOC,
+                        )
+                    if stream_errors is not None:
+                        raise ResponseValidationError(
+                            errors=stream_errors,
+                            body=item,
+                            endpoint_ctx=_get_request_endpoint_context(
+                                app.dependant, self._get_request()
+                            ),
+                        )
                 if app.default_stream_ser_flags:
                     data_bytes: bytes = self._to_json(value, by_alias=True)
                 else:
@@ -9314,6 +9438,26 @@ class _FastJsonlItemSerializer:
                         exclude_none=app.response_model_exclude_none,
                     )
                 return data_bytes + b"\n"
+        elif (
+            app.stream_item_field is None
+            and _CAN_FAST_C_JSON_STREAM
+            and jsonable_encoder is _DEFAULT_JSONABLE_ENCODER
+            and json.dumps is _DEFAULT_JSON_DUMPS
+            and json.JSONEncoder is _DEFAULT_JSON_ENCODER
+            and json.JSONEncoder.__new__ is object.__new__
+            and json.JSONEncoder.__init__ is _DEFAULT_JSON_ENCODER_INIT
+            and json.JSONEncoder.encode is _DEFAULT_JSON_ENCODER_ENCODE
+            and json.JSONEncoder.iterencode is _DEFAULT_JSON_ENCODER_ITERENCODE
+            and json.JSONEncoder.default is _DEFAULT_JSON_ENCODER_DEFAULT_METHOD
+            and json.JSONEncoder.item_separator == ", "
+            and json.JSONEncoder.key_separator == ": "
+            and _JSON_ENCODER_NS.get("c_make_encoder") is _DEFAULT_C_MAKE_ENCODER
+            and _JSON_ENCODER_NS.get("encode_basestring_ascii")
+            is _DEFAULT_ENCODE_BASESTRING_ASCII
+        ):
+            fast_stream_bytes = _try_serialize_stream_json_bytes(item)
+            if fast_stream_bytes is not None:
+                return fast_stream_bytes + b"\n"
         return (
             _serialize_stream_data_item(
                 item,
@@ -9340,8 +9484,10 @@ class _FastSSEItemSerializer:
         "_req_send",
         "_can_fast_create_req",
         "_ta",
+        "_exact_cls",
         "_validator",
         "_validate_python",
+        "_check_vp_slot",
         "_serializer",
         "_to_json",
     )
@@ -9361,26 +9507,13 @@ class _FastSSEItemSerializer:
         self._receive = receive
         self._req_send = req_send
         self._can_fast_create_req = can_fast_create_req
-        stream_item_field = app.stream_item_field
-        if (
-            stream_item_field is not None
-            and _CAN_FAST_STREAM_ITEM_FIELD
-            and type(stream_item_field) is ModelField
-            and type(ta := stream_item_field._type_adapter) is TypeAdapter
-        ):
-            self._ta: Any = ta
-            validator = ta.validator
-            serializer = ta.serializer
-            self._validator: Any = validator
-            self._validate_python: Any = validator.validate_python
-            self._serializer: Any = serializer
-            self._to_json: Any = serializer.to_json
-        else:
-            self._ta = None
-            self._validator = None
-            self._validate_python = None
-            self._serializer = None
-            self._to_json = None
+        self._ta: Any = app._fast_stream_ta
+        self._exact_cls: type[BaseModel] | None = app._fast_stream_exact_cls
+        self._validator: Any = app._fast_stream_validator
+        self._validate_python: Any = app._fast_stream_validate_python
+        self._check_vp_slot: bool = app._fast_stream_check_vp_slot
+        self._serializer: Any = app._fast_stream_serializer
+        self._to_json: Any = app._fast_stream_to_json
 
     def _get_request(self) -> Request:
         req = self._request
@@ -9505,29 +9638,37 @@ class _FastSSEItemSerializer:
                 and ModelField.serialize_json is _DEFAULT_MODEL_FIELD_SERIALIZE_JSON
                 and TypeAdapter.validate_python is _DEFAULT_TYPE_ADAPTER_VALIDATE_PYTHON
                 and TypeAdapter.dump_json is _DEFAULT_TYPE_ADAPTER_DUMP_JSON
-                and "validate" not in sf.__dict__
-                and "serialize_json" not in sf.__dict__
-                and "validate_python" not in ta.__dict__
-                and "dump_json" not in ta.__dict__
+                and "validate" not in (sf_dict := sf.__dict__)
+                and "serialize_json" not in sf_dict
+                and "validate_python" not in (ta_dict := ta.__dict__)
+                and "dump_json" not in ta_dict
                 and ta.validator is self._validator
                 and ta.serializer is self._serializer
+                and (
+                    not self._check_vp_slot
+                    or ta.validator.validate_python is self._validate_python
+                )
             ):
-                stream_errors: list[dict[str, Any]] | None = None
-                try:
-                    value = self._validate_python(item, from_attributes=True)
-                except ValidationError as exc:
-                    stream_errors = _regenerate_error_with_loc(
-                        errors=exc.errors(include_url=False),
-                        loc_prefix=_RESPONSE_LOC,
-                    )
-                if stream_errors is not None:
-                    raise ResponseValidationError(
-                        errors=stream_errors,
-                        body=item,
-                        endpoint_ctx=_get_request_endpoint_context(
-                            app.dependant, self._get_request()
-                        ),
-                    )
+                exact_cls = self._exact_cls
+                if exact_cls is not None and type(item) is exact_cls:
+                    value = item
+                else:
+                    stream_errors: list[dict[str, Any]] | None = None
+                    try:
+                        value = self._validate_python(item, from_attributes=True)
+                    except ValidationError as exc:
+                        stream_errors = _regenerate_error_with_loc(
+                            errors=exc.errors(include_url=False),
+                            loc_prefix=_RESPONSE_LOC,
+                        )
+                    if stream_errors is not None:
+                        raise ResponseValidationError(
+                            errors=stream_errors,
+                            body=item,
+                            endpoint_ctx=_get_request_endpoint_context(
+                                app.dependant, self._get_request()
+                            ),
+                        )
                 if app.default_stream_ser_flags:
                     data_bytes_out = self._to_json(value, by_alias=True)
                 else:
@@ -10004,6 +10145,24 @@ _CAN_FAST_DUMP_JSON_RESPONSE: bool = (
 )
 
 
+def _can_inline_streaming_response_globals() -> bool:
+    return (
+        _CAN_FAST_STREAMING_RESPONSE_CALL
+        and _DEFAULT_STREAMING_RESPONSE.__call__ is _DEFAULT_STREAMING_RESPONSE_CALL
+        and _DEFAULT_STREAMING_RESPONSE.stream_response
+        is _DEFAULT_STREAMING_RESPONSE_STREAM
+        and _DEFAULT_STREAMING_RESPONSE.listen_for_disconnect
+        is _DEFAULT_STREAMING_RESPONSE_LISTEN
+        and _DEFAULT_STREAMING_RESPONSE.charset == "utf-8"
+        and _STARLETTE_RESPONSES_NS.get("create_collapsing_task_group")
+        is _DEFAULT_CREATE_COLLAPSING_TG
+        and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
+        is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
+        and anyio.create_task_group is _DEFAULT_ANYIO_CREATE_TASK_GROUP
+        and _STARLETTE_UTILS_NS.get("anyio") is anyio
+    )
+
+
 class _FusedAPIRouteApp:
     __slots__ = (
         "dependant",
@@ -10043,6 +10202,13 @@ class _FusedAPIRouteApp:
         "_fast_resp_validator",
         "_fast_resp_vp",
         "_fast_resp_serializer",
+        "_fast_stream_ta",
+        "_fast_stream_exact_cls",
+        "_fast_stream_validator",
+        "_fast_stream_validate_python",
+        "_fast_stream_check_vp_slot",
+        "_fast_stream_serializer",
+        "_fast_stream_to_json",
         "is_streaming_endpoint",
         "_fallback_handler",
     )
@@ -10183,6 +10349,42 @@ class _FusedAPIRouteApp:
             self._fast_resp_validator = None
             self._fast_resp_vp = None
             self._fast_resp_serializer = None
+        if (
+            stream_item_field is not None
+            and _CAN_FAST_STREAM_ITEM_FIELD
+            and type(stream_item_field) is ModelField
+            and type(s_ta := stream_item_field._type_adapter) is TypeAdapter
+            and (
+                type(s_val := s_ta.validator) is _PydanticSchemaValidator
+                or (
+                    _PydanticPluggableSchemaValidator is not None
+                    and type(s_val) is _PydanticPluggableSchemaValidator
+                )
+            )
+            and type(s_ser := s_ta.serializer) is _PydanticSchemaSerializer
+        ):
+            self._fast_stream_ta: Any = s_ta
+            self._fast_stream_validator: Any = s_val
+            self._fast_stream_validate_python: Any = s_val.validate_python
+            self._fast_stream_check_vp_slot: bool = (
+                type(s_val) is not _PydanticSchemaValidator
+            )
+            self._fast_stream_serializer: Any = s_ser
+            self._fast_stream_to_json: Any = s_ser.to_json
+            s_exact_mode, s_exact_cls, _, _, _, _ = (
+                _extract_exact_response_model_fast_spec(stream_item_field)
+            )
+            self._fast_stream_exact_cls: type[BaseModel] | None = (
+                s_exact_cls if s_exact_mode == _EXACT_RESP_MODE_MODEL else None
+            )
+        else:
+            self._fast_stream_ta = None
+            self._fast_stream_exact_cls = None
+            self._fast_stream_validator = None
+            self._fast_stream_validate_python = None
+            self._fast_stream_check_vp_slot = False
+            self._fast_stream_serializer = None
+            self._fast_stream_to_json = None
         self.is_streaming_endpoint = (
             self.is_sse_stream or is_json_stream or self.is_async_gen or self.is_gen
         )
@@ -10204,8 +10406,7 @@ class _FusedAPIRouteApp:
         lookup_exc_handler = _DEFAULT_LOOKUP_EXCEPTION_HANDLER
         try:
             fast_entry_ok = (
-                _CAN_FAST_REQUEST_RESPONSE
-                and lookup_exc_handler is not None
+                _CAN_FAST_FUSED_ENTRY
                 and wrap_app_handling_exceptions
                 is _DEFAULT_WRAP_APP_HANDLING_EXCEPTIONS
                 and _STARLETTE_EXC_HANDLER_NS["HTTPException"] is HTTPException
@@ -10213,7 +10414,6 @@ class _FusedAPIRouteApp:
                 is lookup_exc_handler
                 and _STARLETTE_EXC_HANDLER_NS["is_async_callable"] is is_async_callable
                 and _STARLETTE_EXC_HANDLER_NS["run_in_threadpool"] is run_in_threadpool
-                and _CAN_FAST_EXIT_EMPTY_ASTACK
                 and AsyncExitStack is _DEFAULT_ASYNC_EXIT_STACK
                 and (
                     trusted_from_fastapi
@@ -10304,15 +10504,14 @@ class _FusedAPIRouteApp:
             or previous_inner_astack is not _SCOPE_MISSING
             or previous_function_astack is not _SCOPE_MISSING
             or not can_fast_create_req
+            or not _CAN_FAST_REQ_AND_ACCESSORS
             or Request.headers is not _DEFAULT_HTTP_CONN_HEADERS
             or Request.query_params is not _DEFAULT_HTTP_CONN_QUERY_PARAMS
             or Request.cookies is not _DEFAULT_HTTP_CONN_COOKIES
             or Request.path_params is not _DEFAULT_HTTP_CONN_PATH_PARAMS
-            or not _CAN_FAST_HEADERS
             or Headers is not _DEFAULT_HEADERS
             or _DEFAULT_HEADERS.__init__ is not _DEFAULT_HEADERS_INIT
             or _STARLETTE_REQ_QP_NS.get("Headers") is not _DEFAULT_HEADERS
-            or not _CAN_FAST_QUERY_PARAMS
             or _DEFAULT_QUERY_PARAMS.__init__ is not _DEFAULT_QUERY_PARAMS_INIT
             or _STARLETTE_REQ_QP_NS.get("QueryParams") is not _DEFAULT_QUERY_PARAMS
         )
@@ -10357,6 +10556,7 @@ class _FusedAPIRouteApp:
                         stream_content: Any = None
                         stream_bg: Any = None
                         inline_cb_entry: Any = None
+                        inline_sse_producer: _AsyncSSEProducer | None = None
                         try:
                             if need_all_stacks or (
                                 cached_plan is not None and cached_plan.has_function_gen
@@ -10784,7 +10984,6 @@ class _FusedAPIRouteApp:
 
                                     can_inline_sr = (
                                         dep_fast_ok
-                                        and _CAN_FAST_STREAMING_RESPONSE_CALL
                                         and _CAN_FAST_SYNC_STREAM_BRIDGE
                                         and StreamingResponse
                                         is _DEFAULT_STREAMING_RESPONSE
@@ -10793,24 +10992,7 @@ class _FusedAPIRouteApp:
                                         is _DEFAULT_STREAMING_RESPONSE_INIT
                                         and StreamingResponse.init_headers
                                         is _DEFAULT_JSON_RESPONSE_INIT_HEADERS
-                                        and StreamingResponse.__call__
-                                        is _DEFAULT_STREAMING_RESPONSE_CALL
-                                        and StreamingResponse.stream_response
-                                        is _DEFAULT_STREAMING_RESPONSE_STREAM
-                                        and StreamingResponse.listen_for_disconnect
-                                        is _DEFAULT_STREAMING_RESPONSE_LISTEN
-                                        and StreamingResponse.charset == "utf-8"
-                                        and _STARLETTE_RESPONSES_NS.get(
-                                            "create_collapsing_task_group"
-                                        )
-                                        is _DEFAULT_CREATE_COLLAPSING_TG
-                                        and _STARLETTE_RESPONSES_NS.get(
-                                            "ClientDisconnect"
-                                        )
-                                        is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
-                                        and anyio.create_task_group
-                                        is _DEFAULT_ANYIO_CREATE_TASK_GROUP
-                                        and _STARLETTE_UTILS_NS.get("anyio") is anyio
+                                        and _can_inline_streaming_response_globals()
                                     )
 
                                     if self.is_sse_stream:
@@ -10847,9 +11029,33 @@ class _FusedAPIRouteApp:
                                                     host_task=sse_unscoped_host[1],
                                                     transform=sse_serializer,
                                                 )
-                                                request_stack.push_async_exit(
-                                                    sse_producer.__aexit__
-                                                )
+                                                if (
+                                                    type(request_stack)
+                                                    is _DEFAULT_ASYNC_EXIT_STACK
+                                                    and AsyncExitStack.push_async_exit
+                                                    is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_EXIT
+                                                    and _DEFAULT_ASYNC_EXIT_STACK.push_async_exit
+                                                    is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_EXIT
+                                                    and "push_async_exit"
+                                                    not in request_stack.__dict__
+                                                    and type(
+                                                        sse_cbs
+                                                        := request_stack.__dict__.get(
+                                                            "_exit_callbacks"
+                                                        )
+                                                    )
+                                                    is deque
+                                                ):
+                                                    inline_cb_entry = (
+                                                        False,
+                                                        sse_producer.__aexit__,
+                                                    )
+                                                    sse_cbs.append(inline_cb_entry)
+                                                    inline_sse_producer = sse_producer
+                                                else:
+                                                    request_stack.push_async_exit(
+                                                        sse_producer.__aexit__
+                                                    )
                                                 stream_content = sse_producer._channel
                                                 sse_fast_asyncio = True
                                             else:
@@ -10870,9 +11076,16 @@ class _FusedAPIRouteApp:
                                                         keepalive=True,
                                                     )
                                                 )
-                                                request_stack.push_async_callback(
-                                                    sync_sse_bridge.aclose
+                                                inline_cb_entry = (
+                                                    _push_stream_aexit_callback_fast(
+                                                        request_stack,
+                                                        sync_sse_bridge._aexit_close,
+                                                    )
                                                 )
+                                                if inline_cb_entry is None:
+                                                    request_stack.push_async_callback(
+                                                        sync_sse_bridge.aclose
+                                                    )
                                                 stream_content = sync_sse_bridge
                                                 sse_fast_asyncio = True
                                             else:
@@ -10939,51 +11152,26 @@ class _FusedAPIRouteApp:
                                                 is _AsyncGeneratorStreamRunner
                                             ):
                                                 jsonl_fast_asyncio = True
+                                                req_cbs = request_stack.__dict__.get(
+                                                    "_exit_callbacks"
+                                                )
                                                 if (
-                                                    AsyncExitStack.push_async_callback
-                                                    is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
-                                                    and "push_async_callback"
-                                                    not in request_stack.__dict__
-                                                    and _AsyncGeneratorStreamRunner.aclose
-                                                    is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
-                                                ):
-                                                    req_cbs = (
-                                                        request_stack.__dict__.get(
-                                                            "_exit_callbacks"
-                                                        )
+                                                    type(req_cbs) is deque
+                                                    and req_cbs
+                                                    and type(cand_entry := req_cbs[-1])
+                                                    is tuple
+                                                    and len(cand_entry) == 2
+                                                    and cand_entry[0] is False
+                                                    and getattr(
+                                                        cand_entry[1], "__self__", None
                                                     )
-                                                    if (
-                                                        type(req_cbs) is deque
-                                                        and req_cbs
-                                                    ):
-                                                        cand_entry = req_cbs[-1]
-                                                        cand_wrapped = (
-                                                            getattr(
-                                                                cand_entry[1],
-                                                                "__wrapped__",
-                                                                None,
-                                                            )
-                                                            if type(cand_entry) is tuple
-                                                            and len(cand_entry) == 2
-                                                            and cand_entry[0] is False
-                                                            else None
-                                                        )
-                                                        if (
-                                                            cand_wrapped is not None
-                                                            and getattr(
-                                                                cand_wrapped,
-                                                                "__self__",
-                                                                None,
-                                                            )
-                                                            is stream_content
-                                                            and getattr(
-                                                                cand_wrapped,
-                                                                "__func__",
-                                                                None,
-                                                            )
-                                                            is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
-                                                        ):
-                                                            inline_cb_entry = cand_entry
+                                                    is stream_content
+                                                    and getattr(
+                                                        cand_entry[1], "__func__", None
+                                                    )
+                                                    is _AsyncGeneratorStreamRunner._aexit_close
+                                                ):
+                                                    inline_cb_entry = cand_entry
                                         else:
                                             sync_jsonl_loop = _get_sync_bridge_loop(
                                                 StreamingResponse
@@ -10996,9 +11184,16 @@ class _FusedAPIRouteApp:
                                                         transform=jsonl_serializer,
                                                     )
                                                 )
-                                                request_stack.push_async_callback(
-                                                    sync_jsonl_bridge.aclose
+                                                inline_cb_entry = (
+                                                    _push_stream_aexit_callback_fast(
+                                                        request_stack,
+                                                        sync_jsonl_bridge._aexit_close,
+                                                    )
                                                 )
+                                                if inline_cb_entry is None:
+                                                    request_stack.push_async_callback(
+                                                        sync_jsonl_bridge.aclose
+                                                    )
                                                 stream_content = sync_jsonl_bridge
                                                 jsonl_fast_asyncio = True
                                             else:
@@ -11050,55 +11245,36 @@ class _FusedAPIRouteApp:
                                                 is _AsyncGeneratorStreamRunner
                                             ):
                                                 raw_fast_asyncio = True
-                                                if (
-                                                    AsyncExitStack.push_async_callback
-                                                    is _DEFAULT_ASYNC_EXIT_STACK_PUSH_ASYNC_CALLBACK
-                                                    and "push_async_callback"
-                                                    not in request_stack.__dict__
-                                                    and _AsyncGeneratorStreamRunner.aclose
-                                                    is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
-                                                ):
-                                                    req_cbs_raw = (
-                                                        request_stack.__dict__.get(
-                                                            "_exit_callbacks"
-                                                        )
+                                                req_cbs_raw = (
+                                                    request_stack.__dict__.get(
+                                                        "_exit_callbacks"
                                                     )
-                                                    if (
-                                                        type(req_cbs_raw) is deque
-                                                        and req_cbs_raw
-                                                    ):
-                                                        cand_entry_raw = req_cbs_raw[-1]
-                                                        cand_wrapped_raw = (
-                                                            getattr(
-                                                                cand_entry_raw[1],
-                                                                "__wrapped__",
-                                                                None,
-                                                            )
-                                                            if type(cand_entry_raw)
-                                                            is tuple
-                                                            and len(cand_entry_raw) == 2
-                                                            and cand_entry_raw[0]
-                                                            is False
-                                                            else None
-                                                        )
-                                                        if (
-                                                            cand_wrapped_raw is not None
-                                                            and getattr(
-                                                                cand_wrapped_raw,
-                                                                "__self__",
-                                                                None,
-                                                            )
-                                                            is stream_content
-                                                            and getattr(
-                                                                cand_wrapped_raw,
-                                                                "__func__",
-                                                                None,
-                                                            )
-                                                            is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
-                                                        ):
-                                                            inline_cb_entry = (
-                                                                cand_entry_raw
-                                                            )
+                                                )
+                                                if (
+                                                    type(req_cbs_raw) is deque
+                                                    and req_cbs_raw
+                                                    and type(
+                                                        cand_entry_raw := req_cbs_raw[
+                                                            -1
+                                                        ]
+                                                    )
+                                                    is tuple
+                                                    and len(cand_entry_raw) == 2
+                                                    and cand_entry_raw[0] is False
+                                                    and getattr(
+                                                        cand_entry_raw[1],
+                                                        "__self__",
+                                                        None,
+                                                    )
+                                                    is stream_content
+                                                    and getattr(
+                                                        cand_entry_raw[1],
+                                                        "__func__",
+                                                        None,
+                                                    )
+                                                    is _AsyncGeneratorStreamRunner._aexit_close
+                                                ):
+                                                    inline_cb_entry = cand_entry_raw
                                         else:
                                             sync_raw_loop = _get_sync_bridge_loop(
                                                 self.actual_response_class
@@ -11110,9 +11286,16 @@ class _FusedAPIRouteApp:
                                                         loop=sync_raw_loop,
                                                     )
                                                 )
-                                                request_stack.push_async_callback(
-                                                    sync_raw_bridge.aclose
+                                                inline_cb_entry = (
+                                                    _push_stream_aexit_callback_fast(
+                                                        request_stack,
+                                                        sync_raw_bridge._aexit_close,
+                                                    )
                                                 )
+                                                if inline_cb_entry is None:
+                                                    request_stack.push_async_callback(
+                                                        sync_raw_bridge.aclose
+                                                    )
                                                 stream_content = sync_raw_bridge
                                                 raw_fast_asyncio = True
                                             else:
@@ -11214,25 +11397,7 @@ class _FusedAPIRouteApp:
                         if has_fast_stream:
                             if (
                                 not stream_toctou_dirty
-                                or (
-                                    _CAN_FAST_STREAMING_RESPONSE_CALL
-                                    and _DEFAULT_STREAMING_RESPONSE.__call__
-                                    is _DEFAULT_STREAMING_RESPONSE_CALL
-                                    and _DEFAULT_STREAMING_RESPONSE.stream_response
-                                    is _DEFAULT_STREAMING_RESPONSE_STREAM
-                                    and _DEFAULT_STREAMING_RESPONSE.listen_for_disconnect
-                                    is _DEFAULT_STREAMING_RESPONSE_LISTEN
-                                    and _DEFAULT_STREAMING_RESPONSE.charset == "utf-8"
-                                    and _STARLETTE_RESPONSES_NS.get(
-                                        "create_collapsing_task_group"
-                                    )
-                                    is _DEFAULT_CREATE_COLLAPSING_TG
-                                    and _STARLETTE_RESPONSES_NS.get("ClientDisconnect")
-                                    is _DEFAULT_STARLETTE_CLIENT_DISCONNECT
-                                    and anyio.create_task_group
-                                    is _DEFAULT_ANYIO_CREATE_TASK_GROUP
-                                    and _STARLETTE_UTILS_NS.get("anyio") is anyio
-                                )
+                                or _can_inline_streaming_response_globals()
                             ) and await _fast_stream_response_http_parts(
                                 stream_status,
                                 stream_headers,
@@ -11247,14 +11412,6 @@ class _FusedAPIRouteApp:
                             ):
                                 if (
                                     inline_cb_entry is not None
-                                    and type(stream_content)
-                                    is _AsyncGeneratorStreamRunner
-                                    and _AsyncGeneratorStreamRunner.aclose
-                                    is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
-                                    and stream_content._closed
-                                    and stream_content._task is None
-                                    and stream_content._aiter is None
-                                    and stream_content._gen is None
                                     and type(
                                         req_cbs_pop := request_stack.__dict__.get(
                                             "_exit_callbacks"
@@ -11264,7 +11421,54 @@ class _FusedAPIRouteApp:
                                     and req_cbs_pop
                                     and req_cbs_pop[-1] is inline_cb_entry
                                 ):
-                                    req_cbs_pop.pop()
+                                    if (
+                                        type(stream_content)
+                                        is _AsyncGeneratorStreamRunner
+                                        and _AsyncGeneratorStreamRunner.aclose
+                                        is _DEFAULT_ASYNC_GEN_RUNNER_ACLOSE
+                                        and stream_content._closed
+                                        and stream_content._task is None
+                                        and stream_content._aiter is None
+                                        and stream_content._gen is None
+                                    ):
+                                        req_cbs_pop.pop()
+                                    elif (
+                                        type(stream_content) is _SyncStreamAsyncBridge
+                                        and _SyncStreamAsyncBridge.aclose
+                                        is _DEFAULT_SYNC_BRIDGE_ACLOSE
+                                        and stream_content._closed
+                                        and stream_content._done
+                                        and not stream_content._raw_cancelled
+                                        and not stream_content._worker_active
+                                        and stream_content._worker_task is None
+                                        and stream_content._exc is None
+                                        and stream_content._close_exc is None
+                                        and stream_content._iter is None
+                                        and stream_content._gen is None
+                                    ):
+                                        req_cbs_pop.pop()
+                                    elif (
+                                        inline_sse_producer is not None
+                                        and _AsyncSSEProducer.__aexit__
+                                        is _DEFAULT_ASYNC_SSE_PRODUCER_AEXIT
+                                        and (sse_t := inline_sse_producer._task)
+                                        is not None
+                                        and sse_t.done()
+                                        and not sse_t.cancelled()
+                                        and sse_t.exception() is None
+                                        and inline_sse_producer._cleanup_done
+                                        and inline_sse_producer._exc is None
+                                        and not inline_sse_producer._cancelled_host
+                                        and inline_sse_producer._channel._exc is None
+                                    ):
+                                        inline_sse_producer._closing = True
+                                        inline_sse_producer._channel.close_receive()
+                                        inline_sse_producer._task = None
+                                        inline_sse_producer._host_task = None
+                                        inline_sse_producer._gen = None
+                                        inline_sse_producer._aiter = None
+                                        inline_sse_producer._transform = None
+                                        req_cbs_pop.pop()
                             else:
                                 if manage_mw_astack and mw_stack is None:
                                     mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
