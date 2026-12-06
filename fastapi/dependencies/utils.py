@@ -4737,6 +4737,7 @@ async def _solve_dependant(
     return values, errors, background_tasks, response, subtree_cacheable
 
 
+_DEFAULT_SOLVE_DEPENDANT: Any = _solve_dependant
 _AncestorFrame = tuple[Dependant | None, int, tuple[tuple[str, int], ...]]
 
 
@@ -9337,6 +9338,19 @@ class _RootPlan:
     oauth_scope_str: str
 
 
+def _overrides_disjoint(
+    overrides: dict[Any, Any],
+    step_calls: tuple[Callable[..., Any], ...],
+) -> bool:
+    try:
+        for call in step_calls:
+            if call in overrides:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class _CompiledSolvePlan:
     plan_version: int
@@ -9349,6 +9363,7 @@ class _CompiledSolvePlan:
     exposes_connection_to_user: bool
     has_function_gen: bool
     has_request_gen: bool
+    hashable_step_calls: tuple[Callable[..., Any], ...] | None
 
 
 _UNCOMPILABLE_PLAN = object()
@@ -9942,6 +9957,23 @@ def _compile_solve_plan(
         oauth_scopes=root_oauth_scopes,
         oauth_scope_str=" ".join(root_oauth_scopes) if root_oauth_scopes else "",
     )
+    hashable_calls_list: list[Callable[..., Any]] = []
+    seen_step_call_ids: set[int] = set()
+    all_calls_hashable = True
+    for st in steps_tuple:
+        st_call = st.call
+        st_call_id = id(st_call)
+        if st_call_id not in seen_step_call_ids:
+            try:
+                hash(st_call)
+            except Exception:
+                all_calls_hashable = False
+                break
+            seen_step_call_ids.add(st_call_id)
+            hashable_calls_list.append(st_call)
+    hashable_step_calls: tuple[Callable[..., Any], ...] | None = (
+        tuple(hashable_calls_list) if all_calls_hashable else None
+    )
     return _CompiledSolvePlan(
         plan_version=start_version,
         steps=steps_tuple,
@@ -9953,6 +9985,7 @@ def _compile_solve_plan(
         exposes_connection_to_user=exposes_connection_to_user,
         has_function_gen=has_function_gen,
         has_request_gen=has_request_gen,
+        hashable_step_calls=hashable_step_calls,
     )
 
 
@@ -11352,11 +11385,19 @@ async def _execute_compiled_plan(
             dependency_cache[step.cache_key] = solved
 
         if (
-            overrides
+            (
+                overrides
+                and (
+                    type(overrides) is not dict
+                    or plan.hashable_step_calls is None
+                    or not _overrides_disjoint(overrides, plan.hashable_step_calls)
+                )
+            )
             or (
                 dependency_overrides_provider
                 and dependency_overrides_provider.dependency_overrides is not overrides
             )
+            or _solve_dependant is not _DEFAULT_SOLVE_DEPENDANT
             or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
             or (has_untracked and not _plan_is_valid(plan))
         ):
@@ -11372,11 +11413,13 @@ async def _execute_compiled_plan(
             assert request_astack is not None
             assert function_astack is not None
             if dependency_cache is None:
-                dependency_cache = {
-                    steps[i].cache_key: slots[i]
-                    for i in range(idx + 1)
-                    if steps[i].write_cache
-                }
+                dependency_cache = {}
+                for i in range(idx + 1):
+                    if steps[i].write_cache:
+                        try:
+                            dependency_cache[steps[i].cache_key] = slots[i]
+                        except Exception:
+                            continue
             return await _resume_from_plan_bailout(
                 root_dependant=dependant,
                 request=request,
@@ -12100,12 +12143,20 @@ def _execute_compiled_plan_sync(
                 if dependency_cache is not None and step.write_cache:
                     dependency_cache[step.cache_key] = solved_oa
             if (
-                overrides
+                (
+                    overrides
+                    and (
+                        type(overrides) is not dict
+                        or plan.hashable_step_calls is None
+                        or not _overrides_disjoint(overrides, plan.hashable_step_calls)
+                    )
+                )
                 or (
                     dependency_overrides_provider
                     and dependency_overrides_provider.dependency_overrides
                     is not overrides
                 )
+                or _solve_dependant is not _DEFAULT_SOLVE_DEPENDANT
                 or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
                 or (has_untracked and not _plan_is_valid(plan))
             ):
@@ -12604,7 +12655,8 @@ async def solve_dependencies(
     if (
         dependency_cache is None
         and not _call_stack
-        and (overrides is None or (type(overrides) is dict and not overrides))
+        and _solve_dependant is _DEFAULT_SOLVE_DEPENDANT
+        and (overrides is None or type(overrides) is dict)
     ):
         root_rt = _get_dependant_runtime_cache(
             dependant=dependant,
@@ -12624,45 +12676,72 @@ async def solve_dependencies(
                     response=response,
                     dependency_cache={},
                 )
-            if cached_plan.is_sync_only:
-                sync_solved = _execute_compiled_plan_sync(
-                    plan=cached_plan,
-                    request=request,
-                    body=body,
-                    background_tasks=background_tasks,
-                    response=response,
-                    overrides=overrides,
-                    dependency_overrides_provider=dependency_overrides_provider,
-                    embed_body_fields=embed_body_fields,
+            if (
+                overrides is None
+                or not overrides
+                or (
+                    cached_plan.hashable_step_calls is not None
+                    and _overrides_disjoint(overrides, cached_plan.hashable_step_calls)
                 )
-                if sync_solved is not None:
-                    return sync_solved
-                overrides = (
-                    dependency_overrides_provider.dependency_overrides
-                    if dependency_overrides_provider and dependant.dependencies
-                    else None
-                )
-                if not (
-                    (overrides is None or (type(overrides) is dict and not overrides))
-                    and cached_plan.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
-                    and (not cached_plan.untracked_lists or _plan_is_valid(cached_plan))
-                ):
-                    cached_plan = None
-            if isinstance(cached_plan, _CompiledSolvePlan):
-                return await _execute_compiled_plan(
-                    plan=cached_plan,
-                    dependant=dependant,
-                    request=request,
-                    body=body,
-                    background_tasks=background_tasks,
-                    response=response,
-                    overrides=overrides,
-                    dependency_overrides_provider=dependency_overrides_provider,
-                    request_astack=request_astack,
-                    function_astack=function_astack,
-                    embed_body_fields=embed_body_fields,
-                    uses_scopes_cache=_uses_scopes_cache,
-                )
+            ):
+                if cached_plan.is_sync_only:
+                    sync_solved = _execute_compiled_plan_sync(
+                        plan=cached_plan,
+                        request=request,
+                        body=body,
+                        background_tasks=background_tasks,
+                        response=response,
+                        overrides=overrides,
+                        dependency_overrides_provider=dependency_overrides_provider,
+                        embed_body_fields=embed_body_fields,
+                    )
+                    if sync_solved is not None:
+                        return sync_solved
+                    overrides = (
+                        dependency_overrides_provider.dependency_overrides
+                        if dependency_overrides_provider and dependant.dependencies
+                        else None
+                    )
+                    if not (
+                        (
+                            overrides is None
+                            or (
+                                type(overrides) is dict
+                                and (
+                                    not overrides
+                                    or (
+                                        cached_plan.hashable_step_calls is not None
+                                        and _overrides_disjoint(
+                                            overrides, cached_plan.hashable_step_calls
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                        and _solve_dependant is _DEFAULT_SOLVE_DEPENDANT
+                        and cached_plan.plan_version
+                        == _dep_models._DEPENDANT_PLAN_VERSION
+                        and (
+                            not cached_plan.untracked_lists
+                            or _plan_is_valid(cached_plan)
+                        )
+                    ):
+                        cached_plan = None
+                if isinstance(cached_plan, _CompiledSolvePlan):
+                    return await _execute_compiled_plan(
+                        plan=cached_plan,
+                        dependant=dependant,
+                        request=request,
+                        body=body,
+                        background_tasks=background_tasks,
+                        response=response,
+                        overrides=overrides,
+                        dependency_overrides_provider=dependency_overrides_provider,
+                        request_astack=request_astack,
+                        function_astack=function_astack,
+                        embed_body_fields=embed_body_fields,
+                        uses_scopes_cache=_uses_scopes_cache,
+                    )
         else:
             pre_version = _dep_models._DEPENDANT_PLAN_VERSION
             if not (
@@ -12683,53 +12762,77 @@ async def solve_dependencies(
                                 response=response,
                                 dependency_cache={},
                             )
-                        if compiled.is_sync_only:
-                            sync_solved = _execute_compiled_plan_sync(
-                                plan=compiled,
-                                request=request,
-                                body=body,
-                                background_tasks=background_tasks,
-                                response=response,
-                                overrides=overrides,
-                                dependency_overrides_provider=dependency_overrides_provider,
-                                embed_body_fields=embed_body_fields,
-                            )
-                            if sync_solved is not None:
-                                return sync_solved
-                            overrides = (
-                                dependency_overrides_provider.dependency_overrides
-                                if dependency_overrides_provider
-                                and dependant.dependencies
-                                else None
-                            )
-                            if not (
-                                (
-                                    overrides is None
-                                    or (type(overrides) is dict and not overrides)
+                        if (
+                            overrides is None
+                            or not overrides
+                            or (
+                                compiled.hashable_step_calls is not None
+                                and _overrides_disjoint(
+                                    overrides, compiled.hashable_step_calls
                                 )
-                                and compiled.plan_version
-                                == _dep_models._DEPENDANT_PLAN_VERSION
-                                and (
-                                    not compiled.untracked_lists
-                                    or _plan_is_valid(compiled)
-                                )
-                            ):
-                                compiled = None
-                        if compiled is not None:
-                            return await _execute_compiled_plan(
-                                plan=compiled,
-                                dependant=dependant,
-                                request=request,
-                                body=body,
-                                background_tasks=background_tasks,
-                                response=response,
-                                overrides=overrides,
-                                dependency_overrides_provider=dependency_overrides_provider,
-                                request_astack=request_astack,
-                                function_astack=function_astack,
-                                embed_body_fields=embed_body_fields,
-                                uses_scopes_cache=_uses_scopes_cache,
                             )
+                        ):
+                            if compiled.is_sync_only:
+                                sync_solved = _execute_compiled_plan_sync(
+                                    plan=compiled,
+                                    request=request,
+                                    body=body,
+                                    background_tasks=background_tasks,
+                                    response=response,
+                                    overrides=overrides,
+                                    dependency_overrides_provider=dependency_overrides_provider,
+                                    embed_body_fields=embed_body_fields,
+                                )
+                                if sync_solved is not None:
+                                    return sync_solved
+                                overrides = (
+                                    dependency_overrides_provider.dependency_overrides
+                                    if dependency_overrides_provider
+                                    and dependant.dependencies
+                                    else None
+                                )
+                                if not (
+                                    (
+                                        overrides is None
+                                        or (
+                                            type(overrides) is dict
+                                            and (
+                                                not overrides
+                                                or (
+                                                    compiled.hashable_step_calls
+                                                    is not None
+                                                    and _overrides_disjoint(
+                                                        overrides,
+                                                        compiled.hashable_step_calls,
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                    and _solve_dependant is _DEFAULT_SOLVE_DEPENDANT
+                                    and compiled.plan_version
+                                    == _dep_models._DEPENDANT_PLAN_VERSION
+                                    and (
+                                        not compiled.untracked_lists
+                                        or _plan_is_valid(compiled)
+                                    )
+                                ):
+                                    compiled = None
+                            if compiled is not None:
+                                return await _execute_compiled_plan(
+                                    plan=compiled,
+                                    dependant=dependant,
+                                    request=request,
+                                    body=body,
+                                    background_tasks=background_tasks,
+                                    response=response,
+                                    overrides=overrides,
+                                    dependency_overrides_provider=dependency_overrides_provider,
+                                    request_astack=request_astack,
+                                    function_astack=function_astack,
+                                    embed_body_fields=embed_body_fields,
+                                    uses_scopes_cache=_uses_scopes_cache,
+                                )
                 elif _dep_models._DEPENDANT_PLAN_VERSION == pre_version:
                     object.__setattr__(
                         root_rt,

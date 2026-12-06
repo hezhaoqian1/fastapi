@@ -24,9 +24,11 @@ All 6 locks pass identically on baseline `f2fe823` BEFORE any PR #93 production 
 
 import asyncio
 import collections
+import cProfile
 import gc
 import inspect
 import json
+import pstats
 import threading
 import weakref
 from collections.abc import AsyncIterator, Iterator, MutableMapping
@@ -37,6 +39,7 @@ from fastapi import (
     Depends,
     FastAPI,
     Header,
+    HTTPException,
     Query,
     Security,
     WebSocket,
@@ -44,7 +47,8 @@ from fastapi import (
 from fastapi.dependencies import utils as dep_utils
 from fastapi.exceptions import DependencyScopeError, FastAPIError
 from fastapi.responses import EventSourceResponse, StreamingResponse
-from fastapi.security import SecurityScopes
+from fastapi.routing import _FusedAPIRouteApp
+from fastapi.security import APIKeyHeader, SecurityScopes
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field, create_model
 
@@ -1071,3 +1075,357 @@ def test_pr93_overrides_gc_hygiene_and_steady_state_zero_leak() -> None:
             t.join(timeout=30.0)
         assert not errs, f"Concurrent errors: {errs}"
         assert open_sessions == 0
+
+
+def test_pr93_cprofile_compiled_plan_and_override_cache_invariants() -> None:
+    """Lock #7 (Slice A): Bytecode invariants + cProfile verification that disjoint
+    overrides (warm & cold pre-populated) stay on _CompiledSolvePlan
+    (_solve_dependant == 0).
+    """
+    code = _FusedAPIRouteApp._call_from_fastapi.__code__
+    assert code.co_nlocals <= 86, (
+        f"_call_from_fastapi co_nlocals bloated: {code.co_nlocals}"
+    )
+    assert code.co_cellvars == (), (
+        f"_call_from_fastapi gained cellvars: {code.co_cellvars}"
+    )
+
+    async def _run() -> None:
+        app = build_realistic_app()
+        req0 = WORKLOAD_MANIFEST[0]
+        hdrs = [
+            (b"authorization", b"Bearer bench-token-001"),
+            (b"x-tenant-id", b"tenant-alpha"),
+        ]
+        # Warm route compiled plan
+        st0, _ = await _asgi_request(app, req0.method, req0.path, headers=hdrs)
+        assert st0 == 200
+
+        def _unrelated() -> str:
+            return "u"
+
+        big_disjoint: dict[Any, Any] = {
+            (lambda i=i: i): (lambda: 0) for i in range(500)
+        }
+
+        def _count_calls(pr_obj: cProfile.Profile, names: set[str]) -> int:
+            st_any: Any = pstats.Stats(pr_obj)
+            stats_dict: dict[Any, Any] = st_any.stats
+            return sum(
+                int(vals[1]) for (_, _, nm), vals in stats_dict.items() if nm in names
+            )
+
+        # 1. Disjoint overrides (1 & 500) stay on _CompiledSolvePlan (_solve_dependant == 0)
+        disjoint_cases: tuple[dict[Any, Any], ...] = (
+            {_unrelated: lambda: "x"},
+            big_disjoint,
+        )
+        for ovr in disjoint_cases:
+            app.dependency_overrides = ovr
+            pr = cProfile.Profile()
+            pr.enable()
+            for _ in range(20):
+                st, _ = await _asgi_request(app, req0.method, req0.path, headers=hdrs)
+                assert st == 200
+            pr.disable()
+            plan_n = _count_calls(pr, {"_execute_compiled_plan"})
+            sd_n = _count_calls(pr, {"_solve_dependant"})
+            gd_n = _count_calls(pr, {"get_dependant"})
+            assert plan_n == 20, f"Expected 20 compiled plan runs, got {plan_n}"
+            assert sd_n == 0, f"Unexpected _solve_dependant fallback: {sd_n}"
+            assert gd_n == 0, f"Unexpected get_dependant calls: {gd_n}"
+
+        # 2. Cold app with pre-populated disjoint override compiles on request #1
+        cold_app = FastAPI()
+
+        async def _cold_dep() -> str:
+            return "cold-ok"
+
+        @cold_app.get("/cold")
+        async def _cold_ep(v: Annotated[str, Depends(_cold_dep)]) -> dict[str, str]:
+            return {"v": v}
+
+        cold_app.dependency_overrides = {_unrelated: lambda: "m"}
+        pr_cold = cProfile.Profile()
+        pr_cold.enable()
+        for _ in range(10):
+            stc, bc = await _asgi_request(cold_app, "GET", "/cold")
+            assert stc == 200 and json.loads(bc) == {"v": "cold-ok"}
+        pr_cold.disable()
+        assert _count_calls(pr_cold, {"_execute_compiled_plan"}) == 10
+        assert _count_calls(pr_cold, {"_solve_dependant"}) == 0
+
+    asyncio.run(_run())
+
+
+def test_pr93_slice_a_gate2_exception_parity_and_sync_bailout_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock #8 (Gate-2 P1 & P2):
+    1. Stateful callable becoming unhashable after earlier step still returns 200 OK.
+    2. Colliding key whose __eq__ raises on unreached later dep preserves 401.
+    3. Patching dep_utils._solve_dependant mid-_execute_compiled_plan_sync (while
+       overrides remain disjoint) bails out without re-entering _execute_compiled_plan
+       in either routing._solve_deps_slow or dep_utils.solve_dependencies.
+    """
+
+    def _unrelated() -> str:
+        return "u"
+
+    # 1. [P1-a] StatefulDep mutated by dep2 after dep1 already ran -> 200 OK
+    class _StatefulDep:
+        def __init__(self) -> None:
+            self.ready = True
+
+        def __hash__(self) -> int:
+            if not self.ready:
+                raise RuntimeError("unhashable after dep2")
+            return 42
+
+        def __call__(self) -> str:
+            return "ok1"
+
+    dep1 = _StatefulDep()
+
+    def dep2() -> str:
+        dep1.ready = False
+        return "ok2"
+
+    app_s = FastAPI()
+
+    @app_s.get("/stateful")
+    async def ep_stateful(
+        a: Annotated[str, Depends(dep1)],
+        b: Annotated[str, Depends(dep2)],
+    ) -> dict[str, str]:
+        return {"a": a, "b": b}
+
+    def dep3() -> str:
+        return "ok3"
+
+    @app_s.get("/stateful3")
+    async def ep_stateful3(
+        a: Annotated[str, Depends(dep1)],
+        b: Annotated[str, Depends(dep2)],
+        c: Annotated[str, Depends(dep3)],
+    ) -> dict[str, str]:
+        return {"a": a, "b": b, "c": c}
+
+    with TestClient(app_s, raise_server_exceptions=True) as client:
+        # Warm compiled plans while ready=True
+        assert client.get("/stateful").json() == {"a": "ok1", "b": "ok2"}
+        dep1.ready = True
+        assert client.get("/stateful3").json() == {"a": "ok1", "b": "ok2", "c": "ok3"}
+        dep1.ready = True
+        app_s.dependency_overrides = {_unrelated: lambda: "x"}
+        r_s = client.get("/stateful")
+        assert r_s.status_code == 200
+        assert r_s.json() == {"a": "ok1", "b": "ok2"}
+        dep1.ready = True
+        r_s3 = client.get("/stateful3")
+        assert r_s3.status_code == 200
+        assert r_s3.json() == {"a": "ok1", "b": "ok2", "c": "ok3"}
+
+    # 2. [P1-b] Colliding key raising in __eq__ on unreached dep_late -> 401 preserved
+    def dep_auth() -> str:
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    def dep_late() -> str:
+        return "never"
+
+    class _CollidingKey:
+        def __init__(self, target_hash: int) -> None:
+            self._h = target_hash
+
+        def __hash__(self) -> int:
+            return self._h
+
+        def __eq__(self, other: object) -> bool:
+            if other is dep_late:
+                raise RuntimeError("eq exploded on unreached dep_late")
+            return False
+
+    app_c = FastAPI()
+
+    @app_c.get("/auth")
+    async def ep_auth(
+        a: Annotated[str, Depends(dep_auth)],
+        b: Annotated[str, Depends(dep_late)],
+    ) -> dict[str, str]:
+        return {"a": a, "b": b}
+
+    with TestClient(app_c, raise_server_exceptions=True) as client:
+        # Warm compiled plan
+        assert client.get("/auth").status_code == 401
+        colliding_map: Any = {_CollidingKey(hash(dep_late)): lambda: "mock"}
+        app_c.dependency_overrides = colliding_map
+        r_auth = client.get("/auth")
+        assert r_auth.status_code == 401
+        assert r_auth.json() == {"detail": "unauthorized"}
+
+    # 3. [P2] Patching dep_utils._solve_dependant mid-_execute_compiled_plan_sync
+    #    (while overrides remain disjoint!) must bail out of sync plan, NOT re-enter
+    #    _execute_compiled_plan in post-sync re-checks (both routing._solve_deps_slow
+    #    and dep_utils.solve_dependencies), and invoke the patched _solve_dependant.
+    hdr_scheme = APIKeyHeader(name="x-api-key")
+    app_k = FastAPI()
+
+    @app_k.get("/hdr-sync")
+    async def ep_hdr_sync(
+        key: Annotated[str, Depends(hdr_scheme)],
+    ) -> dict[str, str]:
+        return {"key": key}
+
+    with TestClient(app_k, raise_server_exceptions=True) as client:
+        # Warm sync-only compiled plan
+        r_w = client.get("/hdr-sync", headers={"x-api-key": "secret"})
+        assert r_w.status_code == 200 and r_w.json() == {"key": "secret"}
+
+        orig_solve_dep = dep_utils._solve_dependant
+        orig_exec_plan = dep_utils._execute_compiled_plan
+        orig_exec_sync = dep_utils._execute_compiled_plan_sync
+        solve_dep_hits = 0
+        exec_plan_hits = 0
+        exec_sync_hits = 0
+        patched_mid_sync = False
+
+        async def _spy_solve_dep(*args: Any, **kwargs: Any) -> Any:
+            nonlocal solve_dep_hits
+            solve_dep_hits += 1
+            return await orig_solve_dep(*args, **kwargs)
+
+        async def _spy_exec_plan(*args: Any, **kwargs: Any) -> Any:
+            nonlocal exec_plan_hits
+            exec_plan_hits += 1
+            return await orig_exec_plan(*args, **kwargs)
+
+        def _spy_exec_sync(*args: Any, **kwargs: Any) -> Any:
+            nonlocal exec_sync_hits
+            exec_sync_hits += 1
+            return orig_exec_sync(*args, **kwargs)
+
+        # Colliding disjoint key: on call #1 (pre-entry check) returns False cleanly;
+        # on call #2 (post-step check inside _execute_compiled_plan_sync) patches
+        # dep_utils._solve_dependant while STILL returning False (still disjoint!).
+        class _PatchingDisjointKey:
+            def __init__(self, target_hash: int) -> None:
+                self._h = target_hash
+                self._eq_calls = 0
+
+            def __hash__(self) -> int:
+                return self._h
+
+            def __eq__(self, other: object) -> bool:
+                nonlocal patched_mid_sync
+                if other is hdr_scheme:
+                    self._eq_calls += 1
+                    if self._eq_calls == 2:
+                        patched_mid_sync = True
+                        mp_active.setattr(dep_utils, "_solve_dependant", _spy_solve_dep)
+                return False
+
+        from fastapi import routing as fa_routing
+
+        with monkeypatch.context() as mp_active:
+            mp_active.setattr(dep_utils, "_execute_compiled_plan", _spy_exec_plan)
+            mp_active.setattr(fa_routing, "_execute_compiled_plan", _spy_exec_plan)
+            mp_active.setattr(dep_utils, "_execute_compiled_plan_sync", _spy_exec_sync)
+            mp_active.setattr(fa_routing, "_execute_compiled_plan_sync", _spy_exec_sync)
+            patching_key = _PatchingDisjointKey(hash(hdr_scheme))
+            patching_map: Any = {patching_key: lambda: "never"}
+            app_k.dependency_overrides = patching_map
+            r_k = client.get("/hdr-sync", headers={"x-api-key": "secret2"})
+            assert r_k.status_code == 200 and r_k.json() == {"key": "secret2"}
+        assert exec_sync_hits == 1, f"Expected 1 sync plan entry, got {exec_sync_hits}"
+        assert patched_mid_sync, (
+            "Did not trigger patch inside _execute_compiled_plan_sync"
+        )
+        assert solve_dep_hits >= 1, (
+            "Patched _solve_dependant was bypassed after sync bailout"
+        )
+        assert exec_plan_hits == 0, (
+            f"Re-entered _execute_compiled_plan despite patched _solve_dependant: {exec_plan_hits}"
+        )
+
+        # Also test direct solve_dependencies() post-sync re-check (dep_utils:12714)
+        async def _check_direct_solve_deps() -> None:
+            from contextlib import AsyncExitStack
+
+            from fastapi.routing import APIRoute
+            from starlette.requests import Request as StarletteRequest
+
+            route_k = app_k.routes[-1]
+            assert isinstance(route_k, APIRoute)
+            dep_obj = route_k.dependant
+            scope_d: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/hdr-sync",
+                "raw_path": b"/hdr-sync",
+                "query_string": b"",
+                "headers": [(b"x-api-key", b"direct-secret")],
+                "path_params": {},
+            }
+            req_d = StarletteRequest(scope_d)
+            d_sync_hits = 0
+            d_plan_hits = 0
+            d_sd_hits = 0
+            d_patched = False
+
+            async def _d_spy_sd(*a: Any, **kw: Any) -> Any:
+                nonlocal d_sd_hits
+                d_sd_hits += 1
+                return await orig_solve_dep(*a, **kw)
+
+            async def _d_spy_plan(*a: Any, **kw: Any) -> Any:
+                nonlocal d_plan_hits
+                d_plan_hits += 1
+                return await orig_exec_plan(*a, **kw)
+
+            def _d_spy_sync(*a: Any, **kw: Any) -> Any:
+                nonlocal d_sync_hits
+                d_sync_hits += 1
+                return orig_exec_sync(*a, **kw)
+
+            class _DirectPatchKey:
+                def __init__(self, target_hash: int) -> None:
+                    self._h = target_hash
+                    self._calls = 0
+
+                def __hash__(self) -> int:
+                    return self._h
+
+                def __eq__(self, other: object) -> bool:
+                    nonlocal d_patched
+                    if other is hdr_scheme:
+                        self._calls += 1
+                        if self._calls == 2:
+                            d_patched = True
+                            mp_d.setattr(dep_utils, "_solve_dependant", _d_spy_sd)
+                    return False
+
+            with monkeypatch.context() as mp_d:
+                mp_d.setattr(dep_utils, "_execute_compiled_plan", _d_spy_plan)
+                mp_d.setattr(dep_utils, "_execute_compiled_plan_sync", _d_spy_sync)
+                d_map: Any = {_DirectPatchKey(hash(hdr_scheme)): lambda: "never"}
+                app_k.dependency_overrides = d_map
+                async with AsyncExitStack() as st_d, AsyncExitStack() as st_f:
+                    scope_d["fastapi_inner_astack"] = st_d
+                    scope_d["fastapi_function_astack"] = st_f
+                    solved_d = await dep_utils.solve_dependencies(
+                        request=req_d,
+                        dependant=dep_obj,
+                        dependency_overrides_provider=app_k,
+                        async_exit_stack=st_d,
+                        embed_body_fields=False,
+                    )
+                    assert solved_d.values == {"key": "direct-secret"}
+            assert d_sync_hits == 1
+            assert d_patched
+            assert d_sd_hits >= 1
+            assert d_plan_hits == 0
+
+        asyncio.run(_check_direct_solve_deps())

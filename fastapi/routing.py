@@ -94,6 +94,7 @@ from fastapi.concurrency import (
 )
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.dependencies import models as _dep_models
+from fastapi.dependencies import utils as _dep_utils
 from fastapi.dependencies.models import (
     Dependant,
     _impartial,
@@ -114,6 +115,7 @@ from fastapi.dependencies.utils import (
     _get_body_field,
     _get_flat_body_params,
     _materialize_lazy_stacks,
+    _overrides_disjoint,
     _plan_is_valid,
     _should_embed_body_fields,
     get_dependant,
@@ -6703,7 +6705,10 @@ def get_request_handler(
                 if telemetry_data is not None:
                     telemetry_data.values = solved_result.values
                     telemetry_data.errors = solved_result.errors
-        elif solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES:
+        elif (
+            solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+            and _dep_utils._solve_dependant is _dep_utils._DEFAULT_SOLVE_DEPENDANT
+        ):
             root_rt = dependant._runtime_cache
             if (
                 root_rt is not None
@@ -6721,7 +6726,18 @@ def get_request_handler(
                         if dependency_overrides_provider and cached_plan.steps
                         else None
                     )
-                    if overrides is None or (type(overrides) is dict and not overrides):
+                    if overrides is None or (
+                        type(overrides) is dict
+                        and (
+                            not overrides
+                            or (
+                                cached_plan.hashable_step_calls is not None
+                                and _overrides_disjoint(
+                                    overrides, cached_plan.hashable_step_calls
+                                )
+                            )
+                        )
+                    ):
                         if (
                             is_coroutine
                             and not is_sse_stream
@@ -6771,8 +6787,23 @@ def get_request_handler(
                                 if (
                                     (
                                         overrides is None
-                                        or (type(overrides) is dict and not overrides)
+                                        or (
+                                            type(overrides) is dict
+                                            and (
+                                                not overrides
+                                                or (
+                                                    cached_plan.hashable_step_calls
+                                                    is not None
+                                                    and _overrides_disjoint(
+                                                        overrides,
+                                                        cached_plan.hashable_step_calls,
+                                                    )
+                                                )
+                                            )
+                                        )
                                     )
+                                    and _dep_utils._solve_dependant
+                                    is _dep_utils._DEFAULT_SOLVE_DEPENDANT
                                     and cached_plan.plan_version
                                     == _dep_models._DEPENDANT_PLAN_VERSION
                                     and (
@@ -7967,7 +7998,10 @@ def get_websocket_app(
                 if telemetry_data is not None:
                     telemetry_data.values = solved_result.values
                     telemetry_data.errors = solved_result.errors
-        elif solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES:
+        elif (
+            solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+            and _dep_utils._solve_dependant is _dep_utils._DEFAULT_SOLVE_DEPENDANT
+        ):
             root_rt = dependant._runtime_cache
             if (
                 root_rt is not None
@@ -7985,7 +8019,18 @@ def get_websocket_app(
                         if dependency_overrides_provider and cached_plan.steps
                         else None
                     )
-                    if overrides is None or (type(overrides) is dict and not overrides):
+                    if overrides is None or (
+                        type(overrides) is dict
+                        and (
+                            not overrides
+                            or (
+                                cached_plan.hashable_step_calls is not None
+                                and _overrides_disjoint(
+                                    overrides, cached_plan.hashable_step_calls
+                                )
+                            )
+                        )
+                    ):
                         if cached_plan.is_sync_only:
                             solved_result = _execute_compiled_plan_sync(
                                 plan=cached_plan,
@@ -8008,8 +8053,23 @@ def get_websocket_app(
                                 if (
                                     (
                                         overrides is None
-                                        or (type(overrides) is dict and not overrides)
+                                        or (
+                                            type(overrides) is dict
+                                            and (
+                                                not overrides
+                                                or (
+                                                    cached_plan.hashable_step_calls
+                                                    is not None
+                                                    and _overrides_disjoint(
+                                                        overrides,
+                                                        cached_plan.hashable_step_calls,
+                                                    )
+                                                )
+                                            )
+                                        )
                                     )
+                                    and _dep_utils._solve_dependant
+                                    is _dep_utils._DEFAULT_SOLVE_DEPENDANT
                                     and cached_plan.plan_version
                                     == _dep_models._DEPENDANT_PLAN_VERSION
                                     and (
@@ -8252,6 +8312,7 @@ class _FusedAPIWebSocketApp:
             and _DEFAULT_HTTP_CONNECTION.__new__ is object.__new__
             and _DEFAULT_HTTP_CONNECTION.__init__ is _DEFAULT_HTTP_CONNECTION_INIT
             and solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+            and _dep_utils._solve_dependant is _dep_utils._DEFAULT_SOLVE_DEPENDANT
         ):
             await self._call_fallback(
                 scope, receive, send, manage_mw_astack, mw_context_name, started_box
@@ -8374,7 +8435,17 @@ class _FusedAPIWebSocketApp:
                                             )
                                             if overrides is None or (
                                                 type(overrides) is dict
-                                                and not overrides
+                                                and (
+                                                    not overrides
+                                                    or (
+                                                        cached_plan.hashable_step_calls
+                                                        is not None
+                                                        and _overrides_disjoint(
+                                                            overrides,
+                                                            cached_plan.hashable_step_calls,
+                                                        )
+                                                    )
+                                                )
                                             ):
                                                 if cached_plan.is_sync_only:
                                                     if root_pos_call_fn is not None:
@@ -8422,9 +8493,21 @@ class _FusedAPIWebSocketApp:
                                                                 or (
                                                                     type(overrides)
                                                                     is dict
-                                                                    and not overrides
+                                                                    and (
+                                                                        not overrides
+                                                                        or (
+                                                                            cached_plan.hashable_step_calls
+                                                                            is not None
+                                                                            and _overrides_disjoint(
+                                                                                overrides,
+                                                                                cached_plan.hashable_step_calls,
+                                                                            )
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
+                                                            and _dep_utils._solve_dependant
+                                                            is _dep_utils._DEFAULT_SOLVE_DEPENDANT
                                                             and cached_plan.plan_version
                                                             == _dep_models._DEPENDANT_PLAN_VERSION
                                                             and (
@@ -10635,8 +10718,23 @@ class _FusedAPIRouteApp:
         can_use_fused_plan = (
             not use_fallback_handler
             and solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+            and _dep_utils._solve_dependant is _dep_utils._DEFAULT_SOLVE_DEPENDANT
             and cached_plan is not None
-            and (overrides is None or (type(overrides) is dict and not overrides))
+            and (
+                overrides is None
+                or (
+                    type(overrides) is dict
+                    and (
+                        not overrides
+                        or (
+                            cached_plan.hashable_step_calls is not None
+                            and _overrides_disjoint(
+                                overrides, cached_plan.hashable_step_calls
+                            )
+                        )
+                    )
+                )
+            )
         )
         can_fast_create_req = (
             _CAN_FAST_CREATE_REQUEST
@@ -10802,9 +10900,21 @@ class _FusedAPIRouteApp:
                                                             overrides is None
                                                             or (
                                                                 type(overrides) is dict
-                                                                and not overrides
+                                                                and (
+                                                                    not overrides
+                                                                    or (
+                                                                        cached_plan.hashable_step_calls
+                                                                        is not None
+                                                                        and _overrides_disjoint(
+                                                                            overrides,
+                                                                            cached_plan.hashable_step_calls,
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
+                                                        and _dep_utils._solve_dependant
+                                                        is _dep_utils._DEFAULT_SOLVE_DEPENDANT
                                                         and cached_plan.plan_version
                                                         == _dep_models._DEPENDANT_PLAN_VERSION
                                                         and (
@@ -13361,7 +13471,22 @@ class _FusedAPIRouteApp:
                 else None
             )
             if (
-                (overrides is None or (type(overrides) is dict and not overrides))
+                (
+                    overrides is None
+                    or (
+                        type(overrides) is dict
+                        and (
+                            not overrides
+                            or (
+                                cached_plan.hashable_step_calls is not None
+                                and _overrides_disjoint(
+                                    overrides, cached_plan.hashable_step_calls
+                                )
+                            )
+                        )
+                    )
+                )
+                and _dep_utils._solve_dependant is _dep_utils._DEFAULT_SOLVE_DEPENDANT
                 and cached_plan.plan_version == _dep_models._DEPENDANT_PLAN_VERSION
                 and (not cached_plan.untracked_lists or _plan_is_valid(cached_plan))
             ):
@@ -13930,8 +14055,23 @@ class _FusedAPIRouteApp:
         can_use_fused_plan = (
             not use_fallback_handler
             and solve_dependencies is _DEFAULT_SOLVE_DEPENDENCIES
+            and _dep_utils._solve_dependant is _dep_utils._DEFAULT_SOLVE_DEPENDANT
             and cached_plan is not None
-            and (overrides is None or (type(overrides) is dict and not overrides))
+            and (
+                overrides is None
+                or (
+                    type(overrides) is dict
+                    and (
+                        not overrides
+                        or (
+                            cached_plan.hashable_step_calls is not None
+                            and _overrides_disjoint(
+                                overrides, cached_plan.hashable_step_calls
+                            )
+                        )
+                    )
+                )
+            )
         )
         can_fast_create_req = (
             _CAN_FAST_CREATE_REQUEST
@@ -14307,6 +14447,8 @@ class _FusedAPIRouteApp:
                                                     )
                                                     or solve_dependencies
                                                     is not _DEFAULT_SOLVE_DEPENDENCIES
+                                                    or _dep_utils._solve_dependant
+                                                    is not _dep_utils._DEFAULT_SOLVE_DEPENDANT
                                                     or cached_plan.plan_version
                                                     != _dep_models._DEPENDANT_PLAN_VERSION
                                                     or (
@@ -14321,7 +14463,17 @@ class _FusedAPIRouteApp:
                                                         overrides is None
                                                         or (
                                                             type(overrides) is dict
-                                                            and not overrides
+                                                            and (
+                                                                not overrides
+                                                                or (
+                                                                    cached_plan.hashable_step_calls
+                                                                    is not None
+                                                                    and _overrides_disjoint(
+                                                                        overrides,
+                                                                        cached_plan.hashable_step_calls,
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                     or Request.query_params
