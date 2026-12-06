@@ -267,15 +267,36 @@ class NativeTelemetry:
 
     def enabled(self) -> bool:
         config = self.config
-        try:
-            if not config["tracing"] and not config["metrics"] and not config["logs"]:
-                return False
-            all_providers_none = (
-                config["tracer_provider"] is None
-                and config["meter_provider"] is None
-                and config["logger_provider"] is None
-            )
-        except KeyError:
+        if type(config) is dict:
+            try:
+                if (
+                    not config["tracing"]
+                    and not config["metrics"]
+                    and not config["logs"]
+                ):
+                    return False
+                if _CAN_FAST_CHECK_GLOBAL_PROVIDERS:
+                    all_providers_none = (
+                        config["tracer_provider"] is None
+                        and config["meter_provider"] is None
+                        and config["logger_provider"] is None
+                    )
+                else:
+                    all_providers_none = False
+            except KeyError:
+                if (
+                    not config.get("tracing")
+                    and not config.get("metrics")
+                    and not config.get("logs")
+                ):
+                    return False
+                all_providers_none = (
+                    _CAN_FAST_CHECK_GLOBAL_PROVIDERS
+                    and config.get("tracer_provider") is None
+                    and config.get("meter_provider") is None
+                    and config.get("logger_provider") is None
+                )
+        else:
             if (
                 not config.get("tracing")
                 and not config.get("metrics")
@@ -283,11 +304,12 @@ class NativeTelemetry:
             ):
                 return False
             all_providers_none = (
-                config.get("tracer_provider") is None
+                _CAN_FAST_CHECK_GLOBAL_PROVIDERS
+                and config.get("tracer_provider") is None
                 and config.get("meter_provider") is None
                 and config.get("logger_provider") is None
             )
-        if _CAN_FAST_CHECK_GLOBAL_PROVIDERS and all_providers_none:
+        if all_providers_none:
             try:
                 env_data = _ENVIRON_DATA
                 if (

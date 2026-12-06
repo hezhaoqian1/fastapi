@@ -159,11 +159,12 @@ _DEFAULT_MOCK_VAL_SER_GETATTR: Any = (
     if _DEFAULT_MOCK_VAL_SER_TYPE is not None
     else None
 )
+_THIS_FILE: Any = globals().get("__file__")
 _EXPECTED_OPENAPI_MODELS_FILE: str | None = (
     os.path.normcase(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "models.py")
+        os.path.join(os.path.dirname(os.path.abspath(_THIS_FILE)), "models.py")
     )
-    if __file__
+    if type(_THIS_FILE) is str and _THIS_FILE
     else None
 )
 _LAZY_OPENAPI_MODEL_NAMES: tuple[str, ...] = (
@@ -181,28 +182,227 @@ _OPENAPI_MODELS_LOCK = threading.Lock()
 _OPENAPI_MODELS_MODULE: Any = None
 _DEFAULT_OPENAPI_MODEL: Any = None
 _DEFAULT_REFERENCE_MODEL: Any = None
+_LAZY_DEFAULT_MODELS: dict[str, Any] = {}
 _PATH_ITEM_GUARDED_MODELS: tuple[Any, ...] = ()
 _DEFERRED_OPENAPI_CONFIG: dict[str, Any] = {"extra": "allow", "defer_build": True}
 _DEFERRED_BASE_CONFIG: dict[str, Any] = {"defer_build": True}
 _BASE_MODEL_WITH_CONFIG_CFG: dict[str, Any] = {"extra": "allow"}
-_CLEAN_EMITTER_GUARDED_SPEC: tuple[tuple[str, dict[str, Any]], ...] = (
-    ("_DeferredBaseModel", _DEFERRED_BASE_CONFIG),
-    ("_DeferredOpenAPIModel", _DEFERRED_OPENAPI_CONFIG),
-    ("OpenAPI", _DEFERRED_OPENAPI_CONFIG),
-    ("Info", _DEFERRED_OPENAPI_CONFIG),
-    ("Components", _DEFERRED_OPENAPI_CONFIG),
-    ("Schema", _DEFERRED_OPENAPI_CONFIG),
-    ("Discriminator", _DEFERRED_BASE_CONFIG),
-    ("PathItem", _DEFERRED_OPENAPI_CONFIG),
-    ("Operation", _DEFERRED_OPENAPI_CONFIG),
-    ("Response", _DEFERRED_OPENAPI_CONFIG),
-    ("RequestBody", _DEFERRED_OPENAPI_CONFIG),
-    ("MediaType", _DEFERRED_OPENAPI_CONFIG),
-    ("ParameterBase", _DEFERRED_OPENAPI_CONFIG),
-    ("Parameter", _DEFERRED_OPENAPI_CONFIG),
-    ("Reference", _DEFERRED_BASE_CONFIG),
+_PARAMETER_BASE_FIELDS: tuple[str, ...] = (
+    "description",
+    "required",
+    "deprecated",
+    "style",
+    "explode",
+    "allowReserved",
+    "schema_",
+    "example",
+    "examples",
+    "content",
 )
-_CLEAN_EMITTER_GUARDED_MODELS: tuple[tuple[str, Any, dict[str, Any]], ...] = ()
+_CLEAN_EMITTER_GUARDED_SPEC: tuple[
+    tuple[str, dict[str, Any], str, tuple[str, ...]], ...
+] = (
+    ("_DeferredBaseModel", _DEFERRED_BASE_CONFIG, "BaseModel", ()),
+    ("_DeferredOpenAPIModel", _DEFERRED_OPENAPI_CONFIG, "BaseModelWithConfig", ()),
+    (
+        "OpenAPI",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        (
+            "openapi",
+            "info",
+            "jsonSchemaDialect",
+            "servers",
+            "paths",
+            "webhooks",
+            "components",
+            "security",
+            "tags",
+            "externalDocs",
+        ),
+    ),
+    (
+        "Info",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        (
+            "title",
+            "summary",
+            "description",
+            "termsOfService",
+            "contact",
+            "license",
+            "version",
+        ),
+    ),
+    (
+        "Components",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        (
+            "schemas",
+            "responses",
+            "parameters",
+            "examples",
+            "requestBodies",
+            "headers",
+            "securitySchemes",
+            "links",
+            "callbacks",
+            "pathItems",
+        ),
+    ),
+    (
+        "Schema",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        (
+            "schema_",
+            "vocabulary",
+            "id",
+            "anchor",
+            "dynamicAnchor",
+            "ref",
+            "dynamicRef",
+            "defs",
+            "comment",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "not_",
+            "if_",
+            "then",
+            "else_",
+            "dependentSchemas",
+            "prefixItems",
+            "items",
+            "contains",
+            "properties",
+            "patternProperties",
+            "additionalProperties",
+            "propertyNames",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "type",
+            "enum",
+            "const",
+            "multipleOf",
+            "maximum",
+            "exclusiveMaximum",
+            "minimum",
+            "exclusiveMinimum",
+            "maxLength",
+            "minLength",
+            "pattern",
+            "maxItems",
+            "minItems",
+            "uniqueItems",
+            "maxContains",
+            "minContains",
+            "maxProperties",
+            "minProperties",
+            "required",
+            "dependentRequired",
+            "format",
+            "contentEncoding",
+            "contentMediaType",
+            "contentSchema",
+            "title",
+            "description",
+            "default",
+            "deprecated",
+            "readOnly",
+            "writeOnly",
+            "examples",
+            "discriminator",
+            "xml",
+            "externalDocs",
+            "example",
+        ),
+    ),
+    (
+        "Discriminator",
+        _DEFERRED_BASE_CONFIG,
+        "_DeferredBaseModel",
+        ("propertyName", "mapping"),
+    ),
+    (
+        "PathItem",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        (
+            "ref",
+            "summary",
+            "description",
+            "get",
+            "put",
+            "post",
+            "delete",
+            "options",
+            "head",
+            "patch",
+            "trace",
+            "servers",
+            "parameters",
+        ),
+    ),
+    (
+        "Operation",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        (
+            "tags",
+            "summary",
+            "description",
+            "externalDocs",
+            "operationId",
+            "parameters",
+            "requestBody",
+            "responses",
+            "callbacks",
+            "deprecated",
+            "security",
+            "servers",
+        ),
+    ),
+    (
+        "Response",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        ("description", "headers", "content", "links"),
+    ),
+    (
+        "RequestBody",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        ("description", "content", "required"),
+    ),
+    (
+        "MediaType",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        ("schema_", "example", "examples", "encoding"),
+    ),
+    (
+        "ParameterBase",
+        _DEFERRED_OPENAPI_CONFIG,
+        "_DeferredOpenAPIModel",
+        _PARAMETER_BASE_FIELDS,
+    ),
+    (
+        "Parameter",
+        _DEFERRED_OPENAPI_CONFIG,
+        "ParameterBase",
+        (*_PARAMETER_BASE_FIELDS, "name", "in_"),
+    ),
+    ("Reference", _DEFERRED_BASE_CONFIG, "_DeferredBaseModel", ("ref",)),
+)
+_ModelFieldsSnapshot = tuple[
+    tuple[str, Any, Any, Any, Any, Any, Any, Any, Any, tuple[Any, ...]], ...
+]
+_CLEAN_EMITTER_GUARDED_MODELS: tuple[
+    tuple[str, Any, dict[str, Any], tuple[Any, ...], _ModelFieldsSnapshot], ...
+] = ()
 _DEFAULT_JSON_LOADS: Any = json.loads
 _DEFAULT_GET_DEFINITIONS: Any = get_definitions
 _DEFAULT_GET_SCHEMA_FROM_MODEL_FIELD: Any = get_schema_from_model_field
@@ -349,10 +549,67 @@ def _is_authentic_openapi_models_module(mod: Any) -> bool:
     return True
 
 
+def _snapshot_model_fields(model_fields: dict[str, Any]) -> _ModelFieldsSnapshot:
+    return tuple(
+        (
+            fname,
+            fi,
+            fi.annotation,
+            fi.default,
+            fi.default_factory,
+            fi.alias,
+            fi.validation_alias,
+            fi.serialization_alias,
+            fi.exclude,
+            tuple(fi.metadata),
+        )
+        for fname, fi in model_fields.items()
+    )
+
+
+def _model_fields_match_snapshot(
+    model_fields: Any, snapshot: _ModelFieldsSnapshot
+) -> bool:
+    if type(model_fields) is not dict or len(model_fields) != len(snapshot):
+        return False
+    for (fname, fi), (
+        s_name,
+        s_fi,
+        s_ann,
+        s_def,
+        s_df,
+        s_alias,
+        s_val_alias,
+        s_ser_alias,
+        s_exc,
+        s_meta,
+    ) in zip(model_fields.items(), snapshot, strict=True):
+        if (
+            fname != s_name
+            or fi is not s_fi
+            or fi.annotation is not s_ann
+            or fi.default is not s_def
+            or fi.default_factory is not s_df
+            or fi.alias is not s_alias
+            or fi.validation_alias is not s_val_alias
+            or fi.serialization_alias is not s_ser_alias
+            or fi.exclude is not s_exc
+        ):
+            return False
+        cur_meta = fi.metadata
+        if len(cur_meta) != len(s_meta):
+            return False
+        for m_cur, m_snap in zip(cur_meta, s_meta, strict=True):
+            if m_cur is not m_snap:
+                return False
+    return True
+
+
 def _ensure_openapi_models_loaded() -> Any:
     global _OPENAPI_MODELS_MODULE
     global _DEFAULT_OPENAPI_MODEL
     global _DEFAULT_REFERENCE_MODEL
+    global _LAZY_DEFAULT_MODELS
     global _PATH_ITEM_GUARDED_MODELS
     global _CLEAN_EMITTER_GUARDED_MODELS
     mod = _OPENAPI_MODELS_MODULE
@@ -366,20 +623,60 @@ def _ensure_openapi_models_loaded() -> Any:
 
         if not _is_authentic_openapi_models_module(_oai_models):
             return _oai_models
-        guarded: list[tuple[str, Any, dict[str, Any]]] = []
-        cls_map: dict[str, Any] = {}
-        for cls_name, expected_cfg in _CLEAN_EMITTER_GUARDED_SPEC:
-            cls_obj = getattr(_oai_models, cls_name, None)
+        sec_mod = sys.modules.get("fastapi.openapi._security_models")
+        bmwc: Any = getattr(sec_mod, "BaseModelWithConfig", None) if sec_mod else None
+        if (
+            bmwc is None
+            or type(bmwc) is not _BASE_MODEL_META
+            or getattr(bmwc, "__module__", None) != "fastapi.openapi._security_models"
+            or getattr(bmwc, "__qualname__", None) != "BaseModelWithConfig"
+            or bmwc.__bases__ != (BaseModel,)
+            or type(bmwc.model_fields) is not dict
+            or bool(bmwc.model_fields)
+        ):
+            return _oai_models
+        guarded: list[
+            tuple[str, Any, dict[str, Any], tuple[Any, ...], _ModelFieldsSnapshot]
+        ] = []
+        cls_map: dict[str, Any] = {
+            "BaseModel": BaseModel,
+            "BaseModelWithConfig": bmwc,
+        }
+        for (
+            cls_name,
+            expected_cfg,
+            base_name,
+            expected_fields,
+        ) in _CLEAN_EMITTER_GUARDED_SPEC:
+            cls_obj: Any = getattr(_oai_models, cls_name, None)
+            expected_base = cls_map.get(base_name)
             if (
-                type(cls_obj) is not _BASE_MODEL_META
+                expected_base is None
+                or cls_obj is None
+                or type(cls_obj) is not _BASE_MODEL_META
                 or getattr(cls_obj, "__module__", None) != "fastapi.openapi.models"
                 or getattr(cls_obj, "__qualname__", None) != cls_name
+                or cls_obj.__bases__ != (expected_base,)
             ):
                 return _oai_models
+            mf = getattr(cls_obj, "model_fields", None)
+            if type(mf) is not dict or tuple(mf.keys()) != expected_fields:
+                return _oai_models
             cls_map[cls_name] = cls_obj
-            guarded.append((cls_name, cls_obj, expected_cfg))
+            guarded.append(
+                (
+                    cls_name,
+                    cls_obj,
+                    expected_cfg,
+                    (expected_base,),
+                    _snapshot_model_fields(mf),
+                )
+            )
         _DEFAULT_OPENAPI_MODEL = cls_map["OpenAPI"]
         _DEFAULT_REFERENCE_MODEL = cls_map["Reference"]
+        _LAZY_DEFAULT_MODELS = {
+            lazy_name: cls_map[lazy_name] for lazy_name in _LAZY_OPENAPI_MODEL_NAMES
+        }
         _PATH_ITEM_GUARDED_MODELS = (
             cls_map["OpenAPI"],
             cls_map["PathItem"],
@@ -401,9 +698,7 @@ def __getattr__(name: str) -> Any:
         if (
             _OPENAPI_MODELS_MODULE is not None
             and target_mod is _OPENAPI_MODELS_MODULE
-            and type(val) is _BASE_MODEL_META
-            and getattr(val, "__module__", None) == "fastapi.openapi.models"
-            and getattr(val, "__qualname__", None) == name
+            and val is _LAZY_DEFAULT_MODELS.get(name)
         ):
             return globals().setdefault(name, val)
         return val
@@ -489,6 +784,8 @@ def _has_unpatched_base_model_core() -> bool:
         and _has_unpatched_base_model_dump()
         and type(BaseModel.model_config) is dict
         and not BaseModel.model_config
+        and type(BaseModel.model_fields) is dict
+        and not BaseModel.model_fields
         and getattr(BaseModel, "__pydantic_post_init__", None) is None
         and _has_no_pydantic_decorators(BaseModel)
     )
@@ -564,11 +861,14 @@ def _is_unpatched_model_cls(
     expected_module: str,
     expected_qualname: str,
     expected_cfg: dict[str, Any],
+    expected_bases: tuple[Any, ...],
+    fields_snapshot: _ModelFieldsSnapshot,
 ) -> bool:
     if (
         type(cls) is not _BASE_MODEL_META
         or cls.__module__ != expected_module
         or cls.__qualname__ != expected_qualname
+        or cls.__bases__ != expected_bases
         or cls.__new__ is not object.__new__
         or cls.__init__ is not BaseModel.__init__
         or cls.model_post_init is not BaseModel.model_post_init
@@ -577,6 +877,9 @@ def _is_unpatched_model_cls(
         or type(cls.model_config) is not dict
         or cls.model_config != expected_cfg
         or not _has_no_pydantic_decorators(cls)
+        or not _model_fields_match_snapshot(
+            getattr(cls, "model_fields", None), fields_snapshot
+        )
     ):
         return False
     val = getattr(cls, "__pydantic_validator__", None)
@@ -617,6 +920,8 @@ def _can_use_clean_openapi_emitter() -> bool:
             "fastapi.openapi._security_models",
             "BaseModelWithConfig",
             _BASE_MODEL_WITH_CONFIG_CFG,
+            (BaseModel,),
+            (),
         ):
             return False
     g = globals()
@@ -643,14 +948,25 @@ def _can_use_clean_openapi_emitter() -> bool:
         or sys.modules.get("fastapi.openapi.models") is not mod
     ):
         return False
-    for cls_name, cls_obj, expected_cfg in _CLEAN_EMITTER_GUARDED_MODELS:
+    for (
+        cls_name,
+        cls_obj,
+        expected_cfg,
+        expected_bases,
+        fields_snapshot,
+    ) in _CLEAN_EMITTER_GUARDED_MODELS:
         if getattr(mod, cls_name, None) is not cls_obj:
             return False
         if cls_name in _LAZY_OPENAPI_MODEL_NAME_SET and cls_name in g:
             if g[cls_name] is not cls_obj:
                 return False
         if not _is_unpatched_model_cls(
-            cls_obj, "fastapi.openapi.models", cls_name, expected_cfg
+            cls_obj,
+            "fastapi.openapi.models",
+            cls_name,
+            expected_cfg,
+            expected_bases,
+            fields_snapshot,
         ):
             return False
     return True

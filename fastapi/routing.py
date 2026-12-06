@@ -3720,8 +3720,29 @@ async def _fast_stream_response_http_parts(
             and inline_runner is not None
             and not inline_runner._closed
         ):
+            aclose_task = loop.create_task(inline_runner.aclose())
             with anyio.CancelScope(shield=True):
-                await inline_runner.aclose()
+                while not aclose_task.done():
+                    try:
+                        await asyncio.shield(aclose_task)
+                    except asyncio.CancelledError as c_exc:
+                        if (
+                            not aclose_task.done()
+                            or host_task.cancelling() > 0
+                            or not _asyncio_checkpoint_is_noop(checkpoint_if_cancelled)[
+                                0
+                            ]
+                        ):
+                            outer_cancelled = True
+                            if ext_cancel_during_teardown is None:
+                                ext_cancel_during_teardown = c_exc
+            if aclose_task.cancelled():
+                if not outer_cancelled:
+                    raise asyncio.CancelledError()
+            else:
+                aclose_exc = aclose_task.exception()
+                if aclose_exc is not None:
+                    raise aclose_exc
         stream_scope = None
 
     if outer_cancelled:
@@ -13165,18 +13186,20 @@ class _FusedAPIRouteApp:
                     if not inline_ct_ok:
                         return 3, Undefined, False
                     body_read_without_headers = True
+                    used_ct_cb = False
                     if ct_bytes is None:
                         should_parse_json = not self.actual_strict_content_type
                     elif ct_bytes == _APP_JSON_BYTES:
                         should_parse_json = True
                     else:
                         ct_val_b = ct_bytes.decode("latin-1")
-                        should_parse_json = (
-                            not self.actual_strict_content_type
-                            if not ct_val_b
-                            else _is_json_content_type(ct_val_b)
-                        )
+                        if not ct_val_b:
+                            should_parse_json = not self.actual_strict_content_type
+                        else:
+                            used_ct_cb = True
+                            should_parse_json = _is_json_content_type(ct_val_b)
                 else:
+                    used_ct_cb = False
                     ct_val = _get_header_value_fast(
                         request,
                         _CONTENT_TYPE_HEADER_BYTES,
@@ -13191,6 +13214,7 @@ class _FusedAPIRouteApp:
                         )
                     )
             else:
+                used_ct_cb = False
                 ct_val = request.headers.get("content-type")
                 should_parse_json = (
                     not self.actual_strict_content_type
@@ -13259,12 +13283,12 @@ class _FusedAPIRouteApp:
                             body = json.loads(body_bytes)
                         req_dict["_json"] = body
                     return (
-                        (5 if used_loads else 0),
+                        (5 if (used_loads or used_ct_cb) else 0),
                         body,
                         body_read_without_headers,
                     )
                 return 1, Undefined, body_read_without_headers
-            return 0, body_bytes, body_read_without_headers
+            return (5 if used_ct_cb else 0), body_bytes, body_read_without_headers
         except HTTPException as e:
             if body_read_without_headers and "_headers" not in req_dict:
                 if not need_all_stacks and not (
