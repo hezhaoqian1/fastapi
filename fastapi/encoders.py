@@ -866,7 +866,7 @@ def _jsonable_encoder(
         )
     if isinstance(obj, Enum):
         value = obj.value
-        if custom_encoder is None and type(value) in _PRIMITIVE_TYPES:
+        if type(value) in _PRIMITIVE_TYPES:
             return value
         return _jsonable_encoder(
             value,
