@@ -9428,8 +9428,10 @@ class _PlanNode:
     call_kind: int
     cache_key: DependencyCacheKey
     write_cache: bool
+    subtree_cacheable: bool
     use_function_stack: bool
     named_deps: tuple[tuple[str, int], ...]
+    child_slots: tuple[int, ...]
     is_pure_dep_only: bool
     has_http_params: bool
     has_special_params: bool
@@ -9510,11 +9512,227 @@ def _overrides_disjoint(
         return False
 
 
+_OVR_DISJOINT: Any = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _Compiled0ArgOverridePlan:
+    step_overrides: tuple[Callable[..., Any] | None, ...]
+    step_kinds: tuple[int, ...]
+    active_mask: tuple[bool, ...]
+    observed_items: tuple[tuple[Callable[..., Any], Any], ...]
+    ovr_checks: tuple[tuple[types.FunctionType, types.CodeType, int], ...]
+    has_step_path: bool
+
+
+def _resolve_compiled_plan_0arg_overrides(
+    overrides: dict[Any, Any],
+    plan: "_CompiledSolvePlan",
+) -> Any:
+    step_calls = plan.hashable_step_calls
+    if step_calls is None:
+        return None
+    try:
+        has_match = False
+        for call in step_calls:
+            if call in overrides:
+                has_match = True
+                break
+        if not has_match:
+            return _OVR_DISJOINT
+        if not _can_use_dep_analysis_cache():
+            return None
+        steps = plan.steps
+        n_steps = len(steps)
+        needed = [False] * n_steps
+        step_ovrs: list[Callable[..., Any] | None] = [None] * n_steps
+        step_kinds: list[int] = [0] * n_steps
+        obs_seen: dict[int, tuple[Callable[..., Any], Any]] = {}
+        ovr_checks_seen: dict[int, tuple[types.FunctionType, types.CodeType, int]] = {}
+        has_step_path = False
+        any_matched = False
+        visited = [False] * n_steps
+        last_emitted = -1
+        dfs_stack: list[tuple[int, bool]] = [
+            (s, False) for s in reversed(plan.root_dep_slots)
+        ]
+        while dfs_stack:
+            slot_i, expanded = dfs_stack.pop()
+            if expanded:
+                if slot_i <= last_emitted:
+                    return None
+                last_emitted = slot_i
+                needed[slot_i] = True
+                continue
+            if visited[slot_i]:
+                continue
+            visited[slot_i] = True
+            st = steps[slot_i]
+            st_call = st.call
+            ovr = overrides.get(st_call, _MISSING)
+            if ovr is _MISSING:
+                obs_seen[id(st_call)] = (st_call, _MISSING)
+                dfs_stack.append((slot_i, True))
+                for c_slot in reversed(st.child_slots):
+                    if not visited[c_slot]:
+                        dfs_stack.append((c_slot, False))
+                continue
+            if type(ovr) is not types.FunctionType:
+                return None
+            ovr_code = ovr.__code__
+            if (
+                ovr_code.co_argcount != 0
+                or ovr_code.co_kwonlyargcount != 0
+                or (ovr_code.co_flags & 0x0C)
+            ):
+                return None
+            ovr_dict = ovr.__dict__
+            if ovr_dict and ("__signature__" in ovr_dict or "__wrapped__" in ovr_dict):
+                return None
+            if st.dep.path is not None:
+                has_step_path = True
+                if not (
+                    _CAN_SKIP_GET_PATH_PARAM_NAMES
+                    and get_path_param_names is _DEFAULT_GET_PATH_PARAM_NAMES
+                ):
+                    return None
+            ovr_kind = _dep_models._classify_plain_fn_call_kind(ovr)
+            if ovr_kind is None:
+                return None
+            if ovr_kind == _CALL_ASYNC_GEN:
+                if not (
+                    _dep_models._CAN_SKIP_ASYNC_CM_WRAP
+                    and _asynccontextmanager_with_shielded_exit
+                    is _DEFAULT_SHIELDED_EXIT
+                    and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                    and _dep_models.asynccontextmanager
+                    is _dep_models._DEFAULT_ASYNCCONTEXTMANAGER
+                ):
+                    return None
+            elif ovr_kind == _CALL_GEN:
+                if not (
+                    contextmanager is _DEFAULT_CONTEXTMANAGER
+                    and _dep_models.contextmanager is _DEFAULT_CONTEXTMANAGER
+                ):
+                    return None
+            if slot_i <= last_emitted:
+                return None
+            last_emitted = slot_i
+            needed[slot_i] = True
+            step_ovrs[slot_i] = ovr
+            step_kinds[slot_i] = ovr_kind
+            obs_seen[id(st_call)] = (st_call, ovr)
+            ovr_checks_seen[id(ovr)] = (ovr, ovr_code, ovr_kind)
+            any_matched = True
+        if not any_matched:
+            return _OVR_DISJOINT
+        return _Compiled0ArgOverridePlan(
+            step_overrides=tuple(step_ovrs),
+            step_kinds=tuple(step_kinds),
+            active_mask=tuple(needed),
+            observed_items=tuple(obs_seen.values()),
+            ovr_checks=tuple(ovr_checks_seen.values()),
+            has_step_path=has_step_path,
+        )
+    except Exception:
+        return None
+
+
+def _can_use_compiled_plan_overrides(
+    overrides: dict[Any, Any],
+    plan: "_CompiledSolvePlan",
+) -> bool:
+    return _resolve_compiled_plan_0arg_overrides(overrides, plan) is not None
+
+
+def _overlay_matches_overrides(
+    overrides: dict[Any, Any],
+    ovr_overlay: _Compiled0ArgOverridePlan,
+) -> bool:
+    try:
+        for call, expected in ovr_overlay.observed_items:
+            if overrides.get(call, _MISSING) is not expected:
+                return False
+        for fn, exp_code, exp_kind in ovr_overlay.ovr_checks:
+            if fn.__code__ is not exp_code:
+                return False
+            d = fn.__dict__
+            if d and ("__signature__" in d or "__wrapped__" in d):
+                return False
+            if _dep_models._classify_plain_fn_call_kind(fn) != exp_kind:
+                return False
+        if not _can_use_dep_analysis_cache():
+            return False
+        if ovr_overlay.has_step_path and not (
+            _CAN_SKIP_GET_PATH_PARAM_NAMES
+            and get_path_param_names is _DEFAULT_GET_PATH_PARAM_NAMES
+        ):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _build_bailout_dep_cache(
+    steps: tuple[_PlanNode, ...],
+    slots: list[Any],
+    count: int,
+    active_mask: tuple[bool, ...] | None,
+) -> dict[DependencyCacheKey, Any]:
+    cache: dict[DependencyCacheKey, Any] = {}
+    for i in range(count):
+        if steps[i].write_cache and (active_mask is None or active_mask[i]):
+            try:
+                cache[steps[i].cache_key] = slots[i]
+            except Exception:
+                continue
+    return cache
+
+
+def _build_bailout_overlay_state(
+    steps: tuple[_PlanNode, ...],
+    count: int,
+    ovr_overlay: _Compiled0ArgOverridePlan,
+    uses_scopes_cache: _UsesScopesCache | None,
+) -> tuple[dict[Any, Any], dict[Any, Any] | None, set[Any]]:
+    init_observed: dict[Any, Any] = {}
+    init_observed_matched: dict[Any, Any] | None = None
+    init_ovr_verified: set[Any] = set()
+    active_mask = ovr_overlay.active_mask
+    step_ovrs = ovr_overlay.step_overrides
+    for i in range(count):
+        if not active_mask[i]:
+            continue
+        st = steps[i]
+        st_call = st.call
+        st_ovr = step_ovrs[i]
+        try:
+            init_observed[st_call] = st_ovr if st_ovr is not None else _MISSING
+            if st_ovr is not None:
+                if init_observed_matched is None:
+                    init_observed_matched = {st_call: st_ovr}
+                else:
+                    init_observed_matched[st_call] = st_ovr
+            if st.write_cache and st.subtree_cacheable:
+                ck = st.cache_key
+                st_rt = _get_dependant_runtime_cache(
+                    dependant=st.dep,
+                    uses_scopes_cache=uses_scopes_cache,
+                )
+                st_scopes = st_rt.oauth_scopes
+                v_key: Any = (ck, st_scopes) if (st_scopes and not ck[1]) else ck
+                init_ovr_verified.add(v_key)
+        except Exception:
+            continue
+    return init_observed, init_observed_matched, init_ovr_verified
+
+
 @dataclass(frozen=True, slots=True)
 class _CompiledSolvePlan:
     plan_version: int
     steps: tuple[_PlanNode, ...]
     root: _RootPlan
+    root_dep_slots: tuple[int, ...]
     untracked_lists: tuple[tuple[list[Any], tuple[Any, ...]], ...]
     is_empty: bool
     is_sync_only: bool
@@ -9607,8 +9825,9 @@ def _compile_plan_visit_children(
     seen_list_ids: set[int],
     active_call_ids: set[int],
     active_dep_ids: set[int],
-) -> tuple[tuple[tuple[str, int], ...], bool] | None:
+) -> tuple[tuple[tuple[str, int], ...], tuple[int, ...], bool] | None:
     named_deps: list[tuple[str, int]] = []
+    child_slots: list[int] = []
     any_uncached = False
     for idx, sub_dep in enumerate(parent_dep.dependencies):
         if type(sub_dep).__setattr__ is not Dependant.__setattr__:
@@ -9637,6 +9856,7 @@ def _compile_plan_visit_children(
                 sub_dep, untracked_lists, seen_list_ids, uses_scopes_cache
             ):
                 return None
+            child_slots.append(existing_slot)
             if sub_dep.name is not None:
                 named_deps.append((sub_dep.name, existing_slot))
             continue
@@ -9666,7 +9886,7 @@ def _compile_plan_visit_children(
             active_dep_ids.remove(sub_dep_id)
         if sub_result is None:
             return None
-        sub_named, sub_has_uncached = sub_result
+        sub_named, sub_child_slots, sub_has_uncached = sub_result
         if existing_slot is None and ck in key_to_slot:
             return None
         slot_idx = len(steps)
@@ -9846,8 +10066,10 @@ def _compile_plan_visit_children(
                 call_kind=sub_rt.call_kind,
                 cache_key=ck,
                 write_cache=write_cache,
+                subtree_cacheable=(sub_dep.use_cache and not sub_has_uncached),
                 use_function_stack=(sub_dep.scope == "function"),
                 named_deps=sub_named,
+                child_slots=sub_child_slots,
                 is_pure_dep_only=is_pure,
                 has_http_params=has_http_params,
                 has_special_params=has_special_params,
@@ -9883,9 +10105,10 @@ def _compile_plan_visit_children(
                 ancestor_path=child_ancestors,
             )
         )
+        child_slots.append(slot_idx)
         if sub_dep.name is not None:
             named_deps.append((sub_dep.name, slot_idx))
-    return tuple(named_deps), any_uncached
+    return tuple(named_deps), tuple(child_slots), any_uncached
 
 
 def _compile_solve_plan(
@@ -9926,7 +10149,7 @@ def _compile_solve_plan(
     )
     if root_result is None:
         return None
-    root_named, _ = root_result
+    root_named, root_dep_slots, _ = root_result
     root_sec_nm = root_dependant.security_scopes_param_name or None
     root_oauth_scopes: tuple[str, ...] = (
         _get_dependant_runtime_cache(
@@ -10137,6 +10360,7 @@ def _compile_solve_plan(
         plan_version=start_version,
         steps=steps_tuple,
         root=root_plan,
+        root_dep_slots=root_dep_slots,
         untracked_lists=tuple(untracked_lists),
         is_empty=is_empty,
         is_sync_only=is_sync_only,
@@ -10165,6 +10389,9 @@ async def _resume_from_plan_bailout(
     step: _PlanNode,
     step_failed_errors: list[Any] | None,
     step_succeeded_val: Any,
+    init_observed: dict[Any, Any] | None = None,
+    init_observed_matched: dict[Any, Any] | None = None,
+    init_ovr_verified: set[Any] | None = None,
 ) -> SolvedDependency:
     ancestor_path = step.ancestor_path
     overrides = (
@@ -10180,18 +10407,18 @@ async def _resume_from_plan_bailout(
     active_ids: set[int] = {id(c) for c in active_stack}
     skip_keys_init: set[DependencyCacheKey] | None = (
         set(dependency_cache)
-        if step_failed_errors is None and dependency_cache
+        if step_failed_errors is None and dependency_cache and init_observed is None
         else None
     )
     solve_state: list[Any] = [
         skip_keys_init,
-        None,
-        None,
+        init_observed,
+        init_ovr_verified,
         None,
         True,
         active_stack if active_stack else None,
         active_ids if active_ids else None,
-        None,
+        init_observed_matched,
         None,
         overrides,
     ]
@@ -10468,6 +10695,40 @@ async def _execute_compiled_plan(
     dependency_cache: dict[DependencyCacheKey, Any] | None = (
         {} if need_dependency_cache else None
     )
+    ovr_overlay: _Compiled0ArgOverridePlan | None = None
+    if steps and overrides:
+        resolved_ovr = (
+            _resolve_compiled_plan_0arg_overrides(overrides, plan)
+            if type(overrides) is dict
+            else None
+        )
+        if resolved_ovr is _OVR_DISJOINT:
+            ovr_overlay = None
+        elif isinstance(resolved_ovr, _Compiled0ArgOverridePlan):
+            ovr_overlay = resolved_ovr
+        else:
+            if lazy_stacks_box is not None:
+                request_astack, function_astack = _materialize_lazy_stacks(
+                    request,
+                    lazy_stacks_box,
+                    lazy_mw_context_name,
+                    lazy_started_box,
+                    lazy_body_no_headers,
+                )
+                lazy_stacks_box = None
+            assert request_astack is not None
+            return await solve_dependencies(
+                request=request,
+                dependant=dependant,
+                body=body,
+                background_tasks=background_tasks,
+                response=response,
+                dependency_overrides_provider=dependency_overrides_provider,
+                dependency_cache=dependency_cache,
+                async_exit_stack=request_astack,
+                embed_body_fields=embed_body_fields,
+                _uses_scopes_cache=uses_scopes_cache,
+            )
     cached_raw_h: Any = _MISSING
     if steps:
         plan_version = plan.plan_version
@@ -10495,12 +10756,96 @@ async def _execute_compiled_plan(
         fn_batch_fast = False
 
     for idx, step in enumerate(steps):
+        if ovr_overlay is not None:
+            if not ovr_overlay.active_mask[idx]:
+                continue
+            ovr_fn = ovr_overlay.step_overrides[idx]
+        else:
+            ovr_fn = None
         step_kind = step.fast_step_kind
         fast_handled = False
         keep_raw_h = False
         solved: Any = None
         fast_agen: Any = None
-        if step_kind == _STEP_PURE_POS:
+        if ovr_fn is not None:
+            assert ovr_overlay is not None
+            ovr_kind = ovr_overlay.step_kinds[idx]
+            if ovr_kind == _CALL_CORO:
+                solved = await ovr_fn()
+                fast_handled = True
+            elif ovr_kind == _CALL_ASYNC_GEN:
+                if (
+                    _asynccontextmanager_with_shielded_exit is _DEFAULT_SHIELDED_EXIT
+                    and asynccontextmanager is _DEFAULT_ASYNCCONTEXTMANAGER
+                    and _dep_models.asynccontextmanager
+                    is _dep_models._DEFAULT_ASYNCCONTEXTMANAGER
+                ):
+                    fast_agen = ovr_fn()
+                else:
+                    use_fn_ovr = step.use_function_stack
+                    if (
+                        request_astack is None
+                        or (use_fn_ovr and function_astack is None)
+                    ) and lazy_stacks_box is not None:
+                        request_astack, function_astack = _materialize_lazy_stacks(
+                            request,
+                            lazy_stacks_box,
+                            lazy_mw_context_name,
+                            lazy_started_box,
+                            lazy_body_no_headers,
+                        )
+                        lazy_stacks_box = None
+                    assert request_astack is not None
+                    use_stack_ovr = function_astack if use_fn_ovr else request_astack
+                    assert use_stack_ovr is not None
+                    cm_dec_ovr = (
+                        _dep_models.asynccontextmanager
+                        if _dep_models.asynccontextmanager
+                        is not _dep_models._DEFAULT_ASYNCCONTEXTMANAGER
+                        else asynccontextmanager
+                    )
+                    cleanup_scopes_ovr: dict[AsyncExitStack, CancelScope] = (
+                        request.scope.setdefault("fastapi_async_cleanup_scopes", {})
+                    )
+                    cleanup_scope_ovr = cleanup_scopes_ovr.get(request_astack)
+                    if cleanup_scope_ovr is None:
+                        cleanup_scope_ovr = request_astack.enter_context(
+                            _AsyncCleanupScopeEntry(cleanup_scopes_ovr, request_astack)
+                        )
+                    solved = await use_stack_ovr.enter_async_context(
+                        _asynccontextmanager_with_shielded_exit(
+                            cm_dec_ovr(ovr_fn)(), cleanup_scope_ovr
+                        )
+                    )
+                    fast_handled = True
+            elif ovr_kind == _CALL_GEN:
+                use_fn_ovr = step.use_function_stack
+                if (
+                    request_astack is None or (use_fn_ovr and function_astack is None)
+                ) and lazy_stacks_box is not None:
+                    request_astack, function_astack = _materialize_lazy_stacks(
+                        request,
+                        lazy_stacks_box,
+                        lazy_mw_context_name,
+                        lazy_started_box,
+                        lazy_body_no_headers,
+                    )
+                    lazy_stacks_box = None
+                use_stack_ovr = function_astack if use_fn_ovr else request_astack
+                assert use_stack_ovr is not None
+                sync_cm_dec_ovr = (
+                    _dep_models.contextmanager
+                    if _dep_models.contextmanager is not _DEFAULT_CONTEXTMANAGER
+                    else contextmanager
+                )
+                solved = await use_stack_ovr.enter_async_context(
+                    contextmanager_in_threadpool(sync_cm_dec_ovr(ovr_fn)())
+                )
+                fast_handled = True
+            else:
+                solved = await run_in_threadpool(ovr_fn)
+                fast_handled = True
+        elif step_kind == _STEP_PURE_POS:
             call_fn = step.call_fn
             if call_fn is not None and call_fn.__code__ is step.expected_code:
                 call_kind = step.call_kind
@@ -10603,11 +10948,21 @@ async def _execute_compiled_plan(
                     assert request_astack is not None
                     assert function_astack is not None
                     if dependency_cache is None:
-                        dependency_cache = {
-                            steps[i].cache_key: slots[i]
-                            for i in range(idx)
-                            if steps[i].write_cache
-                        }
+                        dependency_cache = _build_bailout_dep_cache(
+                            steps,
+                            slots,
+                            idx,
+                            ovr_overlay.active_mask
+                            if ovr_overlay is not None
+                            else None,
+                        )
+                    b_obs, b_matched, b_ver = (
+                        _build_bailout_overlay_state(
+                            steps, idx, ovr_overlay, uses_scopes_cache
+                        )
+                        if ovr_overlay is not None
+                        else (None, None, None)
+                    )
                     return await _resume_from_plan_bailout(
                         root_dependant=dependant,
                         request=request,
@@ -10624,6 +10979,9 @@ async def _execute_compiled_plan(
                         step=step,
                         step_failed_errors=errs_oa,
                         step_succeeded_val=None,
+                        init_observed=b_obs,
+                        init_observed_matched=b_matched,
+                        init_ovr_verified=b_ver,
                     )
                 solved = solved_oa
                 fast_handled = True
@@ -10678,11 +11036,21 @@ async def _execute_compiled_plan(
                                 assert request_astack is not None
                                 assert function_astack is not None
                                 if dependency_cache is None:
-                                    dependency_cache = {
-                                        steps[i].cache_key: slots[i]
-                                        for i in range(idx)
-                                        if steps[i].write_cache
-                                    }
+                                    dependency_cache = _build_bailout_dep_cache(
+                                        steps,
+                                        slots,
+                                        idx,
+                                        ovr_overlay.active_mask
+                                        if ovr_overlay is not None
+                                        else None,
+                                    )
+                                b_obs, b_matched, b_ver = (
+                                    _build_bailout_overlay_state(
+                                        steps, idx, ovr_overlay, uses_scopes_cache
+                                    )
+                                    if ovr_overlay is not None
+                                    else (None, None, None)
+                                )
                                 return await _resume_from_plan_bailout(
                                     root_dependant=dependant,
                                     request=request,
@@ -10699,6 +11067,9 @@ async def _execute_compiled_plan(
                                     step=step,
                                     step_failed_errors=h_errs,
                                     step_succeeded_val=None,
+                                    init_observed=b_obs,
+                                    init_observed_matched=b_matched,
+                                    init_ovr_verified=b_ver,
                                 )
                             extra_val = h_val
                             extra_ready = True
@@ -10771,11 +11142,21 @@ async def _execute_compiled_plan(
                             assert request_astack is not None
                             assert function_astack is not None
                             if dependency_cache is None:
-                                dependency_cache = {
-                                    steps[i].cache_key: slots[i]
-                                    for i in range(idx)
-                                    if steps[i].write_cache
-                                }
+                                dependency_cache = _build_bailout_dep_cache(
+                                    steps,
+                                    slots,
+                                    idx,
+                                    ovr_overlay.active_mask
+                                    if ovr_overlay is not None
+                                    else None,
+                                )
+                            b_obs, b_matched, b_ver = (
+                                _build_bailout_overlay_state(
+                                    steps, idx, ovr_overlay, uses_scopes_cache
+                                )
+                                if ovr_overlay is not None
+                                else (None, None, None)
+                            )
                             return await _resume_from_plan_bailout(
                                 root_dependant=dependant,
                                 request=request,
@@ -10792,6 +11173,9 @@ async def _execute_compiled_plan(
                                 step=step,
                                 step_failed_errors=h_errs,
                                 step_succeeded_val=None,
+                                init_observed=b_obs,
+                                init_observed_matched=b_matched,
+                                init_ovr_verified=b_ver,
                             )
                         sc_val = _make_security_scopes(
                             step.oauth_scopes, step.oauth_scope_str
@@ -10903,11 +11287,21 @@ async def _execute_compiled_plan(
                         assert request_astack is not None
                         assert function_astack is not None
                         if dependency_cache is None:
-                            dependency_cache = {
-                                steps[i].cache_key: slots[i]
-                                for i in range(idx)
-                                if steps[i].write_cache
-                            }
+                            dependency_cache = _build_bailout_dep_cache(
+                                steps,
+                                slots,
+                                idx,
+                                ovr_overlay.active_mask
+                                if ovr_overlay is not None
+                                else None,
+                            )
+                        b_obs, b_matched, b_ver = (
+                            _build_bailout_overlay_state(
+                                steps, idx, ovr_overlay, uses_scopes_cache
+                            )
+                            if ovr_overlay is not None
+                            else (None, None, None)
+                        )
                         return await _resume_from_plan_bailout(
                             root_dependant=dependant,
                             request=request,
@@ -10924,6 +11318,9 @@ async def _execute_compiled_plan(
                             step=step,
                             step_failed_errors=pos_errs,
                             step_succeeded_val=None,
+                            init_observed=b_obs,
+                            init_observed_matched=b_matched,
+                            init_ovr_verified=b_ver,
                         )
                     assert pos_args is not None
                     n_pa = len(pos_args)
@@ -11453,11 +11850,21 @@ async def _execute_compiled_plan(
                     assert request_astack is not None
                     assert function_astack is not None
                     if dependency_cache is None:
-                        dependency_cache = {
-                            steps[i].cache_key: slots[i]
-                            for i in range(idx)
-                            if steps[i].write_cache
-                        }
+                        dependency_cache = _build_bailout_dep_cache(
+                            steps,
+                            slots,
+                            idx,
+                            ovr_overlay.active_mask
+                            if ovr_overlay is not None
+                            else None,
+                        )
+                    b_obs, b_matched, b_ver = (
+                        _build_bailout_overlay_state(
+                            steps, idx, ovr_overlay, uses_scopes_cache
+                        )
+                        if ovr_overlay is not None
+                        else (None, None, None)
+                    )
                     return await _resume_from_plan_bailout(
                         root_dependant=dependant,
                         request=request,
@@ -11474,6 +11881,9 @@ async def _execute_compiled_plan(
                         step=step,
                         step_failed_errors=errs,
                         step_succeeded_val=None,
+                        init_observed=b_obs,
+                        init_observed_matched=b_matched,
+                        init_ovr_verified=b_ver,
                     )
                 vals = step_vals if step_vals else None
 
@@ -11543,19 +11953,27 @@ async def _execute_compiled_plan(
         if dependency_cache is not None and step.write_cache:
             dependency_cache[step.cache_key] = solved
 
+        overrides_rebound = bool(
+            dependency_overrides_provider
+            and dependency_overrides_provider.dependency_overrides is not overrides
+        )
         if (
             (
-                overrides
-                and (
+                (
                     type(overrides) is not dict
-                    or plan.hashable_step_calls is None
-                    or not _overrides_disjoint(overrides, plan.hashable_step_calls)
+                    or not _overlay_matches_overrides(overrides, ovr_overlay)
+                )
+                if ovr_overlay is not None
+                else bool(
+                    overrides
+                    and (
+                        type(overrides) is not dict
+                        or plan.hashable_step_calls is None
+                        or not _overrides_disjoint(overrides, plan.hashable_step_calls)
+                    )
                 )
             )
-            or (
-                dependency_overrides_provider
-                and dependency_overrides_provider.dependency_overrides is not overrides
-            )
+            or overrides_rebound
             or _solve_dependant is not _DEFAULT_SOLVE_DEPENDANT
             or plan_version != _dep_models._DEPENDANT_PLAN_VERSION
             or (has_untracked and not _plan_is_valid(plan))
@@ -11572,13 +11990,19 @@ async def _execute_compiled_plan(
             assert request_astack is not None
             assert function_astack is not None
             if dependency_cache is None:
-                dependency_cache = {}
-                for i in range(idx + 1):
-                    if steps[i].write_cache:
-                        try:
-                            dependency_cache[steps[i].cache_key] = slots[i]
-                        except Exception:
-                            continue
+                dependency_cache = _build_bailout_dep_cache(
+                    steps,
+                    slots,
+                    idx + 1,
+                    ovr_overlay.active_mask if ovr_overlay is not None else None,
+                )
+            b_obs, b_matched, b_ver = (
+                _build_bailout_overlay_state(
+                    steps, idx + 1, ovr_overlay, uses_scopes_cache
+                )
+                if (ovr_overlay is not None and not overrides_rebound)
+                else (None, None, None)
+            )
             return await _resume_from_plan_bailout(
                 root_dependant=dependant,
                 request=request,
@@ -11595,6 +12019,9 @@ async def _execute_compiled_plan(
                 step=step,
                 step_failed_errors=None,
                 step_succeeded_val=solved,
+                init_observed=b_obs,
+                init_observed_matched=b_matched,
+                init_ovr_verified=b_ver,
             )
 
     root = plan.root
@@ -12840,10 +13267,18 @@ async def solve_dependencies(
                 or not overrides
                 or (
                     cached_plan.hashable_step_calls is not None
-                    and _overrides_disjoint(overrides, cached_plan.hashable_step_calls)
+                    and _can_use_compiled_plan_overrides(overrides, cached_plan)
                 )
             ):
-                if cached_plan.is_sync_only:
+                if cached_plan.is_sync_only and (
+                    not overrides
+                    or (
+                        cached_plan.hashable_step_calls is not None
+                        and _overrides_disjoint(
+                            overrides, cached_plan.hashable_step_calls
+                        )
+                    )
+                ):
                     sync_solved = _execute_compiled_plan_sync(
                         plan=cached_plan,
                         request=request,
@@ -12870,8 +13305,8 @@ async def solve_dependencies(
                                     not overrides
                                     or (
                                         cached_plan.hashable_step_calls is not None
-                                        and _overrides_disjoint(
-                                            overrides, cached_plan.hashable_step_calls
+                                        and _can_use_compiled_plan_overrides(
+                                            overrides, cached_plan
                                         )
                                     )
                                 )
@@ -12926,12 +13361,20 @@ async def solve_dependencies(
                             or not overrides
                             or (
                                 compiled.hashable_step_calls is not None
-                                and _overrides_disjoint(
-                                    overrides, compiled.hashable_step_calls
+                                and _can_use_compiled_plan_overrides(
+                                    overrides, compiled
                                 )
                             )
                         ):
-                            if compiled.is_sync_only:
+                            if compiled.is_sync_only and (
+                                not overrides
+                                or (
+                                    compiled.hashable_step_calls is not None
+                                    and _overrides_disjoint(
+                                        overrides, compiled.hashable_step_calls
+                                    )
+                                )
+                            ):
                                 sync_solved = _execute_compiled_plan_sync(
                                     plan=compiled,
                                     request=request,
@@ -12960,9 +13403,9 @@ async def solve_dependencies(
                                                 or (
                                                     compiled.hashable_step_calls
                                                     is not None
-                                                    and _overrides_disjoint(
+                                                    and _can_use_compiled_plan_overrides(
                                                         overrides,
-                                                        compiled.hashable_step_calls,
+                                                        compiled,
                                                     )
                                                 )
                                             )

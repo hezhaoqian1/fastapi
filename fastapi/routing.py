@@ -107,6 +107,7 @@ from fastapi.dependencies.models import (
 from fastapi.dependencies.utils import (
     _DEFERRED_RETURN_ANNOTATION,
     SolvedDependency,
+    _can_use_compiled_plan_overrides,
     _CompiledSolvePlan,
     _DependantBuildCache,
     _execute_compiled_plan,
@@ -6732,8 +6733,8 @@ def get_request_handler(
                             not overrides
                             or (
                                 cached_plan.hashable_step_calls is not None
-                                and _overrides_disjoint(
-                                    overrides, cached_plan.hashable_step_calls
+                                and _can_use_compiled_plan_overrides(
+                                    overrides, cached_plan
                                 )
                             )
                         )
@@ -6751,7 +6752,15 @@ def get_request_handler(
                         ):
                             root_pos_call_fn = r_pos_plan.call_fn
                             root_pos_expected_code = r_pos_plan.expected_code
-                        if cached_plan.is_sync_only:
+                        if cached_plan.is_sync_only and (
+                            not overrides
+                            or (
+                                cached_plan.hashable_step_calls is not None
+                                and _overrides_disjoint(
+                                    overrides, cached_plan.hashable_step_calls
+                                )
+                            )
+                        ):
                             if root_pos_call_fn is not None:
                                 pos_or_solved = _execute_compiled_plan_sync(
                                     cached_plan,
@@ -6794,9 +6803,9 @@ def get_request_handler(
                                                 or (
                                                     cached_plan.hashable_step_calls
                                                     is not None
-                                                    and _overrides_disjoint(
+                                                    and _can_use_compiled_plan_overrides(
                                                         overrides,
-                                                        cached_plan.hashable_step_calls,
+                                                        cached_plan,
                                                     )
                                                 )
                                             )
@@ -8025,13 +8034,21 @@ def get_websocket_app(
                             not overrides
                             or (
                                 cached_plan.hashable_step_calls is not None
-                                and _overrides_disjoint(
-                                    overrides, cached_plan.hashable_step_calls
+                                and _can_use_compiled_plan_overrides(
+                                    overrides, cached_plan
                                 )
                             )
                         )
                     ):
-                        if cached_plan.is_sync_only:
+                        if cached_plan.is_sync_only and (
+                            not overrides
+                            or (
+                                cached_plan.hashable_step_calls is not None
+                                and _overrides_disjoint(
+                                    overrides, cached_plan.hashable_step_calls
+                                )
+                            )
+                        ):
                             solved_result = _execute_compiled_plan_sync(
                                 plan=cached_plan,
                                 request=websocket,
@@ -8060,9 +8077,9 @@ def get_websocket_app(
                                                 or (
                                                     cached_plan.hashable_step_calls
                                                     is not None
-                                                    and _overrides_disjoint(
+                                                    and _can_use_compiled_plan_overrides(
                                                         overrides,
-                                                        cached_plan.hashable_step_calls,
+                                                        cached_plan,
                                                     )
                                                 )
                                             )
@@ -8440,14 +8457,24 @@ class _FusedAPIWebSocketApp:
                                                     or (
                                                         cached_plan.hashable_step_calls
                                                         is not None
+                                                        and _can_use_compiled_plan_overrides(
+                                                            overrides,
+                                                            cached_plan,
+                                                        )
+                                                    )
+                                                )
+                                            ):
+                                                if cached_plan.is_sync_only and (
+                                                    not overrides
+                                                    or (
+                                                        cached_plan.hashable_step_calls
+                                                        is not None
                                                         and _overrides_disjoint(
                                                             overrides,
                                                             cached_plan.hashable_step_calls,
                                                         )
                                                     )
-                                                )
-                                            ):
-                                                if cached_plan.is_sync_only:
+                                                ):
                                                     if root_pos_call_fn is not None:
                                                         pos_or_solved = (
                                                             _execute_compiled_plan_sync(
@@ -8498,9 +8525,9 @@ class _FusedAPIWebSocketApp:
                                                                         or (
                                                                             cached_plan.hashable_step_calls
                                                                             is not None
-                                                                            and _overrides_disjoint(
+                                                                            and _can_use_compiled_plan_overrides(
                                                                                 overrides,
-                                                                                cached_plan.hashable_step_calls,
+                                                                                cached_plan,
                                                                             )
                                                                         )
                                                                     )
@@ -10728,9 +10755,7 @@ class _FusedAPIRouteApp:
                         not overrides
                         or (
                             cached_plan.hashable_step_calls is not None
-                            and _overrides_disjoint(
-                                overrides, cached_plan.hashable_step_calls
-                            )
+                            and _can_use_compiled_plan_overrides(overrides, cached_plan)
                         )
                     )
                 )
@@ -10855,7 +10880,17 @@ class _FusedAPIRouteApp:
                                                 root_pos_expected_code = (
                                                     r_pos_plan.expected_code
                                                 )
-                                            if cached_plan.is_sync_only:
+                                            if cached_plan.is_sync_only and (
+                                                not overrides
+                                                or (
+                                                    cached_plan.hashable_step_calls
+                                                    is not None
+                                                    and _overrides_disjoint(
+                                                        overrides,
+                                                        cached_plan.hashable_step_calls,
+                                                    )
+                                                )
+                                            ):
                                                 if root_pos_call_fn is not None:
                                                     pos_or_solved = (
                                                         _execute_compiled_plan_sync(
@@ -10905,9 +10940,9 @@ class _FusedAPIRouteApp:
                                                                     or (
                                                                         cached_plan.hashable_step_calls
                                                                         is not None
-                                                                        and _overrides_disjoint(
+                                                                        and _can_use_compiled_plan_overrides(
                                                                             overrides,
-                                                                            cached_plan.hashable_step_calls,
+                                                                            cached_plan,
                                                                         )
                                                                     )
                                                                 )
@@ -13479,8 +13514,8 @@ class _FusedAPIRouteApp:
                             not overrides
                             or (
                                 cached_plan.hashable_step_calls is not None
-                                and _overrides_disjoint(
-                                    overrides, cached_plan.hashable_step_calls
+                                and _can_use_compiled_plan_overrides(
+                                    overrides, cached_plan
                                 )
                             )
                         )
@@ -14065,9 +14100,7 @@ class _FusedAPIRouteApp:
                         not overrides
                         or (
                             cached_plan.hashable_step_calls is not None
-                            and _overrides_disjoint(
-                                overrides, cached_plan.hashable_step_calls
-                            )
+                            and _can_use_compiled_plan_overrides(overrides, cached_plan)
                         )
                     )
                 )
@@ -14468,9 +14501,9 @@ class _FusedAPIRouteApp:
                                                                 or (
                                                                     cached_plan.hashable_step_calls
                                                                     is not None
-                                                                    and _overrides_disjoint(
+                                                                    and _can_use_compiled_plan_overrides(
                                                                         overrides,
-                                                                        cached_plan.hashable_step_calls,
+                                                                        cached_plan,
                                                                     )
                                                                 )
                                                             )
@@ -14575,7 +14608,17 @@ class _FusedAPIRouteApp:
                                                 root_pos_expected_code = (
                                                     r_pos_plan.expected_code
                                                 )
-                                            if cached_plan.is_sync_only:
+                                            if cached_plan.is_sync_only and (
+                                                not overrides
+                                                or (
+                                                    cached_plan.hashable_step_calls
+                                                    is not None
+                                                    and _overrides_disjoint(
+                                                        overrides,
+                                                        cached_plan.hashable_step_calls,
+                                                    )
+                                                )
+                                            ):
                                                 if root_pos_call_fn is not None:
                                                     pos_or_solved = (
                                                         _execute_compiled_plan_sync(

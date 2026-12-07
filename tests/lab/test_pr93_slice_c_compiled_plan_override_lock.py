@@ -16,20 +16,30 @@ production edits:
 """
 
 import asyncio
+import cProfile
 import gc
 import inspect
 import json
+import pstats
 import weakref
 from collections.abc import AsyncIterator, Iterator, MutableMapping
 from typing import Annotated, Any
 
 import pytest
-from fastapi import Depends, FastAPI, HTTPException, Security
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Security
+from fastapi.dependencies import models as dep_models
 from fastapi.dependencies import utils as dep_utils
 from fastapi.responses import StreamingResponse
+from fastapi.routing import APIRoute, _FusedAPIRouteApp
 from fastapi.security import APIKeyHeader, SecurityScopes
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
+
+from benchmarks.lab.bench_uvicorn_realistic import (
+    WORKLOAD_MANIFEST,
+    MockDBSession,
+    build_realistic_app,
+)
 
 
 async def _asgi_request(
@@ -646,3 +656,515 @@ def test_pr93_slice_c_lock5_exception_toctou_mixed_and_sync_plan_parity() -> Non
             await _run_one(target_ovr, expected_p)
 
     asyncio.run(_run_toctou())
+
+
+def _find_dep_by_name(app: FastAPI, dep_name: str) -> Any:
+    stack_r: list[Any] = list(app.routes)
+    while stack_r:
+        r = stack_r.pop()
+        if isinstance(r, APIRoute):
+            stack_d = list(r.dependant.dependencies)
+            while stack_d:
+                cur_d = stack_d.pop()
+                if getattr(cur_d.call, "__name__", None) == dep_name:
+                    return cur_d.call
+                stack_d.extend(cur_d.dependencies)
+        else:
+            orig_rtr = getattr(r, "original_router", None)
+            if orig_rtr is not None:
+                stack_r.extend(orig_rtr.routes)
+    raise AssertionError(f"Dependency {dep_name!r} not found")
+
+
+def test_pr93_slice_c_lock6_cprofile_compiled_plan_matched_0arg() -> None:
+    """Lock C6 (RED on c51b596/f414559, GREEN after Slice C):
+    200-route realistic app GET & POST with {get_db_session: _fake_db_0arg}
+    stays on _CompiledSolvePlan (_execute_compiled_plan == 20, _solve_dependant == 0,
+    get_dependant == 0), and _FusedAPIRouteApp._call_from_fastapi preserves
+    co_nlocals <= 86 and co_cellvars == ().
+    """
+    code = _FusedAPIRouteApp._call_from_fastapi.__code__
+    assert code.co_nlocals <= 86, (
+        f"_call_from_fastapi co_nlocals bloated: {code.co_nlocals}"
+    )
+    assert code.co_cellvars == (), (
+        f"_call_from_fastapi gained cellvars: {code.co_cellvars}"
+    )
+
+    def _count_calls(pr_obj: cProfile.Profile, names: set[str]) -> int:
+        st_any: Any = pstats.Stats(pr_obj)
+        stats_dict: dict[Any, Any] = st_any.stats
+        return sum(
+            int(vals[1]) for (_, _, nm), vals in stats_dict.items() if nm in names
+        )
+
+    async def _run() -> None:
+        app = build_realistic_app()
+        get_db_session = _find_dep_by_name(app, "get_db_session")
+        req_get = WORKLOAD_MANIFEST[0]
+        req_post = next(r for r in WORKLOAD_MANIFEST if r.method == "POST")
+        hdrs = [
+            (b"authorization", b"Bearer bench-token-001"),
+            (b"x-tenant-id", b"tenant-alpha"),
+        ]
+        post_body = json.dumps(req_post.json_body).encode()
+
+        async def _fake_db_0arg() -> AsyncIterator[MockDBSession]:
+            yield MockDBSession(session_id=1, tenant_id="tenant-alpha")
+
+        app.dependency_overrides[get_db_session] = _fake_db_0arg
+
+        for method, path, body in (
+            (req_get.method, req_get.path, b""),
+            (req_post.method, req_post.path, post_body),
+        ):
+            st0, _ = await _asgi_request(app, method, path, headers=hdrs, body=body)
+            assert st0 == 200
+            pr = cProfile.Profile()
+            pr.enable()
+            for _ in range(20):
+                st, _ = await _asgi_request(app, method, path, headers=hdrs, body=body)
+                assert st == 200
+            pr.disable()
+            assert _count_calls(pr, {"_execute_compiled_plan"}) == 20
+            assert _count_calls(pr, {"_solve_dependant"}) == 0
+            assert _count_calls(pr, {"get_dependant"}) == 0
+
+    asyncio.run(_run())
+
+
+def test_pr93_slice_c_lock7_gate2_diamond_order_uncached_bailout_and_cm_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock C7 (Gate-2 P0, P1, P2):
+    1. [P0] Diamond/shared dep execution order when an earlier consumer is overridden
+       by a 0-arg mock:
+       - 401 vs 422 status parity when shared dep has a missing required Header.
+       - Call order parity: ["ovr_first", "shared", "second"].
+       - Generator LIFO teardown parity: shared exits BEFORE ovr_first.
+       - Mid-request mutation visibility: ovr_first overriding dep_shared takes effect.
+    2. [P1] Bailout with uncached descendant (`use_cache=False` leaf under cached parent)
+       must NOT mark parent in `init_ovr_verified`, so post-bailout override depending on
+       parent re-runs leaf (`leaf_calls == 2`).
+    3. [P2] Mid-request patching of `dep_models.asynccontextmanager`,
+       `dep_utils.asynccontextmanager`, `dep_utils._asynccontextmanager_with_shielded_exit`,
+       and `dep_models.contextmanager` inside step 0 must take effect on step 1's 0-arg
+       generator override.
+    """
+    # 1. [P0] Diamond execution-order, 401-vs-422, LIFO teardown, and mutation parity
+    order: list[str] = []
+
+    def dep_shared_hdr(x_req: Annotated[str, Header()]) -> str:
+        order.append("shared")
+        return x_req
+
+    def dep_first_hdr(s: Annotated[str, Depends(dep_shared_hdr)]) -> str:
+        order.append("first")
+        return f"F:{s}"
+
+    def dep_second_hdr(s: Annotated[str, Depends(dep_shared_hdr)]) -> str:
+        order.append("second")
+        return f"S:{s}"
+
+    def ovr_first_401() -> str:
+        order.append("ovr_first_401")
+        raise HTTPException(status_code=401, detail="denied")
+
+    def ovr_first_ok() -> str:
+        order.append("ovr_first")
+        return "OF"
+
+    app_d = FastAPI()
+
+    @app_d.get("/diamond-order")
+    async def ep_diam_order(
+        a: Annotated[str, Depends(dep_first_hdr)],
+        b: Annotated[str, Depends(dep_second_hdr)],
+    ) -> dict[str, Any]:
+        return {"a": a, "b": b}
+
+    # Yield LIFO variant
+    y_order: list[str] = []
+
+    async def y_shared() -> AsyncIterator[str]:
+        y_order.append("enter:shared")
+        try:
+            yield "YS"
+        finally:
+            y_order.append("exit:shared")
+
+    async def y_first(s: Annotated[str, Depends(y_shared)]) -> str:
+        return f"F:{s}"
+
+    async def y_second(s: Annotated[str, Depends(y_shared)]) -> str:
+        y_order.append("second")
+        return f"S:{s}"
+
+    async def ovr_y_first() -> AsyncIterator[str]:
+        y_order.append("enter:ovr_first")
+        try:
+            yield "OYF"
+        finally:
+            y_order.append("exit:ovr_first")
+
+    @app_d.get("/diamond-yield")
+    async def ep_diam_yield(
+        a: Annotated[str, Depends(y_first)],
+        b: Annotated[str, Depends(y_second)],
+    ) -> dict[str, str]:
+        y_order.append("ep")
+        return {"a": a, "b": b}
+
+    # Mutation variant
+    def mut_shared() -> str:
+        return "live-shared"
+
+    def mut_first(s: Annotated[str, Depends(mut_shared)]) -> str:
+        return f"F:{s}"
+
+    def mut_second(s: Annotated[str, Depends(mut_shared)]) -> str:
+        return f"S:{s}"
+
+    def ovr_mut_first() -> str:
+        app_d.dependency_overrides[mut_shared] = lambda: "mock-shared"
+        return "OMF"
+
+    @app_d.get("/diamond-mut")
+    async def ep_diam_mut(
+        a: Annotated[str, Depends(mut_first)],
+        b: Annotated[str, Depends(mut_second)],
+    ) -> dict[str, str]:
+        return {"a": a, "b": b}
+
+    with TestClient(app_d, raise_server_exceptions=True) as client:
+        # Warm compiled plans
+        assert client.get("/diamond-order", headers={"x-req": "v0"}).json() == {
+            "a": "F:v0",
+            "b": "S:v0",
+        }
+        assert client.get("/diamond-yield").json() == {"a": "F:YS", "b": "S:YS"}
+        assert client.get("/diamond-mut").json() == {
+            "a": "F:live-shared",
+            "b": "S:live-shared",
+        }
+
+        # 1a. 401 (NOT 422!) when x-req header is missing
+        order.clear()
+        app_d.dependency_overrides = {dep_first_hdr: ovr_first_401}
+        r_401 = client.get("/diamond-order")
+        assert r_401.status_code == 401 and r_401.json() == {"detail": "denied"}
+        assert order == ["ovr_first_401"]
+
+        # 1b. Call order: ovr_first BEFORE shared BEFORE second
+        order.clear()
+        app_d.dependency_overrides = {dep_first_hdr: ovr_first_ok}
+        r_ok = client.get("/diamond-order", headers={"x-req": "v1"})
+        assert r_ok.status_code == 200 and r_ok.json() == {"a": "OF", "b": "S:v1"}
+        assert order == ["ovr_first", "shared", "second"]
+
+        # 1c. LIFO yield teardown: enter ovr_first -> enter shared -> second -> ep -> exit shared -> exit ovr_first
+        y_order.clear()
+        app_d.dependency_overrides = {y_first: ovr_y_first}
+        r_y = client.get("/diamond-yield")
+        assert r_y.status_code == 200 and r_y.json() == {"a": "OYF", "b": "S:YS"}
+        assert y_order == [
+            "enter:ovr_first",
+            "enter:shared",
+            "second",
+            "ep",
+            "exit:shared",
+            "exit:ovr_first",
+        ]
+
+        # 1d. Mid-request mutation: ovr_mut_first overrides mut_shared BEFORE mut_second runs
+        app_d.dependency_overrides = {mut_first: ovr_mut_first}
+        r_m = client.get("/diamond-mut")
+        assert r_m.status_code == 200 and r_m.json() == {
+            "a": "OMF",
+            "b": "S:mock-shared",
+        }
+
+    # 2. [P1] Uncached descendant under cached parent must NOT be marked ovr_verified on bailout
+    leaf_calls = 0
+
+    def leaf() -> int:
+        nonlocal leaf_calls
+        leaf_calls += 1
+        return leaf_calls
+
+    def parent(x: Annotated[int, Depends(leaf, use_cache=False)]) -> int:
+        return x
+
+    def dep_other() -> str:
+        return "orig"
+
+    def dep_after() -> int:
+        return 0
+
+    def ovr_after(p2: Annotated[int, Depends(parent)]) -> int:
+        return p2
+
+    def mutator(request: Request) -> str:
+        request.app.dependency_overrides[dep_after] = ovr_after
+        return "mut"
+
+    app_u = FastAPI()
+
+    @app_u.get("/uncached-bailout")
+    async def ep_uncached(
+        o: Annotated[str, Depends(dep_other)],
+        p1: Annotated[int, Depends(parent)],
+        m: Annotated[str, Depends(mutator)],
+        a: Annotated[int, Depends(dep_after)],
+    ) -> dict[str, Any]:
+        return {"o": o, "p1": p1, "a": a, "leaf_calls": leaf_calls}
+
+    with TestClient(app_u, raise_server_exceptions=True) as client:
+        # Warm compiled plan without mutator triggering override mismatch
+        leaf_calls = 0
+        app_u.dependency_overrides = {}
+        r_w = client.get("/uncached-bailout")
+        assert r_w.status_code == 200
+        # Now run with dep_other overridden (0-arg) so compiled plan runs until mutator bails out
+        leaf_calls = 0
+        app_u.dependency_overrides = {dep_other: lambda: "ovr0"}
+        r_u = client.get("/uncached-bailout")
+        assert r_u.status_code == 200
+        # parent itself has use_cache=True (returns cached 1), while its
+        # use_cache=False child leaf MUST still execute twice (leaf_calls == 2)!
+        assert r_u.json() == {"o": "ovr0", "p1": 1, "a": 1, "leaf_calls": 2}
+
+    # 3. [P2] Mid-request patching of CM decorators in dep_0 must take effect on dep_1 0-arg gen override
+    acm_hits = 0
+    shield_hits = 0
+    cm_hits = 0
+    from fastapi.concurrency import (
+        _asynccontextmanager_with_shielded_exit as orig_shield,
+    )
+
+    orig_mod_acm = dep_models.asynccontextmanager
+    orig_mod_cm = dep_models.contextmanager
+
+    def _spy_mod_acm(fn: Any) -> Any:
+        nonlocal acm_hits
+        acm_hits += 1
+        return orig_mod_acm(fn)
+
+    def _spy_shield(cm: Any, scope: Any) -> Any:
+        nonlocal shield_hits
+        shield_hits += 1
+        return orig_shield(cm, scope)
+
+    def _spy_mod_cm(fn: Any) -> Any:
+        nonlocal cm_hits
+        cm_hits += 1
+        return orig_mod_cm(fn)
+
+    patch_mode = ""
+
+    def dep_patcher() -> str:
+        if patch_mode == "acm":
+            mp_cm.setattr(dep_models, "asynccontextmanager", _spy_mod_acm)
+        elif patch_mode == "shield":
+            mp_cm.setattr(
+                dep_utils, "_asynccontextmanager_with_shielded_exit", _spy_shield
+            )
+        elif patch_mode == "cm":
+            mp_cm.setattr(dep_models, "contextmanager", _spy_mod_cm)
+        return "patched"
+
+    def dep_gen_slot() -> str:
+        return "orig"
+
+    async def ovr_agen_1() -> AsyncIterator[str]:
+        yield "agen1"
+
+    def ovr_sgen_1() -> Iterator[str]:
+        yield "sgen1"
+
+    app_cm = FastAPI()
+
+    @app_cm.get("/cm-mid")
+    async def ep_cm(
+        p: Annotated[str, Depends(dep_patcher)],
+        g: Annotated[str, Depends(dep_gen_slot)],
+    ) -> dict[str, str]:
+        return {"p": p, "g": g}
+
+    with TestClient(app_cm, raise_server_exceptions=True) as client:
+        # Warm compiled plan
+        patch_mode = ""
+        assert client.get("/cm-mid").json() == {"p": "patched", "g": "orig"}
+
+        app_cm.dependency_overrides = {dep_gen_slot: ovr_agen_1}
+        patch_mode = "acm"
+        acm_hits = 0
+        with monkeypatch.context() as mp_cm:
+            assert client.get("/cm-mid").json() == {"p": "patched", "g": "agen1"}
+        assert acm_hits >= 1
+
+        patch_mode = "shield"
+        shield_hits = 0
+        with monkeypatch.context() as mp_cm:
+            assert client.get("/cm-mid").json() == {"p": "patched", "g": "agen1"}
+        assert shield_hits >= 1
+
+        app_cm.dependency_overrides = {dep_gen_slot: ovr_sgen_1}
+        patch_mode = "cm"
+        cm_hits = 0
+        with monkeypatch.context() as mp_cm:
+            assert client.get("/cm-mid").json() == {"p": "patched", "g": "sgen1"}
+        assert cm_hits >= 1
+
+
+def test_pr93_slice_c_lock8_inplace_ovr_mutation_and_path_param_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock C8 (4-Pillar Audit #2 [P1] + #3 [P2] Slice C part):
+    1. Mid-request in-place mutation of a later 0-arg override (`__code__` +
+       `__defaults__` + `__annotations__`) inside an earlier step must trigger
+       bailout and inject the mutated query param rather than leaking raw FieldInfo.
+    2. Mid-request attachment of `__signature__` on a later 0-arg override must
+       trigger bailout and validate the new required query param (422 when missing).
+    3. Mid-request monkeypatching of `dep_utils.get_dependant` inside step 0 must
+       trigger bailout so step 1 runs through the patched `get_dependant`.
+    4. Monkeypatching `dep_utils.get_path_param_names` on a brace-free path
+       (`/synthetic`) with a Slice C 0-arg override must NOT bypass the patch.
+    """
+
+    # 1. In-place __code__ / __defaults__ / __annotations__ mutation of ovr_b by ovr_a
+    def dep_a() -> str:
+        return "orig-a"
+
+    def dep_b() -> str:
+        return "orig-b"
+
+    def new_b(q: str = Query("default")) -> str:
+        return f"mut:{q}"
+
+    def ovr_b() -> str:
+        return "0arg-b"
+
+    def ovr_a() -> str:
+        ovr_b.__code__ = new_b.__code__
+        ovr_b.__defaults__ = new_b.__defaults__
+        ovr_b.__annotations__ = new_b.__annotations__
+        return "A"
+
+    app = FastAPI()
+
+    @app.get("/inplace-code")
+    async def ep_inplace_code(
+        a: Annotated[str, Depends(dep_a)],
+        b: Annotated[str, Depends(dep_b)],
+    ) -> dict[str, Any]:
+        return {"a": a, "b": repr(b) if not isinstance(b, str) else b}
+
+    # 2. In-place __signature__ attachment on ovr_b2 by ovr_a2
+    def dep_a2() -> str:
+        return "orig-a2"
+
+    def dep_b2() -> str:
+        return "orig-b2"
+
+    def ovr_b2() -> str:
+        return "0arg-b2"
+
+    def ovr_a2() -> str:
+        ovr_b2_any: Any = ovr_b2
+        ovr_b2_any.__signature__ = inspect.signature(lambda req_q: req_q)
+        return "A2"
+
+    @app.get("/inplace-sig")
+    async def ep_inplace_sig(
+        a: Annotated[str, Depends(dep_a2)],
+        b: Annotated[str, Depends(dep_b2)],
+    ) -> dict[str, str]:
+        return {"a": a, "b": b}
+
+    # 3. Mid-request get_dependant monkeypatch in step 0 before step 1 0-arg override
+    gd_hits = 0
+    orig_gd = dep_utils.get_dependant
+
+    def _spy_gd(*args: Any, **kwargs: Any) -> Any:
+        nonlocal gd_hits
+        gd_hits += 1
+        return orig_gd(*args, **kwargs)
+
+    def dep_patch_gd() -> str:
+        mp_gd.setattr(dep_utils, "get_dependant", _spy_gd)
+        return "P"
+
+    def dep_after_gd() -> str:
+        return "orig-after"
+
+    @app.get("/mid-gd")
+    async def ep_mid_gd(
+        p: Annotated[str, Depends(dep_patch_gd)],
+        a: Annotated[str, Depends(dep_after_gd)],
+    ) -> dict[str, str]:
+        return {"p": p, "a": a}
+
+    # 4. Brace-free path (/synthetic) with patched get_path_param_names
+    def dep_syn() -> str:
+        return "orig-syn"
+
+    @app.get("/synthetic")
+    async def ep_syn(s: Annotated[str, Depends(dep_syn)]) -> dict[str, str]:
+        return {"s": s}
+
+    with TestClient(app, raise_server_exceptions=True) as client:
+        # Warm compiled plans on all routes
+        assert client.get("/inplace-code").json() == {"a": "orig-a", "b": "orig-b"}
+        assert client.get("/inplace-sig").json() == {"a": "orig-a2", "b": "orig-b2"}
+        with monkeypatch.context() as mp_gd:
+            assert client.get("/mid-gd").json() == {"p": "P", "a": "orig-after"}
+        assert client.get("/synthetic").json() == {"s": "orig-syn"}
+
+        # 1. ovr_a mutates ovr_b.__code__ in place -> must bail out & inject ?q=hello
+        app.dependency_overrides = {dep_a: ovr_a, dep_b: ovr_b}
+        r1 = client.get("/inplace-code?q=hello")
+        assert r1.status_code == 200
+        assert r1.json() == {"a": "A", "b": "mut:hello"}
+
+        # 2. ovr_a2 attaches __signature__ with required req_q -> must return 422
+        app.dependency_overrides = {dep_a2: ovr_a2, dep_b2: ovr_b2}
+        r2 = client.get("/inplace-sig")
+        assert r2.status_code == 422
+
+        # 3. dep_patch_gd monkeypatches dep_utils.get_dependant -> step 1 must invoke spy
+        app.dependency_overrides = {dep_after_gd: lambda: "mock-after"}
+        gd_hits = 0
+        with monkeypatch.context() as mp_gd:
+            r3 = client.get("/mid-gd")
+            assert r3.status_code == 200
+            assert r3.json() == {"p": "P", "a": "mock-after"}
+        assert gd_hits >= 1
+
+        # 4. Brace-free path /synthetic + monkeypatched get_path_param_names
+        #    Note: Slice C must fall back (not skip get_path_param_names on /synthetic).
+        #    Here we also verify _resolve_compiled_plan_0arg_overrides returns None!
+        from fastapi.utils import get_path_param_names as orig_gppn
+
+        gppn_calls: list[str] = []
+
+        def _spy_gppn(path_str: str) -> set[str]:
+            gppn_calls.append(path_str)
+            return orig_gppn(path_str)
+
+        app.dependency_overrides = {dep_syn: lambda: "mock-syn"}
+        syn_route = next(
+            r for r in app.routes if isinstance(r, APIRoute) and r.path == "/synthetic"
+        )
+        syn_plan = syn_route.dependant._runtime_cache
+        assert syn_plan is not None and syn_plan.solve_plan is not None
+        with monkeypatch.context() as mp_pp:
+            mp_pp.setattr(dep_utils, "get_path_param_names", _spy_gppn)
+            assert (
+                dep_utils._resolve_compiled_plan_0arg_overrides(
+                    app.dependency_overrides, syn_plan.solve_plan
+                )
+                is None
+            )
+            r4 = client.get("/synthetic")
+            assert r4.status_code == 200 and r4.json() == {"s": "mock-syn"}
