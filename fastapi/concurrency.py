@@ -582,6 +582,7 @@ def _exit_cleanup_scope_fast(
 def _get_fast_asyncio_unscoped_host(
     request_scope: Any,
     request_stack: AsyncExitStack | None,
+    allowed_scope: Any = None,
 ) -> tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]] | None:
     if (
         _CAN_FAST_ASYNCIO_CANCEL_SCOPE_LIFECYCLE
@@ -655,15 +656,31 @@ def _get_fast_asyncio_unscoped_host(
                                 and type(cleanup_scopes) is dict
                                 else None
                             )
-                            if (
-                                req_cs is None
-                                or cs is not req_cs
-                                or type(cs) is not _ANYIO_ASYNCIO_CANCEL_SCOPE
-                                or cs._parent_scope is not None
-                                or cs._cancel_called
-                                or cs._deadline != _MATH_INF
-                                or cs._shield
+                            req_cs_ok = (
+                                req_cs is not None
+                                and type(req_cs) is _ANYIO_ASYNCIO_CANCEL_SCOPE
+                                and req_cs._parent_scope is None
+                                and not req_cs._cancel_called
+                                and req_cs._deadline == _MATH_INF
+                                and not req_cs._shield
+                            )
+                            if cs is req_cs:
+                                if not req_cs_ok:
+                                    return None
+                            elif (
+                                allowed_scope is not None
+                                and cs is allowed_scope
+                                and type(cs) is _ANYIO_ASYNCIO_CANCEL_SCOPE
+                                and not cs._cancel_called
+                                and cs._deadline == _MATH_INF
+                                and not cs._shield
+                                and (
+                                    cs._parent_scope is None
+                                    or (cs._parent_scope is req_cs and req_cs_ok)
+                                )
                             ):
+                                pass
+                            else:
                                 return None
                         return loop, host_task
         except (KeyError, RuntimeError):

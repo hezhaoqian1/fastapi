@@ -3420,7 +3420,14 @@ async def _fast_stream_response_http_parts(
         else None
     )
 
-    host_info = _get_fast_asyncio_unscoped_host(scope, request_stack)
+    allowed_sse_scope = (
+        body_iterator._producer_cancel_scope
+        if type(body_iterator) is _AsyncSSEChannel
+        else None
+    )
+    host_info = _get_fast_asyncio_unscoped_host(
+        scope, request_stack, allowed_scope=allowed_sse_scope
+    )
     if host_info is None:
         return False
     loop, host_task = host_info
@@ -5787,6 +5794,7 @@ class _AsyncSSEChannel:
         "_recv_closed",
         "_producer_woken",
         "_exc",
+        "_producer_cancel_scope",
     )
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -5799,6 +5807,7 @@ class _AsyncSSEChannel:
         self._recv_closed = False
         self._producer_woken = False
         self._exc: BaseException | None = None
+        self._producer_cancel_scope: Any = None
 
     async def send(self, item: bytes) -> bool:
         if self._recv_closed or self._send_closed:
@@ -5940,7 +5949,11 @@ class _AsyncSSEProducer:
         "_closing",
         "_finishing",
         "_cleanup_done",
-        "_cancelled_host",
+        "_cancel_scope",
+        "_cs_host_task",
+        "_cs_task_ref",
+        "_cs_task_state",
+        "_cs_fast",
         "_exc",
     )
 
@@ -5963,9 +5976,50 @@ class _AsyncSSEProducer:
         self._closing = False
         self._finishing = False
         self._cleanup_done = False
-        self._cancelled_host = False
         self._exc: BaseExceptionGroup[BaseException] | None = None
-        self._task: asyncio.Task[None] | None = loop.create_task(self._run())
+        cs, cs_host, cs_ref, cs_state, cs_fast = _create_and_enter_cleanup_scope_fast()
+        self._cancel_scope: Any = cs
+        self._cs_host_task: asyncio.Task[Any] | None = cs_host
+        self._cs_task_ref: Any = cs_ref
+        self._cs_task_state: Any = cs_state
+        self._cs_fast: bool = cs_fast
+        channel._producer_cancel_scope = cs
+        try:
+            self._task: asyncio.Task[None] | None = loop.create_task(self._run())
+        except BaseException:
+            channel._producer_cancel_scope = None
+            self._cancel_scope = None
+            self._cs_host_task = None
+            self._cs_task_ref = None
+            self._cs_task_state = None
+            self._cs_fast = False
+            _exit_cleanup_scope_fast(
+                cs, cs_host, cs_ref, cs_state, cs_fast, None, None, None
+            )
+            raise
+
+    def _abort_before_push(self) -> None:
+        self._closing = True
+        self._channel.close_receive()
+        self._channel._producer_cancel_scope = None
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+        cs = self._cancel_scope
+        if cs is not None:
+            self._cancel_scope = None
+            cs_host = self._cs_host_task
+            cs_ref = self._cs_task_ref
+            cs_state = self._cs_task_state
+            cs_fast = self._cs_fast
+            self._cs_host_task = None
+            self._cs_task_ref = None
+            self._cs_task_state = None
+            self._cs_fast = False
+            _exit_cleanup_scope_fast(
+                cs, cs_host, cs_ref, cs_state, cs_fast, None, None, None
+            )
 
     async def _cleanup(self) -> None:
         if self._cleanup_done:
@@ -6021,10 +6075,9 @@ class _AsyncSSEProducer:
             wrapped = BaseExceptionGroup("unhandled errors in a TaskGroup", [final_exc])
             self._exc = wrapped
             self._channel.close_send(wrapped)
-            host_task = self._host_task
-            if not self._closing and host_task is not None and not host_task.done():
-                self._cancelled_host = True
-                host_task.cancel()
+            cs = self._cancel_scope
+            if not self._closing and cs is not None:
+                cs.cancel()
             final_exc = None
         else:
             self._channel.close_send()
@@ -6038,10 +6091,32 @@ class _AsyncSSEProducer:
         self._closing = True
         channel = self._channel
         channel.close_receive()
+        channel._producer_cancel_scope = None
+
+        swallowed = False
+        effective_exc: BaseException | None = exc_val
+        exc_replaced = False
+        cs = self._cancel_scope
+        if cs is not None:
+            self._cancel_scope = None
+            cs_host = self._cs_host_task
+            cs_ref = self._cs_task_ref
+            cs_state = self._cs_task_state
+            cs_fast = self._cs_fast
+            self._cs_host_task = None
+            self._cs_task_ref = None
+            self._cs_task_state = None
+            self._cs_fast = False
+            try:
+                swallowed = _exit_cleanup_scope_fast(
+                    cs, cs_host, cs_ref, cs_state, cs_fast, exc_type, exc_val, exc_tb
+                )
+            except BaseException as cs_exit_exc:
+                effective_exc = cs_exit_exc
+                exc_replaced = True
+                swallowed = False
+
         host_task = self._host_task
-        if self._cancelled_host and host_task is not None:
-            self._cancelled_host = False
-            host_task.uncancel()
         task = self._task
         ext_cancel: asyncio.CancelledError | None = None
         try:
@@ -6068,29 +6143,31 @@ class _AsyncSSEProducer:
                 task.exception()
             if not self._cleanup_done:
                 await self._cleanup()
-            if self._cancelled_host and host_task is not None:
-                self._cancelled_host = False
-                host_task.uncancel()
             pending = self._exc
-            if ext_cancel is not None:
-                if pending is not None and channel._exc is not None:
-                    channel._exc = None
-                    self._exc = None
-                    raise pending
-                raise ext_cancel
             if pending is not None and channel._exc is not None:
                 channel._exc = None
                 self._exc = None
-                if exc_val is None or isinstance(exc_val, asyncio.CancelledError):
+                if (
+                    effective_exc is None
+                    or swallowed
+                    or isinstance(effective_exc, asyncio.CancelledError)
+                ):
                     raise pending
                 raise BaseExceptionGroup(
                     "unhandled errors in a TaskGroup",
-                    [exc_val, *pending.exceptions],
+                    [effective_exc, *pending.exceptions],
                 )
+            if exc_replaced:
+                assert effective_exc is not None
+                raise effective_exc
+            if ext_cancel is not None and (
+                effective_exc is None
+                or swallowed
+                or isinstance(effective_exc, asyncio.CancelledError)
+            ):
+                raise ext_cancel
+            return swallowed
         finally:
-            if self._cancelled_host and host_task is not None:
-                self._cancelled_host = False
-                host_task.uncancel()
             self._task = None
             self._host_task = None
             self._exc = None
@@ -6099,7 +6176,7 @@ class _AsyncSSEProducer:
             self._aiter = None
             self._transform = None
             ext_cancel = None
-        return False
+            effective_exc = None
 
 
 _DEFAULT_ASYNC_SSE_PRODUCER_AEXIT: Any = _AsyncSSEProducer.__aexit__
@@ -7105,7 +7182,11 @@ def get_request_handler(
                         host_task=sse_unscoped_host[1],
                         transform=_serialize_sse_item,
                     )
-                    async_exit_stack.push_async_exit(sse_producer.__aexit__)
+                    try:
+                        async_exit_stack.push_async_exit(sse_producer.__aexit__)
+                    except BaseException:
+                        sse_producer._abort_before_push()
+                        raise
                     sse_stream_content = sse_producer._channel
                 elif sse_asyncio_loop is not None:
 
@@ -11353,9 +11434,13 @@ class _FusedAPIRouteApp:
                                                     sse_cbs.append(inline_cb_entry)
                                                     inline_sse_producer = sse_producer
                                                 else:
-                                                    request_stack.push_async_exit(
-                                                        sse_producer.__aexit__
-                                                    )
+                                                    try:
+                                                        request_stack.push_async_exit(
+                                                            sse_producer.__aexit__
+                                                        )
+                                                    except BaseException:
+                                                        sse_producer._abort_before_push()
+                                                        raise
                                                 stream_content = sse_producer._channel
                                                 sse_fast_asyncio = True
                                             else:
@@ -11758,17 +11843,43 @@ class _FusedAPIRouteApp:
                                         and sse_t.exception() is None
                                         and inline_sse_producer._cleanup_done
                                         and inline_sse_producer._exc is None
-                                        and not inline_sse_producer._cancelled_host
+                                        and (
+                                            sse_cs := inline_sse_producer._cancel_scope
+                                        )
+                                        is not None
+                                        and not sse_cs._cancel_called
                                         and inline_sse_producer._channel._exc is None
                                     ):
                                         inline_sse_producer._closing = True
                                         inline_sse_producer._channel.close_receive()
+                                        inline_sse_producer._channel._producer_cancel_scope = None
+                                        inline_sse_producer._cancel_scope = None
+                                        sse_cs_host = inline_sse_producer._cs_host_task
+                                        sse_cs_ref = inline_sse_producer._cs_task_ref
+                                        sse_cs_state = (
+                                            inline_sse_producer._cs_task_state
+                                        )
+                                        sse_cs_fast = inline_sse_producer._cs_fast
+                                        inline_sse_producer._cs_host_task = None
+                                        inline_sse_producer._cs_task_ref = None
+                                        inline_sse_producer._cs_task_state = None
+                                        inline_sse_producer._cs_fast = False
                                         inline_sse_producer._task = None
                                         inline_sse_producer._host_task = None
                                         inline_sse_producer._gen = None
                                         inline_sse_producer._aiter = None
                                         inline_sse_producer._transform = None
                                         req_cbs_pop.pop()
+                                        _exit_cleanup_scope_fast(
+                                            sse_cs,
+                                            sse_cs_host,
+                                            sse_cs_ref,
+                                            sse_cs_state,
+                                            sse_cs_fast,
+                                            None,
+                                            None,
+                                            None,
+                                        )
                             else:
                                 if manage_mw_astack and mw_stack is None:
                                     mw_stack = _DEFAULT_ASYNC_EXIT_STACK()
