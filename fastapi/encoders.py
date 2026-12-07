@@ -275,6 +275,136 @@ def _encode_dataclass(
     return encoded_dict
 
 
+def _encode_hashable_enum_key_value(
+    value: Any,
+    by_alias: bool,
+    exclude_unset: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    custom_encoder: dict[Any, Callable[[Any], Any]] | None,
+    sqlalchemy_safe: bool,
+) -> Any:
+    val_type = type(value)
+    if val_type in _PRIMITIVE_TYPES:
+        return value
+    if custom_encoder is not None:
+        encoder = custom_encoder.get(val_type)
+        if encoder is not None:
+            return encoder(value)
+        for encoder_type, encoder_instance in custom_encoder.items():
+            if isinstance(value, encoder_type):
+                return encoder_instance(value)
+    if (
+        isinstance(value, Enum)
+        and not isinstance(value, BaseModel)
+        and getattr(val_type, "__dataclass_fields__", _MISSING_ATTR) is _MISSING_ATTR
+    ):
+        return _encode_hashable_enum_key_value(
+            value.value,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+    if isinstance(value, tuple):
+        return tuple(
+            _encode_hashable_enum_key_value(
+                item,
+                by_alias,
+                exclude_unset,
+                exclude_defaults,
+                exclude_none,
+                custom_encoder,
+                sqlalchemy_safe,
+            )
+            for item in value
+        )
+    if isinstance(value, frozenset):
+        return frozenset(
+            _encode_hashable_enum_key_value(
+                item,
+                by_alias,
+                exclude_unset,
+                exclude_defaults,
+                exclude_none,
+                custom_encoder,
+                sqlalchemy_safe,
+            )
+            for item in value
+        )
+    return _jsonable_encoder(
+        value,
+        None,
+        None,
+        by_alias,
+        exclude_unset,
+        exclude_defaults,
+        exclude_none,
+        custom_encoder,
+        sqlalchemy_safe,
+    )
+
+
+def _encode_dict_key(
+    key: Any,
+    by_alias: bool,
+    exclude_unset: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    custom_encoder: dict[Any, Callable[[Any], Any]] | None,
+    sqlalchemy_safe: bool,
+) -> Any:
+    if (
+        isinstance(key, Enum)
+        and not isinstance(key, BaseModel)
+        and getattr(type(key), "__dataclass_fields__", _MISSING_ATTR) is _MISSING_ATTR
+    ):
+        if custom_encoder is not None:
+            encoder = custom_encoder.get(type(key))
+            if encoder is not None:
+                return encoder(key)
+            for encoder_type, encoder_instance in custom_encoder.items():
+                if isinstance(key, encoder_type):
+                    return encoder_instance(key)
+        value = key.value
+        if type(value) in _PRIMITIVE_TYPES:
+            return value
+        if isinstance(value, (tuple, frozenset, Enum)):
+            return _encode_hashable_enum_key_value(
+                value,
+                by_alias,
+                exclude_unset,
+                exclude_defaults,
+                exclude_none,
+                custom_encoder,
+                sqlalchemy_safe,
+            )
+        return _jsonable_encoder(
+            value,
+            None,
+            None,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            custom_encoder,
+            sqlalchemy_safe,
+        )
+    return _jsonable_encoder(
+        key,
+        None,
+        None,
+        by_alias,
+        exclude_unset,
+        exclude_defaults,
+        exclude_none,
+        custom_encoder,
+        sqlalchemy_safe,
+    )
+
+
 def _encode_dict(
     obj: dict[Any, Any],
     include: Any,
@@ -301,10 +431,8 @@ def _encode_dict(
                         and key.startswith("_sa")
                     ):
                         continue
-                    encoded_key = _jsonable_encoder(
+                    encoded_key = _encode_dict_key(
                         key,
-                        None,
-                        None,
                         by_alias,
                         exclude_unset,
                         exclude_defaults,
@@ -374,10 +502,8 @@ def _encode_dict(
             else:
                 if sqlalchemy_safe and isinstance(key, str) and key.startswith("_sa"):
                     continue
-                encoded_key = _jsonable_encoder(
+                encoded_key = _encode_dict_key(
                     key,
-                    None,
-                    None,
                     by_alias,
                     exclude_unset,
                     exclude_defaults,
@@ -419,10 +545,8 @@ def _encode_dict(
             continue
         if sqlalchemy_safe and isinstance(key, str) and key.startswith("_sa"):
             continue
-        encoded_key = _jsonable_encoder(
+        encoded_key = _encode_dict_key(
             key,
-            None,
-            None,
             by_alias,
             exclude_unset,
             exclude_defaults,
