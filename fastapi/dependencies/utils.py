@@ -3172,7 +3172,15 @@ def get_dependant(
     path_param_names = (
         _build_cache.path_param_names
         if _build_cache is not None
-        else (get_path_param_names(path) if "{" in path else set())
+        else (
+            set()
+            if (
+                "{" not in path
+                and _CAN_SKIP_GET_PATH_PARAM_NAMES
+                and get_path_param_names is _DEFAULT_GET_PATH_PARAM_NAMES
+            )
+            else get_path_param_names(path)
+        )
     )
     build_cache = _build_cache
     fast_plain_params: list[tuple[str, Any, Any]] | None = None
@@ -3317,7 +3325,7 @@ def get_dependant(
                     sub_own_oauth_scopes = _ScopeTrackedList(
                         param_details.depends.scopes
                     )
-            if build_cache is None:
+            if build_cache is None and _is_default_get_path_param_names():
                 build_cache = _DependantBuildCache(path_param_names)
             sub_dependant = get_dependant(
                 path=path,
@@ -3924,6 +3932,15 @@ _CAN_SKIP_GET_PATH_PARAM_NAMES: bool = (
     and getattr(get_path_param_names, "__qualname__", None) == "get_path_param_names"
     and not hasattr(get_path_param_names, "__wrapped__")
 )
+
+
+def _is_default_get_path_param_names() -> bool:
+    return (
+        _CAN_SKIP_GET_PATH_PARAM_NAMES
+        and get_path_param_names is _DEFAULT_GET_PATH_PARAM_NAMES
+    )
+
+
 _DEFAULT_DEPENDANT_CLS: Any = Dependant
 _DEFAULT_DEPENDANT_INIT: Any = Dependant.__init__
 _CAN_FAST_DEPENDANT_INIT: bool = (
@@ -3951,6 +3968,8 @@ def _can_use_dep_analysis_cache() -> bool:
         and add_param_to_fields is _DEFAULT_ADD_PARAM_TO_FIELDS
         and _is_gen_callable is _DEFAULT_IS_GEN_CALLABLE
         and _is_async_gen_callable is _DEFAULT_IS_ASYNC_GEN_CALLABLE
+        and _CAN_SKIP_GET_PATH_PARAM_NAMES
+        and get_path_param_names is _DEFAULT_GET_PATH_PARAM_NAMES
     )
 
 
@@ -4441,14 +4460,6 @@ async def _solve_dependant(
                             )
                         )
                         and _can_use_dep_analysis_cache()
-                        and (
-                            "{" not in ovr_path
-                            or (
-                                _CAN_SKIP_GET_PATH_PARAM_NAMES
-                                and get_path_param_names
-                                is _DEFAULT_GET_PATH_PARAM_NAMES
-                            )
-                        )
                     ):
                         cached_ovr_dep = _new_dependant_slotted(
                             path_params=_ScopeTrackedList(),

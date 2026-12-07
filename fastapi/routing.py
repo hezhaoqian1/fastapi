@@ -8989,8 +8989,12 @@ def _build_dependant_with_parameterless_dependencies(
     _out_return_annotation: list[Any] | None = None,
 ) -> tuple[Dependant, list[ModelField], bool]:
     build_cache = (
-        _DependantBuildCache(get_path_param_names(path) if "{" in path else set())
-        if dependencies
+        _DependantBuildCache(set() if "{" not in path else get_path_param_names(path))
+        if (
+            dependencies
+            and get_path_param_names is _dep_utils._DEFAULT_GET_PATH_PARAM_NAMES
+            and _dep_utils._is_default_get_path_param_names()
+        )
         else None
     )
     dependant = get_dependant(
@@ -16750,8 +16754,16 @@ class _EffectiveRouteContext:
         cd["response_fields"] = response_fields
 
         assert callable(route.endpoint), "An endpoint must be a callable"
-        same_path_params = (not prefix_has_braces and use_fast_inc_ctx) or (
-            get_path_param_names(path_format) == get_path_param_names(route.path_format)
+        unpatched_path_param_names = (
+            get_path_param_names is _dep_utils._DEFAULT_GET_PATH_PARAM_NAMES
+            and _dep_utils._is_default_get_path_param_names()
+        )
+        same_path_params = unpatched_path_param_names and (
+            (not prefix_has_braces and use_fast_inc_ctx)
+            or (
+                get_path_param_names(path_format)
+                == get_path_param_names(route.path_format)
+            )
         )
         can_reuse_dependant = (
             route.dependant.call is route.endpoint and same_path_params
@@ -16763,7 +16775,6 @@ class _EffectiveRouteContext:
             if inc_deps:
                 if (
                     compiled_path_clean
-                    and get_path_param_names is _DEFAULT_GET_PATH_PARAM_NAMES
                     and path_format.count("{") == len(param_convertors)
                     and path_format.count("}") == len(param_convertors)
                 ):
